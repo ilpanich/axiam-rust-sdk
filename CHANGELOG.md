@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-05
+
+### Changed
+
+- Bump taiki-e/install-action from 2.90.6 to 2.90.11
+
+- Bump github/codeql-action/upload-sarif
+
 ## [1.4.0] - 2026-11-28
 
 ### Security
