@@ -233,7 +233,10 @@ async fn rest_against(groups: Groups) {
         "no handshake yet"
     );
 
-    let result = client.login("user@example.com", "password").await;
+    // Minted, not written down (CodeQL `rust/hard-coded-cryptographic-value`):
+    // the test server answers 401 to anything, so the value is irrelevant.
+    let password = uuid::Uuid::new_v4().to_string();
+    let result = client.login("user@example.com", &password).await;
     let outcome = server.first_outcome().await;
     if outcome.is_ok() {
         // A completed handshake reaches the server's 401.
