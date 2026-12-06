@@ -104,6 +104,16 @@ tenant (see "AMQP authorization requester" below). Contract 1.68 (§34.12) is ca
 §10.1 rules 10-12, `roles` and `scope` read only from their own claims (§11.2 rule 11) and the
 signed authorization response.
 
+Contract 1.71 (§34.15, ECDSA P-384 and P-521 keys) is carried as well; the headline above stays
+at 1.69 because contract 1.70's §6.2 is not part of this claim. `KeyAlgorithm` gains `EcdsaP384`
+and `EcdsaP521` and decodes as an open enum (a value this SDK does not know is
+`KeyAlgorithm::Unknown` holding the text, as `CertificateType` is, §27.13 rule 2); the three
+requests that carry it (`ca_certificates.generate`, `ca_certificates.generate_signing_ca`,
+`certificates.generate`) send the new values and refuse an `Unknown` locally with a
+`ValidationError`, before any request (§34.4 R-22). For a `Server` certificate a browser will
+validate, choose `EcdsaP384`: browsers refuse Ed25519 and P-521 TLS leaves. The (d)/(e) TLS
+posture is under "mTLS / client certificates" below.
+
 Contract 1.66 (§34.10) adds no operation and changes no API here. A federated sign-in is bound
 to the client that started it (§12.1 rule 12b): send the start and the completion of one sign-in
 through the **same `AxiamClient`** — its §4 cookie jar carries the `axiam_fed_bind` cookie, and a
@@ -2537,6 +2547,29 @@ let channel = build_channel("https://axiam.example.com:9443", &client.grpc_chann
 # Ok(())
 # }
 ```
+
+#### ECDSA P-384 and P-521 identities and servers (contract 1.71, CONTRACT.md §34.15 (d), (e))
+
+| | REST (reqwest, rustls on aws-lc-rs) | gRPC (tonic, rustls on ring) |
+|---|---|---|
+| P-384 PKCS#8 client identity | loads and is presented | loads and is presented |
+| P-521 PKCS#8 client identity | loads and is presented | **refused when the channel is built** |
+| P-384 server chain via `with_custom_ca` | verified | verified |
+| P-521 server chain via `with_custom_ca` | verified | **not verified** |
+
+The REST rows are tested against an in-process TLS server that requires a client certificate
+(`tests/contract_171_test.rs`), on a P-384 and on a P-521 chain; of the gRPC rows, the P-384
+identity and the P-521 refusal are tested, and the server-chain rows follow from ring's
+algorithm set. tonic uses rustls's **ring**
+provider unless the application installed a process-default one, and ring has neither a P-521
+signer nor a P-521 verifier. So `build_channel` with a P-521 client key fails at construction
+with an error naming the curve, never at the handshake, and a gRPC listener presenting a P-521
+certificate, or one under a P-521 CA, fails the handshake as untrusted. The SDK never installs a
+process-default rustls `CryptoProvider` to work around this; an application that installs
+aws-lc-rs as the process default itself, before building any client or channel, gets both
+transports signing and verifying through it. Otherwise give gRPC a P-384 identity and a P-384
+(or RSA) server chain. The REST transport also follows an installed process default: with ring
+installed, a P-521 identity is refused by `build()` with the same curve-naming error.
 
 #### RFC 8705 §5 `mtls_endpoint_aliases` (contract 1.40, CONTRACT.md §21.3 rule 2)
 

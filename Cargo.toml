@@ -89,7 +89,10 @@ rest = ["dep:reqwest", "dep:ring", "dep:zeroize", "dep:sha2", "dep:getrandom", "
 # same crate the AXIAM server links — and the ~870 lines of group arithmetic,
 # RFC 5054 constants and hand-rolled PBKDF2 that SRP required are gone.
 opaque = ["dep:axiam-opaque", "rest"]
-grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost"]
+# `base64`: reading the curve of a §6.1 client key, so a P-521 key the ring
+# provider cannot sign with is refused naming the curve (contract 1.71,
+# §34.15 (d)). Already in the graph through `tonic`.
+grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:base64"]
 # `tracing` is a required (non-optional) dependency of `amqp`, not gated by
 # `observability`: the CONTRACT.md §8.4 security-event log on HMAC
 # verification failure is a mandatory correctness/security control (T-16-11),
@@ -225,7 +228,16 @@ trybuild = "1"
 # for the §6.1 mTLS tests (tests/mtls_client_cert_test.rs). This keeps private
 # keys OUT of the repository — nothing is committed; every key is minted in
 # the test process and dropped when it ends.
-rcgen = "0.14"
+#
+# `aws_lc_rs` (contract 1.71, tests/contract_171_test.rs): rcgen's `ring`
+# backend has no P-521 key generation, and §34.15 (d)/(f) need a P-521 client
+# identity. aws-lc-rs is already in the graph through reqwest's rustls, so
+# this adds no crate. Like everything here, dev-only.
+rcgen = { version = "0.14", features = ["aws_lc_rs"] }
+# The in-process TLS server of tests/contract_171_test.rs: a P-384 / P-521
+# listener that requires a client certificate, for the §34.15 (d) and (e)
+# handshake. Already in the graph (reqwest, tonic); dev-only.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # §12 OIDC ID-token test fixtures (tests/oidc_*_test.rs) need distinct EdDSA
 # signing keys to build "published"/"rogue"/"impostor" JWKS scenarios.
 # `ed25519-dalek` is already an unconditional TRANSITIVE dev/runtime

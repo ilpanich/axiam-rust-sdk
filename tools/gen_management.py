@@ -298,6 +298,11 @@ CALL_SITE_NOTES: dict[str, str] = {
 # in `src/management/checks.rs` taking the request body.
 PRECHECKS: dict[str, str] = {
     "saml.parse_sp_metadata": "parse_sp_metadata_exactly_one",
+    # Contract 1.71 §34.15 (c) / §34.4 R-22: a `KeyAlgorithm::Unknown` decoded
+    # from a response is refused locally, never sent.
+    "ca_certificates.generate": "ca_key_algorithm_is_known",
+    "ca_certificates.generate_signing_ca": "signing_ca_key_algorithm_is_known",
+    "certificates.generate": "certificate_key_algorithm_is_known",
 }
 
 # The body the generated surface test sends to an operation with a PRECHECK —
@@ -345,6 +350,9 @@ def field_name(name: str) -> tuple[str, str | None]:
 # source line only, so a `*` used for emphasis mid-sentence is not a bullet.
 LIST_ITEM_RE = re.compile(r"^\s*(?:[*+-]|\d+[.)])\s+")
 
+# A Markdown table row. Kept verbatim by `wrap_doc`.
+TABLE_ROW_RE = re.compile(r"^\s*\|")
+
 
 def wrap_doc(text: str, width: int = 74) -> list[str]:
     """Reflow a paragraph to `width`, preserving blank lines and list items.
@@ -363,6 +371,11 @@ def wrap_doc(text: str, width: int = 74) -> list[str]:
     Each list item is therefore wrapped as its own block with its
     continuation lines indented under the marker, and only the runs of plain
     prose between items are collapsed.
+
+    A Markdown table row (a line starting with `|`) is kept verbatim on its
+    own line: collapsing a table runs its rows together into one paragraph
+    of pipes, which rustdoc renders as text (contract 1.71 added the first
+    table, to `KeyAlgorithm`).
     """
     import textwrap
 
@@ -370,7 +383,13 @@ def wrap_doc(text: str, width: int = 74) -> list[str]:
         """Split a paragraph into prose runs and individual list items."""
         grouped: list[list[str]] = []
         for line in para.split("\n"):
-            if LIST_ITEM_RE.match(line):
+            if TABLE_ROW_RE.match(line) or (
+                grouped and TABLE_ROW_RE.match(grouped[-1][0])
+            ):
+                # A table row, or the first line after one: neither joins
+                # the block above it.
+                grouped.append([line])
+            elif LIST_ITEM_RE.match(line):
                 grouped.append([line])
             elif grouped and grouped[-1] and LIST_ITEM_RE.match(grouped[-1][0]):
                 # A continuation line of the list item above it.
@@ -387,6 +406,9 @@ def wrap_doc(text: str, width: int = 74) -> list[str]:
             out.append("")
             continue
         for block in blocks(para):
+            if block and TABLE_ROW_RE.match(block[0]):
+                out.append(block[0].strip())
+                continue
             collapsed = " ".join(" ".join(block).split())
             if not collapsed:
                 continue

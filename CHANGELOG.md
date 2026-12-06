@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Contract 1.71 (CONTRACT §34.15): ECDSA P-384 and P-521 keys.** Re-vendored
+  `CONTRACT.md`, `openapi.json` and `management-registry.json`;
+  `KeyAlgorithm` gains `EcdsaP384` and `EcdsaP521` and stays an open enum (an
+  unknown value decodes to `KeyAlgorithm::Unknown` with its text, so a
+  `certificates.list` page with one does not fail). `EcdsaP384` is the value
+  for a `Server` certificate a browser will validate.
+- `ca_certificates.generate`, `ca_certificates.generate_signing_ca` and
+  `certificates.generate` refuse a `KeyAlgorithm::Unknown` locally with a
+  `ValidationError`, before any request (§34.4 R-22).
+- §6.1 client identities on P-384 and P-521 (PKCS#8) load and are presented by
+  the REST transport, which also verifies P-384 and P-521 server chains trusted
+  through `with_custom_ca`. The gRPC transport (tonic on rustls's ring
+  provider) cannot sign with or verify P-521: `build_channel` with a P-521
+  client key now fails naming the curve, and so does `build()` when an
+  application installed ring as the process-default rustls provider.
+
 ## [1.4.2] - 2026-12-05
 
 ### Changed

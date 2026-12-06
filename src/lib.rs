@@ -53,6 +53,9 @@ mod sensitive;
 // X-2: shared TLS-scheme guard for transport URLs (REST/gRPC/AMQP). Always
 // compiled (transport modules below are feature-gated but all reuse this).
 mod url_guard;
+// §34.15 (d): names the curve of a §6.1 client key the TLS stack cannot sign with.
+#[cfg(all(any(feature = "rest", feature = "grpc"), not(target_arch = "wasm32")))]
+mod tls_key;
 
 // CONTRACT.md §19 telemetry hooks. Deliberately ungated: the event types are
 // pure data with no transport dependency, so a caller can name them (and write
