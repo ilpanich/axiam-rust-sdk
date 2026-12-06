@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-06
+
 ### Added
 
 - **Contract 1.71 (CONTRACT §34.15): ECDSA P-384 and P-521 keys.** Re-vendored
@@ -24,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provider) cannot sign with or verify P-521: `build_channel` with a P-521
   client key now fails naming the curve, and so does `build()` when an
   application installed ring as the process-default rustls provider.
+
+- P-384 and P-521 client identities and server chains (§34.15 d-f)
+
+- Contract 1.71 KeyAlgorithm EcdsaP384 and EcdsaP521 (§34.15 a-c)
+
+### Changed
+
+- Accept RUSTSEC-2026-0620 (curve25519-dalek AVX-512, nightly-only on 4.1.3)
 
 ## [1.4.2] - 2026-12-05
 
