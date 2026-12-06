@@ -616,8 +616,28 @@ reason: None,
         let (client_builder, bare_builder) =
             (reqwest::Client::builder(), reqwest::Client::builder());
 
+        // §34.15 (d): reqwest signs with the process-default rustls provider
+        // when the application installed one, else with aws-lc-rs. aws-lc-rs
+        // signs with P-521; ring, as an installed default, does not, and the
+        // identity then fails here — at construction — so name the curve.
+        #[cfg(not(target_arch = "wasm32"))]
+        let p521 = self
+            .client_key
+            .as_ref()
+            .is_some_and(|key| crate::tls_key::client_key_is_p521(key.expose()));
+        #[cfg(target_arch = "wasm32")]
+        let p521 = false;
         let http = client_builder.build().map_err(|e| AxiamError::Network {
-            message: format!("failed to construct HTTP client: {e}"),
+            message: if p521 {
+                format!(
+                    "failed to construct HTTP client: the client private key is ECDSA P-521 \
+                     (secp521r1), which the process-default rustls CryptoProvider cannot \
+                     sign with (ring has no P-521 signer); use a P-384 or Ed25519 client \
+                     identity, or aws-lc-rs as the provider (CONTRACT.md §6.1, §34.15 (d)): {e}"
+                )
+            } else {
+                format!("failed to construct HTTP client: {e}")
+            },
             source: Some(Box::new(e)),
         })?;
         let http_bare = bare_builder.build().map_err(|e| AxiamError::Network {

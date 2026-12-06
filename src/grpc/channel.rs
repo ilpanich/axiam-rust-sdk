@@ -119,9 +119,31 @@ pub fn build_channel(base_url: &str, config: &GrpcChannelConfig) -> Result<Chann
             let identity = tonic::transport::Identity::from_pem(cert, key.expose());
             tls = tls.identity(identity);
         }
-        endpoint = endpoint.tls_config(tls).map_err(|e| AxiamError::Network {
-            message: format!("failed to configure gRPC TLS: {e}"),
-            source: Some(Box::new(e)),
+        endpoint = endpoint.tls_config(tls).map_err(|e| {
+            // §34.15 (d): tonic signs with rustls's *ring* provider unless the
+            // application installed a process-default provider, and ring has
+            // no P-521 signer. tonic loads the key here, at construction, so
+            // a P-521 identity fails now rather than at the handshake; say
+            // which curve, since rustls's own message does not.
+            let p521 = config
+                .client_key
+                .as_ref()
+                .is_some_and(|key| crate::tls_key::client_key_is_p521(key.expose()));
+            let message = if p521 {
+                format!(
+                    "failed to configure gRPC TLS: the client private key is ECDSA P-521 \
+                     (secp521r1), which this gRPC transport's TLS stack (rustls on the ring \
+                     provider) cannot sign with; use a P-384 or Ed25519 client identity for \
+                     gRPC, or install aws-lc-rs as the process-default rustls CryptoProvider \
+                     before building the channel (CONTRACT.md §6.1, §34.15 (d)): {e}"
+                )
+            } else {
+                format!("failed to configure gRPC TLS: {e}")
+            };
+            AxiamError::Network {
+                message,
+                source: Some(Box::new(e)),
+            }
         })?;
     }
 
