@@ -57,6 +57,13 @@ mod url_guard;
 #[cfg(all(any(feature = "rest", feature = "grpc"), not(target_arch = "wasm32")))]
 mod tls_key;
 
+// Contract 1.70, CONTRACT.md §6.2: post-quantum key exchange — the capability
+// query, the negotiated-group diagnostics, and (crate-internal) the per-transport
+// rustls provider that offers `X25519MLKEM768` first. Ungated: the query answers
+// `false` for a transport this build does not ship.
+pub mod pq;
+pub use pq::post_quantum_kex_available;
+
 // CONTRACT.md §19 telemetry hooks. Deliberately ungated: the event types are
 // pure data with no transport dependency, so a caller can name them (and write
 // a sink) under any feature set.

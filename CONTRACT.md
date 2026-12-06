@@ -1122,7 +1122,7 @@ supported answer, and "declines on transport X, because …" is.
 
 | SDK | TLS stack per transport (REST / gRPC / AMQP) | Offers `X25519MLKEM768` from | Below that floor |
 |---|---|---|---|
-| rust | _pending_ | _pending_ | _pending_ |
+| rust | reqwest 0.13 on rustls 0.23 / tonic 0.14 dialled through the SDK's own rustls 0.23 connector / lapin 4 dialled through the SDK's own rustls 0.23 connector; each a per-connection `ClientConfig` (`builder_with_provider`) on a copy of the process-default provider, else aws-lc-rs (REST, AMQP) or ring (gRPC), with `X25519MLKEM768` first (from aws-lc-rs where the provider lacks it); never `install_default` | axiam-sdk 1.5.x with §6.2, on every supported Rust (≥ 1.89), all three transports: aws-lc-rs is always linked; X25519 second key share, P-256 kept; negotiated group via `negotiated_key_exchange_group` | no floor in a native build; declines on the wasm REST build, because the browser owns TLS (query `false`); a FIPS-mode process-default provider without the group is left classical (query `false`); caller-built tonic/lapin channels are not described |
 | typescript | _pending_ | _pending_ | _pending_ |
 | python | _pending_ | _pending_ | _pending_ |
 | java | _pending_ | _pending_ | _pending_ |

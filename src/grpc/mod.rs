@@ -36,7 +36,7 @@ pub mod userinfo;
 #[path = "../gen/axiam.v1.rs"]
 pub mod r#gen;
 
-pub use channel::{GrpcChannelConfig, build_channel};
+pub use channel::{GrpcChannelConfig, build_channel, build_channel_with_diagnostics};
 pub use client::{AccessDecision, AuthzGrpcClient, CheckAccessRequest, RefreshFn};
 pub use interceptor::AuthInterceptor;
 pub use token::{RptPermission, TokenGrpcClient, TokenIntrospection, TokenStatus, TokenValidation};
