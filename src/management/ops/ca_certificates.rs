@@ -93,6 +93,7 @@ impl<'c> CaCertificates<'c> {
         &self,
         body: &models::CreateCaCertificateRequest,
     ) -> Result<models::GeneratedCaCertificate, AxiamError> {
+        crate::management::checks::ca_key_algorithm_is_known(body)?;
         let org_id = self.scope.org(self.client, "ca_certificates.generate")?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
@@ -263,6 +264,7 @@ impl<'c> CaCertificates<'c> {
         tenant_id: Uuid,
         body: &models::CreateIntermediateCaRequest,
     ) -> Result<models::GeneratedCaCertificate, AxiamError> {
+        crate::management::checks::signing_ca_key_algorithm_is_known(body)?;
         let org_id = self
             .scope
             .org(self.client, "ca_certificates.generate_signing_ca")?;

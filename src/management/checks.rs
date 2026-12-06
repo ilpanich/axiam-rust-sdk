@@ -29,6 +29,50 @@ pub(crate) fn parse_sp_metadata_exactly_one(
     }
 }
 
+/// Contract 1.71 §34.15 (c), §34.4 R-22: `key_algorithm` is an open
+/// enumeration, and a value this SDK decoded without knowing it
+/// ([`models::KeyAlgorithm::Unknown`]) is never sent. It is refused here, as a
+/// local `ValidationError` naming the value, before any request: the server
+/// would refuse it anyway, and an SDK must not leave that refusal to the server.
+/// The four known values, `EcdsaP384` and `EcdsaP521` included, pass untouched.
+fn key_algorithm_is_known(
+    operation: &'static str,
+    key_algorithm: &models::KeyAlgorithm,
+) -> Result<(), AxiamError> {
+    match key_algorithm {
+        models::KeyAlgorithm::Unknown(value) => Err(local_refusal(
+            operation,
+            "key_algorithm",
+            format!(
+                "{value:?} is a key algorithm this SDK decoded but does not know, and an \
+                 unknown value is never sent (CONTRACT.md §34.15 (c), §34.4 R-22)"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `ca_certificates.generate`: see [`key_algorithm_is_known`].
+pub(crate) fn ca_key_algorithm_is_known(
+    body: &models::CreateCaCertificateRequest,
+) -> Result<(), AxiamError> {
+    key_algorithm_is_known("ca_certificates.generate", &body.key_algorithm)
+}
+
+/// `ca_certificates.generate_signing_ca`: see [`key_algorithm_is_known`].
+pub(crate) fn signing_ca_key_algorithm_is_known(
+    body: &models::CreateIntermediateCaRequest,
+) -> Result<(), AxiamError> {
+    key_algorithm_is_known("ca_certificates.generate_signing_ca", &body.key_algorithm)
+}
+
+/// `certificates.generate`: see [`key_algorithm_is_known`].
+pub(crate) fn certificate_key_algorithm_is_known(
+    body: &models::CreateCertificateRequest,
+) -> Result<(), AxiamError> {
+    key_algorithm_is_known("certificates.generate", &body.key_algorithm)
+}
+
 impl models::ParseSamlSpMetadata {
     /// A request for the server to fetch the SP's metadata from `url`
     /// (`https` only, through its SSRF guard).

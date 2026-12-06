@@ -84,6 +84,7 @@ impl<'c> Certificates<'c> {
         &self,
         body: &models::CreateCertificateRequest,
     ) -> Result<models::GeneratedCertificate, AxiamError> {
+        crate::management::checks::certificate_key_algorithm_is_known(body)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "certificates.generate",
