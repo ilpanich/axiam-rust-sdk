@@ -31,10 +31,14 @@
 //! backwards for a security check: an input nobody can parse is the one to
 //! refuse, not the one to wave through. It is now an error.
 
-use lapin::tcp::{OwnedIdentity, OwnedTLSConfig};
+use std::sync::Arc;
+
+use lapin::tcp::{AsyncTcpStream, RustlsConnector};
+use lapin::uri::AMQPUri;
 use lapin::{Connection, ConnectionProperties};
 
 use crate::error::AxiamError;
+use crate::pq::KexDiagnostics;
 
 /// TLS material for an `amqps://` broker connection (§8b).
 ///
@@ -66,17 +70,15 @@ pub struct AmqpTlsConfig {
     ///
     /// # This ADDS a root; it does not replace the platform store
     ///
-    /// Setting this does **not** narrow the trust set to your CA. lapin hands
-    /// the bundle to `tcp-stream`, whose rustls backend calls
-    /// `add_parsable_certificates` on top of the platform verifier's existing
-    /// roots — so afterwards, a certificate for the broker's hostname issued by
-    /// *any* publicly trusted CA is still accepted. The trust set got wider,
-    /// not narrower, which is the opposite of what "pin my private broker CA"
-    /// usually means.
+    /// Setting this does **not** narrow the trust set to your CA. The bundle is
+    /// added to the platform verifier's existing roots, exactly as lapin's
+    /// own rustls backend adds it — so afterwards, a certificate for the
+    /// broker's hostname issued by *any* publicly trusted CA is still
+    /// accepted. The trust set got wider, not narrower, which is the opposite
+    /// of what "pin my private broker CA" usually means.
     ///
-    /// There is no configuration here that changes that: `OwnedTLSConfig`
-    /// carries only an identity and a certificate chain, with no hook for a
-    /// rustls `ClientConfig`. To genuinely restrict trust, restrict it at the
+    /// There is no configuration here that changes that. To genuinely
+    /// restrict trust, restrict it at the
     /// platform trust store, or authenticate the broker with mutual TLS via
     /// [`Self::client_cert_pem`] — a stronger statement than root pinning
     /// anyway. This matches the server's own `AmqpTlsConfig`, which documents
@@ -119,20 +121,55 @@ impl AmqpTlsConfig {
             && self.client_key_pem.is_none()
     }
 
-    fn to_owned_tls_config(&self) -> OwnedTLSConfig {
-        let identity = match (&self.client_cert_pem, &self.client_key_pem) {
-            (Some(cert), Some(key)) => Some(OwnedIdentity::PKCS8 {
-                pem: cert.clone(),
-                key: key.clone(),
-            }),
+    /// The broker connection's rustls `ClientConfig` (§8b, CONTRACT.md §6.2).
+    ///
+    /// What lapin's rustls backend would build — the platform verifier with
+    /// [`Self::ca_cert_pem`] added, the client identity — from the provider it
+    /// would choose (the process default, else aws-lc-rs), except that the
+    /// key-exchange preference puts `X25519MLKEM768` first. Unlike lapin's
+    /// backend, it never installs that provider as the process default.
+    fn rustls_config(
+        &self,
+        diagnostics: &KexDiagnostics,
+    ) -> Result<rustls::ClientConfig, AxiamError> {
+        let invalid = |detail: String| AxiamError::network(format!("AMQP TLS: {detail}"));
+        let provider = crate::pq::aws_lc_transport_provider();
+        let roots = match &self.ca_cert_pem {
+            // As in lapin's backend: a bundle without certificates adds no
+            // roots, and a malformed certificate block is an error.
+            Some(pem) => crate::pq::pem_certificates(pem.as_bytes())
+                .map_err(|e| invalid(format!("ca_cert_pem: {e}")))?,
+            None => Vec::new(),
+        };
+        let verifier = crate::pq::platform_verifier(roots, provider.clone()).map_err(invalid)?;
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| invalid(e.to_string()))?
+            // Not a relaxation: `dangerous()` is merely how rustls names
+            // "bring your own verifier", and the one brought is the platform
+            // verifier, as lapin's backend installs it.
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier));
+        let mut config = match (&self.client_cert_pem, &self.client_key_pem) {
+            (Some(cert), Some(key)) => {
+                let chain = crate::pq::pem_certificates(cert).map_err(invalid)?;
+                if chain.is_empty() {
+                    return Err(invalid(
+                        "client_cert_pem holds no PEM certificate".to_string(),
+                    ));
+                }
+                let key = crate::pq::pem_private_key(key).map_err(invalid)?;
+                builder
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| invalid(format!("unusable client identity: {e}")))?
+            }
             // The mismatched cases are rejected by `validate`, which
             // `connect_amqps` runs before reaching here.
-            _ => None,
+            _ => builder.with_no_client_auth(),
         };
-        OwnedTLSConfig {
-            identity,
-            cert_chain: self.ca_cert_pem.clone(),
-        }
+        // §6.2 rule 5: record the group each handshake negotiated.
+        config.resumption = diagnostics.resumption();
+        Ok(config)
     }
 }
 
@@ -173,25 +210,75 @@ pub fn ensure_amqps(amqp_url: &str) -> Result<(), AxiamError> {
 /// Both checks run **before** a socket is opened. A configuration fault
 /// discovered at connect time arrives as a network error that says nothing
 /// about what to fix.
+///
+/// The connection offers the post-quantum hybrid group `X25519MLKEM768` first
+/// (CONTRACT.md §6.2); a broker that does not support it negotiates X25519 or
+/// P-256 and nothing fails.
 pub async fn connect_amqps(amqp_url: &str, tls: &AmqpTlsConfig) -> Result<Connection, AxiamError> {
+    connect_amqps_with_diagnostics(amqp_url, tls)
+        .await
+        .map(|(connection, _)| connection)
+}
+
+/// [`connect_amqps`], plus a handle that reads the key-exchange group the
+/// connection's TLS 1.3 handshake negotiated with the broker (CONTRACT.md §6.2
+/// rule 5) — after a reconnect, the latest one's.
+pub async fn connect_amqps_with_diagnostics(
+    amqp_url: &str,
+    tls: &AmqpTlsConfig,
+) -> Result<(Connection, KexDiagnostics), AxiamError> {
     ensure_amqps(amqp_url)?;
     tls.validate()?;
+    let uri: AMQPUri = amqp_url
+        .parse()
+        .map_err(|e| AxiamError::network(format!("invalid AMQP url: {e}")))?;
+    let diagnostics = KexDiagnostics::default();
+    let connector = Arc::new(RustlsConnector::from(tls.rustls_config(&diagnostics)?));
 
-    // `connect_with_config` is lapin's only TLS-carrying entry point, and it
+    // `Connection::connector` is lapin's custom-transport entry point, and it
     // also requires an explicit runtime — so resolve the same default runtime
     // `Connection::connect` would have picked rather than introducing a second
     // runtime story for the TLS path.
     let runtime = lapin::runtime::default_runtime()
         .map_err(|e| AxiamError::network(format!("failed to resolve the AMQP runtime: {e}")))?;
 
-    Connection::connect_with_config(
-        amqp_url,
-        ConnectionProperties::default(),
-        tls.to_owned_tls_config(),
+    // The dial lapin's own `connect_with_config` performs — resolve, connect,
+    // TLS, under the URL's `connection_timeout` — with this crate's TLS
+    // configuration in place of the one lapin's backend would build. lapin
+    // calls it again on reconnect.
+    let connection = Connection::connector(
+        uri,
         runtime,
+        async move |uri: AMQPUri, runtime| {
+            use async_rs::traits::*;
+            let host = uri.authority.host.clone();
+            let dial = async {
+                let addrs = runtime.to_socket_addrs((host.clone(), uri.authority.port));
+                AsyncTcpStream::connect(&runtime, addrs)
+                    .await?
+                    .into_rustls(&connector, &host)
+                    .await
+            };
+            let stream = match uri.query.connection_timeout() {
+                Some(timeout) => {
+                    let deadline = async {
+                        runtime.sleep(timeout).await;
+                        Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                    };
+                    futures_util::future::select(Box::pin(dial), Box::pin(deadline))
+                        .await
+                        .factor_first()
+                        .0
+                }
+                None => dial.await,
+            };
+            Ok(stream?)
+        },
+        ConnectionProperties::default(),
     )
     .await
-    .map_err(|e| AxiamError::network(format!("failed to connect to AMQP broker: {e}")))
+    .map_err(|e| AxiamError::network(format!("failed to connect to AMQP broker: {e}")))?;
+    Ok((connection, diagnostics))
 }
 
 #[cfg(test)]
@@ -287,23 +374,56 @@ mod tests {
         }
     }
 
-    /// The CA bundle must actually reach lapin's TLS config — the gap that made
-    /// rule 2 unimplementable was precisely that nothing carried it there.
+    /// The TLS material must actually reach the connection's rustls
+    /// configuration — the gap that made rule 2 unimplementable was precisely
+    /// that nothing carried it there.
     #[test]
-    fn tls_material_reaches_lapins_owned_config() {
+    fn tls_material_reaches_the_rustls_config() {
+        let ca = rcgen::generate_simple_self_signed(vec!["broker.example".into()]).unwrap();
+        let client = rcgen::generate_simple_self_signed(vec!["device".into()]).unwrap();
         let cfg = AmqpTlsConfig {
-            ca_cert_pem: Some("ca-pem".into()),
-            client_cert_pem: Some(b"cert-pem".to_vec()),
-            client_key_pem: Some(b"key-pem".to_vec()),
+            ca_cert_pem: Some(ca.cert.pem()),
+            client_cert_pem: Some(client.cert.pem().into_bytes()),
+            client_key_pem: Some(client.signing_key.serialize_pem().into_bytes()),
         };
-        let owned = cfg.to_owned_tls_config();
-        assert_eq!(owned.cert_chain.as_deref(), Some("ca-pem"));
-        match owned.identity {
-            Some(OwnedIdentity::PKCS8 { pem, key }) => {
-                assert_eq!(pem, b"cert-pem".to_vec());
-                assert_eq!(key, b"key-pem".to_vec());
-            }
-            other => panic!("expected a PKCS8 client identity, got {other:?}"),
-        }
+        let config = cfg
+            .rustls_config(&KexDiagnostics::default())
+            .expect("a CA bundle and a client identity build a TLS config");
+        assert!(config.client_auth_cert_resolver.has_certs());
+        assert!(crate::pq::offers_hybrid_first(config.crypto_provider()));
+    }
+
+    #[test]
+    fn unusable_tls_material_is_refused_before_dialling() {
+        let corrupt = AmqpTlsConfig {
+            ca_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nnot-valid-base64-!!!\n-----END CERTIFICATE-----\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let err = corrupt
+            .rustls_config(&KexDiagnostics::default())
+            .expect_err("a malformed CA certificate must fail before dialling");
+        assert!(format!("{err}").contains("ca_cert_pem"), "got: {err}");
+
+        let bad_key = AmqpTlsConfig {
+            client_cert_pem: Some(
+                rcgen::generate_simple_self_signed(vec!["device".into()])
+                    .unwrap()
+                    .cert
+                    .pem()
+                    .into_bytes(),
+            ),
+            client_key_pem: Some(b"key-pem".to_vec()),
+            ..Default::default()
+        };
+        let err = bad_key
+            .rustls_config(&KexDiagnostics::default())
+            .expect_err("a key that does not parse must fail");
+        assert!(
+            !format!("{err}").contains("key-pem"),
+            "no key material: {err}"
+        );
     }
 }

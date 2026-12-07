@@ -521,6 +521,9 @@ reason: None,
         }
 
         let jar = crate::cookies::CookieJar::new();
+        // CONTRACT.md §6.2 rule 5: the group this client's REST handshakes
+        // negotiated. Stays empty in the browser, which owns TLS.
+        let kex = crate::pq::KexDiagnostics::default();
 
         // Everything reqwest lets us configure here — redirect policy, cookie
         // provider, timeouts, custom CA, client identity — exists only on a
@@ -529,8 +532,12 @@ reason: None,
         // is native-only, and the two capabilities a caller could have *asked*
         // for and silently not received (custom CA, client certificate) are
         // refused at the builder methods above rather than dropped here.
+        //
+        // `rest_pq` (§6.2 rule 4): whether this client's REST transport offers
+        // the hybrid group, fixed with its TLS configuration. The browser build
+        // cannot establish it, so it is `false` there.
         #[cfg(not(target_arch = "wasm32"))]
-        let (client_builder, bare_builder) = {
+        let (client_builder, bare_builder, rest_pq) = {
             // Host-isolation (3A, defense in depth): never follow a redirect that
             // leaves our own origin. reqwest strips Authorization/Cookie on a
             // cross-host redirect but forwards custom headers (X-Tenant-ID /
@@ -581,63 +588,35 @@ reason: None,
                 .connect_timeout(connect_timeout)
                 .timeout(request_timeout);
 
-            if let Some(pem) = &self.custom_ca_pem {
-                let cert =
-                    reqwest::Certificate::from_pem(pem).map_err(|e| AxiamError::Network {
-                        message: format!("invalid custom CA PEM: {e}"),
-                        source: None,
-                    })?;
-                bare_builder = bare_builder.add_root_certificate(cert.clone());
-                client_builder = client_builder.add_root_certificate(cert);
-            }
-
-            // §6.1: apply the client-certificate identity (mTLS) to the REST
-            // transport. `reqwest::Identity::from_pem` takes ONE buffer with
-            // the cert chain followed by the private key. This never weakens
-            // server verification — it only adds the client identity we
-            // present.
-            if let (Some(cert), Some(key)) = (&self.client_cert_pem, &self.client_key) {
-                let combined = concat_cert_and_key(cert, key.expose());
-                let identity =
-                    reqwest::Identity::from_pem(&combined).map_err(|e| AxiamError::Network {
-                        message: format!("invalid client certificate / key PEM: {e}"),
-                        source: None,
-                    })?;
-                bare_builder = bare_builder.identity(identity.clone());
-                client_builder = client_builder.identity(identity);
-            }
-            (client_builder, bare_builder)
+            // CONTRACT.md §6, §6.1 and §6.2: the TLS configuration both twins
+            // share — the custom CA, the client identity, and a key-exchange
+            // preference that puts `X25519MLKEM768` first — built here, per
+            // client, rather than by reqwest from the process-default provider.
+            let tls = rest_tls_config(
+                self.custom_ca_pem.as_deref(),
+                self.client_cert_pem
+                    .as_deref()
+                    .zip(self.client_key.as_ref().map(|k| k.expose().as_slice())),
+                &kex,
+            )?;
+            let rest_pq = crate::pq::offers_hybrid_first(tls.crypto_provider());
+            bare_builder = bare_builder.tls_backend_preconfigured(tls.clone());
+            client_builder = client_builder.tls_backend_preconfigured(tls);
+            (client_builder, bare_builder, rest_pq)
         };
 
         // The browser build takes reqwest's defaults, which are the browser's
         // defaults: same-origin credentials, browser redirect handling, no
         // configurable deadline.
         #[cfg(target_arch = "wasm32")]
-        let (client_builder, bare_builder) =
-            (reqwest::Client::builder(), reqwest::Client::builder());
+        let (client_builder, bare_builder, rest_pq) = (
+            reqwest::Client::builder(),
+            reqwest::Client::builder(),
+            false,
+        );
 
-        // §34.15 (d): reqwest signs with the process-default rustls provider
-        // when the application installed one, else with aws-lc-rs. aws-lc-rs
-        // signs with P-521; ring, as an installed default, does not, and the
-        // identity then fails here — at construction — so name the curve.
-        #[cfg(not(target_arch = "wasm32"))]
-        let p521 = self
-            .client_key
-            .as_ref()
-            .is_some_and(|key| crate::tls_key::client_key_is_p521(key.expose()));
-        #[cfg(target_arch = "wasm32")]
-        let p521 = false;
         let http = client_builder.build().map_err(|e| AxiamError::Network {
-            message: if p521 {
-                format!(
-                    "failed to construct HTTP client: the client private key is ECDSA P-521 \
-                     (secp521r1), which the process-default rustls CryptoProvider cannot \
-                     sign with (ring has no P-521 signer); use a P-384 or Ed25519 client \
-                     identity, or aws-lc-rs as the provider (CONTRACT.md §6.1, §34.15 (d)): {e}"
-                )
-            } else {
-                format!("failed to construct HTTP client: {e}")
-            },
+            message: format!("failed to construct HTTP client: {e}"),
             source: Some(Box::new(e)),
         })?;
         let http_bare = bare_builder.build().map_err(|e| AxiamError::Network {
@@ -718,10 +697,86 @@ reason: None,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 principal_scope: std::sync::RwLock::new(None),
                 bearer_credential: std::sync::atomic::AtomicBool::new(false),
+                kex,
+                rest_pq,
             }),
             acting_tenant: self.acting_tenant,
         })
     }
+}
+
+/// The REST transport's rustls `ClientConfig` (CONTRACT.md §6, §6.1, §6.2),
+/// built per client — never by installing a process-default provider.
+///
+/// It is what reqwest's own rustls backend would build — the platform
+/// verifier plus any custom CA, the §6.1 identity, ALPN `http/1.1`, SNI — from
+/// the provider reqwest would choose (the process default, else aws-lc-rs),
+/// except that the key-exchange preference puts `X25519MLKEM768` first
+/// (`crate::pq`). Verification is never relaxed: the only verifier is the
+/// platform's, with the custom CA *added* to it.
+#[cfg(not(target_arch = "wasm32"))]
+fn rest_tls_config(
+    custom_ca_pem: Option<&[u8]>,
+    identity: Option<(&[u8], &[u8])>,
+    kex: &crate::pq::KexDiagnostics,
+) -> Result<rustls::ClientConfig, AxiamError> {
+    let construct = |detail: String| AxiamError::Network {
+        message: format!("failed to construct HTTP client: {detail}"),
+        source: None,
+    };
+    let provider = crate::pq::aws_lc_transport_provider();
+    let roots = match custom_ca_pem {
+        Some(pem) => crate::pq::pem_certificates(pem).map_err(|e| AxiamError::Network {
+            message: format!("invalid custom CA PEM: {e}"),
+            source: None,
+        })?,
+        None => Vec::new(),
+    };
+    let verifier = crate::pq::platform_verifier(roots, provider.clone()).map_err(construct)?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| construct(e.to_string()))?
+        // Not a relaxation: `dangerous()` is merely how rustls names "bring
+        // your own verifier", and the one brought is the platform verifier,
+        // exactly as reqwest installs it.
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
+
+    // §6.1: present the client identity. Server verification is unchanged.
+    let mut config = match identity {
+        Some((cert_pem, key_pem)) => {
+            let invalid = |e: String| AxiamError::Network {
+                message: format!("invalid client certificate / key PEM: {e}"),
+                source: None,
+            };
+            let chain = crate::pq::pem_certificates(cert_pem).map_err(invalid)?;
+            let key = crate::pq::pem_private_key(key_pem).map_err(invalid)?;
+            builder.with_client_auth_cert(chain, key).map_err(|e| {
+                // §34.15 (d): the provider is the process default when the
+                // application installed one, else aws-lc-rs. aws-lc-rs signs
+                // with P-521; ring, as an installed default, does not, and the
+                // identity then fails here — at construction — so name the
+                // curve.
+                if crate::tls_key::client_key_is_p521(key_pem) {
+                    construct(format!(
+                        "the client private key is ECDSA P-521 (secp521r1), which the \
+                         process-default rustls CryptoProvider cannot sign with (ring has \
+                         no P-521 signer); use a P-384 or Ed25519 client identity, or \
+                         aws-lc-rs as the provider (CONTRACT.md §6.1, §34.15 (d)): {e}"
+                    ))
+                } else {
+                    construct(e.to_string())
+                }
+            })?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    // reqwest's own defaults for a build without its `http2` feature.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.enable_sni = true;
+    // §6.2 rule 5: record the group each handshake negotiated.
+    config.resumption = kex.resumption();
+    Ok(config)
 }
 
 /// Concatenate a PEM cert chain and a PEM private key into the single buffer
@@ -834,6 +889,12 @@ pub(crate) struct AxiamClientInner {
     /// session belonged to. It also has no refresh token, so a `401` on it is
     /// surfaced rather than sent to the §9 guard (§6.1 rule 6).
     pub(crate) bearer_credential: std::sync::atomic::AtomicBool,
+    /// CONTRACT.md §6.2 rule 5: the group the REST transport's TLS 1.3
+    /// handshakes negotiated.
+    pub(crate) kex: crate::pq::KexDiagnostics,
+    /// CONTRACT.md §6.2 rule 4: whether the REST transport's own TLS
+    /// configuration offers `X25519MLKEM768` first.
+    pub(crate) rest_pq: bool,
     /// The challenge token from the most recent `login()` call that
     /// returned `mfa_required: true`, so `verify_mfa(code)` can complete
     /// the two-phase flow with only a `code` argument, matching
@@ -1400,6 +1461,33 @@ impl AxiamClient {
             client_key: self.inner.client_key.as_ref().map(|k| k.clone_inner()),
             ..Default::default()
         }
+    }
+
+    /// Whether each TLS transport offers the post-quantum hybrid group
+    /// `X25519MLKEM768` (CONTRACT.md §6.2 rule 4), with `rest` describing
+    /// **this** client's REST transport.
+    ///
+    /// `rest` was fixed when this client was built, from the provider its TLS
+    /// configuration was built with; `grpc` and `amqp` are what
+    /// [`crate::pq::post_quantum_kex_available`] reports for a channel or
+    /// connection dialled now. No network I/O. `false` everywhere in the
+    /// browser build, where the browser owns TLS.
+    pub fn post_quantum_kex_available(&self) -> crate::pq::PostQuantumKexAvailability {
+        let mut availability = crate::pq::post_quantum_kex_available();
+        availability.rest = self.inner.rest_pq;
+        availability
+    }
+
+    /// The key-exchange group this client's most recent completed REST TLS 1.3
+    /// handshake negotiated, as its IANA name — `"X25519MLKEM768"` when the
+    /// server selected the post-quantum hybrid, `"x25519"` for a classical
+    /// one (CONTRACT.md §6.2 rule 5). For diagnostics; not a secret.
+    ///
+    /// `None` before the first handshake, over a plaintext loopback
+    /// `base_url`, when the server negotiated TLS 1.2, and always in the
+    /// browser build.
+    pub fn negotiated_key_exchange_group(&self) -> Option<String> {
+        self.inner.kex.negotiated_key_exchange_group()
     }
 
     /// Store the challenge token from a `login()` call that returned

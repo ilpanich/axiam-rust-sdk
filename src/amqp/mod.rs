@@ -34,4 +34,4 @@ pub use consumer::{ConsumerTarget, EventType, consume, consume_with_tls};
 pub use hmac::{sign_payload, verify_payload};
 pub use messages::{AuditEventMessage, AuthzRequest};
 pub use reactor::{ReactorConfig, ReactorDecision, ReactorEvent, ReactorShutdown, reactor_serve};
-pub use transport::{AmqpTlsConfig, ensure_amqps};
+pub use transport::{AmqpTlsConfig, connect_amqps, connect_amqps_with_diagnostics, ensure_amqps};

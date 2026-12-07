@@ -69,7 +69,7 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
-This SDK conforms to **contract 1.69**: CONTRACT.md §1–§13 and §12.7, §14, §15, §17, §19, §20,
+This SDK conforms to **contract 1.71**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
 §21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36 and §37, with §32.7 and
 §33.2 signed (including §6.1 mTLS, the §10.1 minimum
 local-verification set — **including rule 9, sender-constrained tokens** — and §13 webhook
@@ -88,7 +88,7 @@ the four namespaces contract 1.54–1.57 added, by the contract's design; `netwo
 **Manifest pruning: not offered in any namespace** (§27.10). `plan` never emits a `Delete`, so
 §27.6.2 item 6 and §27.9's "with pruning on" assertion have nothing to bind here.
 
-§12.7, §14, §15, §17, §19, §20, §22, §24, §25, §26, §27, §28.12, §29, §30, §31, §32, §32.7,
+§6.2, §12.7, §14, §15, §17, §19, §20, §22, §24, §25, §26, §27, §28.12, §29, §30, §31, §32, §32.7,
 §33, §36 and §37 are named rather than folded into the range because they landed after this SDK already
 claimed §1–§13: widening the range silently would turn a statement that was true when written
 into a different claim without anyone editing it. The §21.3.1 amendment of contract 1.58 (the
@@ -104,8 +104,9 @@ tenant (see "AMQP authorization requester" below). Contract 1.68 (§34.12) is ca
 §10.1 rules 10-12, `roles` and `scope` read only from their own claims (§11.2 rule 11) and the
 signed authorization response.
 
-Contract 1.71 (§34.15, ECDSA P-384 and P-521 keys) is carried as well; the headline above stays
-at 1.69 because contract 1.70's §6.2 is not part of this claim. `KeyAlgorithm` gains `EcdsaP384`
+Contract 1.70 (§6.2, post-quantum key exchange) is implemented on all three transports — see
+"Post-quantum key exchange" below. Contract 1.71 (§34.15, ECDSA P-384 and P-521 keys) is carried
+as well. `KeyAlgorithm` gains `EcdsaP384`
 and `EcdsaP521` and decodes as an open enum (a value this SDK does not know is
 `KeyAlgorithm::Unknown` holding the text, as `CertificateType` is, §27.13 rule 2); the three
 requests that carry it (`ca_certificates.generate`, `ca_certificates.generate_signing_ca`,
@@ -2515,6 +2516,70 @@ the §24.6a JSON bridge instead.
 - **TLS** (§6): strict TLS verification against the system trust store is always on. The only
   escape hatch is `with_custom_ca(pem)` for development environments with self-signed
   certificates — there is no API surface that disables or skips certificate verification.
+
+### Post-quantum key exchange (contract 1.70, CONTRACT.md §6.2)
+
+Every TLS connection this SDK dials itself offers the hybrid group **`X25519MLKEM768`**
+(ML-KEM-768 + X25519) as its **first** TLS 1.3 key-exchange preference, with or without a §6.1
+client certificate, and keeps X25519 (sent as a second key share in the same `ClientHello`, so a
+classical server answers without a `HelloRetryRequest`) and P-256 as fallbacks. It never
+*requires* the group: a server that does not select it gets a classical handshake and nothing
+fails. There is no "require post-quantum" switch. AXIAM's own listeners (1.5.0) support the
+group, and rustls picks the first group *in the client's order*, so these connections are
+post-quantum end to end; a broker or proxy in front of AXIAM negotiates whatever it supports.
+
+| Transport | TLS stack | Offers `X25519MLKEM768` from | Below that floor |
+|---|---|---|---|
+| REST (`rest`) | reqwest 0.13 on rustls 0.23 | this release (1.5.x + §6.2), any supported Rust (≥ 1.89): aws-lc-rs is linked and supplies the group | not reachable in a native build; the browser build (`axiam-sdk-wasm`) leaves TLS to the browser and reports `false` |
+| gRPC (`grpc`) | tonic 0.14, dialled through this crate's rustls 0.23 connector | same | same; tonic's own TLS would have dialled classically on *ring* |
+| AMQP (`amqp`) | lapin 4, dialled through this crate's rustls 0.23 connector | same | same |
+
+**How, without global state.** Each transport builds its own rustls `ClientConfig` with
+`builder_with_provider`, from a *copy* of the provider it would otherwise have used — the
+process-default `CryptoProvider` if the application installed one, else aws-lc-rs (REST, AMQP) or
+*ring* (gRPC, which therefore still signs as before; see §34.15 below) — with `X25519MLKEM768`
+moved first, taken from aws-lc-rs when the provider has none (ring never does). The SDK never
+calls `CryptoProvider::install_default` (lapin's own rustls backend would have, on first connect;
+the SDK no longer uses that path) and never modifies a client, channel or connection you built.
+One provider is left as it is: a FIPS-mode provider that does not list the group, since adding
+one would change what it was chosen to guarantee. That transport is then classical and the query
+says so.
+
+**The capability query** — `axiam_sdk::post_quantum_kex_available()` returns a
+`PostQuantumKexAvailability { rest, grpc, amqp }`, derived from the provider each transport would
+build now (a transport not compiled in reads `false`); no network I/O.
+`AxiamClient::post_quantum_kex_available()` is the same with `rest` describing that client's
+REST transport, whose provider was fixed when it was built. **A caller-supplied object is not
+reported**: a tonic `Channel` you built yourself and passed to `AuthzGrpcClient::new`, or a lapin
+`Channel` passed to `AuthzRequester::new`, is yours — the SDK cannot see into it, makes no claim
+about it, and treat its answer as `false` unless you configured it yourself.
+
+**The negotiated group** (rule 5) — `AxiamClient::negotiated_key_exchange_group()`, and the
+`KexDiagnostics` returned by `grpc::build_channel_with_diagnostics` and
+`amqp::connect_amqps_with_diagnostics`, read the IANA name (`"X25519MLKEM768"`, `"x25519"`, …) of
+the most recent completed TLS 1.3 handshake on that transport; `None` before the first, over a
+plaintext loopback URL, or when TLS 1.2 was negotiated.
+
+```rust,no_run
+# fn run() -> Result<(), Box<dyn std::error::Error>> {
+# async fn f() -> Result<(), Box<dyn std::error::Error>> {
+use axiam_sdk::client::AxiamClient;
+
+let client = AxiamClient::builder()
+    .base_url("https://iam.example.com")?
+    .tenant_slug("acme")
+    .build()?;
+assert!(client.post_quantum_kex_available().rest);
+client.login("user@example.com", "password").await?;
+println!("{:?}", client.negotiated_key_exchange_group()); // Some("X25519MLKEM768")
+# Ok(()) }
+# Ok(()) }
+```
+
+`tests/pq_kex_test.rs` runs the three §6.2 tests on all three transports against in-process
+rustls/aws-lc-rs TLS 1.3 servers — hybrid-only (asserted according to the query: success and
+`X25519MLKEM768` where it says `true`, a refused handshake where it says `false`), X25519-only,
+and no process-default provider before or after — so CI needs no OpenSSL 3.5 or Go.
 
 ### mTLS / client certificates (§6.1)
 

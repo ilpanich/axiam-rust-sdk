@@ -75,7 +75,13 @@ default = ["rest", "grpc", "amqp", "opaque"]
 # `jsonwebtoken` -> `ed25519-dalek` — so, exactly like `sha2`/`getrandom`/
 # `base64` above, this only promotes an already-present crate to a named direct
 # dependency for the code path that needs it. No new supply-chain surface.
-rest = ["dep:reqwest", "dep:ring", "dep:zeroize", "dep:sha2", "dep:getrandom", "dep:base64", "dep:hmac", "dep:hex", "dep:subtle"]
+#
+# `rustls`/`rustls-platform-verifier` (contract 1.70, CONTRACT.md §6.2): the
+# REST transport builds its own rustls `ClientConfig`, so it can put
+# `X25519MLKEM768` first in its own handshakes without installing a
+# process-default provider (rule 3). Both are already in the graph through
+# reqwest's `rustls` feature; this names them.
+rest = ["dep:reqwest", "dep:ring", "dep:zeroize", "dep:sha2", "dep:getrandom", "dep:base64", "dep:hmac", "dep:hex", "dep:subtle", "dep:rustls", "dep:rustls-platform-verifier"]
 # CONTRACT.md §23 OPAQUE (RFC 9807). Its own feature, and in `default`, because
 # it is genuinely optional for a consumer: it is the only thing in this crate
 # that pulls an elliptic-curve stack and an Argon2/scrypt implementation, and a
@@ -92,13 +98,27 @@ opaque = ["dep:axiam-opaque", "rest"]
 # `base64`: reading the curve of a §6.1 client key, so a P-521 key the ring
 # provider cannot sign with is refused naming the curve (contract 1.71,
 # §34.15 (d)). Already in the graph through `tonic`.
-grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:base64"]
+#
+# Everything after `base64` (contract 1.70, CONTRACT.md §6.2): the gRPC channel dials through its
+# own rustls connector instead of tonic's, because tonic chooses the `ring`
+# provider, which has no ML-KEM, and offers no way to hand it a provider. The
+# channel keeps signing with ring (so §34.15 (d) is unchanged) and takes the
+# `X25519MLKEM768` key-exchange group from aws-lc-rs, per connection. Every
+# crate here is already in the graph through tonic and reqwest.
+grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:base64", "dep:rustls", "rustls?/ring", "dep:tokio-rustls", "dep:hyper-util", "dep:rustls-native-certs", "tokio/net"]
 # `tracing` is a required (non-optional) dependency of `amqp`, not gated by
 # `observability`: the CONTRACT.md §8.4 security-event log on HMAC
 # verification failure is a mandatory correctness/security control (T-16-11),
 # not optional diagnostic instrumentation, so it must always be emitted
 # regardless of whether the crate-wide `observability` feature is enabled.
-amqp = ["dep:lapin", "dep:hmac", "dep:sha2", "dep:hex", "dep:futures-util", "dep:tracing", "dep:chrono", "dep:subtle"]
+#
+# `rustls`, `rustls-platform-verifier` and `async-rs` (contract 1.70, CONTRACT.md
+# §6.2): the broker connection is dialled through lapin's custom-connector entry
+# point with a rustls `ClientConfig` this crate builds, so `X25519MLKEM768` is
+# offered first and lapin's TLS stack never installs a process-default rustls
+# provider on our behalf (rule 3). All three are already in the graph through
+# lapin.
+amqp = ["dep:lapin", "dep:hmac", "dep:sha2", "dep:hex", "dep:futures-util", "dep:tracing", "dep:chrono", "dep:subtle", "dep:rustls", "dep:rustls-platform-verifier", "dep:async-rs"]
 observability = ["dep:tracing"]
 # §10 middleware/route-guard: the Actix-Web `FromRequest` extractor
 # (`AxiamUser`). Off by default so the core SDK does not pull actix-web
@@ -414,6 +434,18 @@ required-features = ["rest"]
 ring = { version = "0.17", optional = true }
 zeroize = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "cookies", "form"], optional = true }
+# Contract 1.70, CONTRACT.md §6.2: post-quantum key exchange. Each transport
+# builds its own rustls `ClientConfig` from a per-connection provider whose
+# first key-exchange group is `X25519MLKEM768` (src/pq.rs). `aws_lc_rs` is the
+# provider that implements ML-KEM; ring does not. No process-default provider
+# is ever installed. Every crate below is already in the dependency graph
+# through reqwest, tonic or lapin; these entries name them.
+rustls = { version = "0.23.27", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, optional = true }
+hyper-util = { version = "0.1.11", features = ["tokio"], optional = true }
+async-rs = { version = "0.8.13", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # No `rustls`, no `cookies`: see above. `json` and `form` are the two body

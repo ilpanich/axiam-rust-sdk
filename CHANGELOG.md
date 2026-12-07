@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Contract 1.70 (CONTRACT §6.2): post-quantum key exchange.** REST, gRPC and
+  AMQP connections offer `X25519MLKEM768` as their first TLS 1.3 key-exchange
+  group, with X25519 and P-256 as fallbacks and never required. Each transport
+  builds its own rustls `ClientConfig` from a copy of the provider it would
+  have used (the process default, else aws-lc-rs for REST/AMQP and ring for
+  gRPC), with the hybrid group taken from aws-lc-rs where needed; no
+  process-default provider is installed.
+- `axiam_sdk::post_quantum_kex_available()` and
+  `AxiamClient::post_quantum_kex_available()` (capability query, per
+  transport); `AxiamClient::negotiated_key_exchange_group()`,
+  `grpc::build_channel_with_diagnostics` and
+  `amqp::connect_amqps_with_diagnostics` (negotiated group, rule 5).
+
+### Changed
+
+- The gRPC channel dials through the SDK's own rustls connector instead of
+  tonic's TLS, and the AMQP connection through lapin's custom-connector entry
+  point instead of its rustls backend, which installed a process-default
+  rustls provider on first use. Trust stores, custom CAs and client identities
+  are unchanged.
+
 ## [1.5.0] - 2026-12-06
 
 ### Added
