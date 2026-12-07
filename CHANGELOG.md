@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-07
+
 ### Added
 
 - **Contract 1.70 (CONTRACT §6.2): post-quantum key exchange.** REST, gRPC and
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `grpc::build_channel_with_diagnostics` and
   `amqp::connect_amqps_with_diagnostics` (negotiated group, rule 5).
 
+- Contract 1.70 post-quantum key exchange (§6.2)
+
 ### Changed
 
 - The gRPC channel dials through the SDK's own rustls connector instead of
@@ -29,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   point instead of its rustls backend, which installed a process-default
   rustls provider on first use. Trust stores, custom CAs and client identities
   are unchanged.
+
+- re-sync CONTRACT.md at contract version 1.71
+
+- Mint the login password instead of a literal
+
+- re-sync CONTRACT.md with all eleven §6.2 posture rows
 
 ## [1.5.0] - 2026-12-06
 
