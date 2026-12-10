@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-10
+
+### Changed
+
+- Bump actions/setup-node from 7.1.0 to 7.2.0
+
+- Bump taiki-e/install-action from 2.90.11 to 2.90.13
+
 ## [1.5.1] - 2026-12-07
 
 ### Added
