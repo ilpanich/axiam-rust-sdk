@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.7] - 2026-12-15
+
+### Changed
+
+- Bump github/codeql-action/upload-sarif
+
+- Bump dtolnay/rust-toolchain
+
+- Bump taiki-e/install-action from 2.90.13 to 2.91.0
+
+- re-sync CONTRACT.md, openapi.json and the management registry
+
 ## [1.5.6] - 2026-12-10
 
 ### Changed
