@@ -360,8 +360,8 @@ jobs:
       - name: Assert the tagged commit is an ancestor of origin/main
         run: |
           set -euo pipefail
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
             echo "::error::Tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is NOT on origin/main. Release tags must be cut from main."
             exit 1
           fi
@@ -527,7 +527,9 @@ jobs:
       # way an integrator can tie a downloaded .crate back to the workflow that
       # built it:
       #
-      #   gh attestation verify axiam-sdk-<version>.crate --repo ilpanich/axiam-rust-sdk
+      #   gh attestation verify axiam-sdk-<version>.crate --repo ilpanich/axiam-rust-sdk \
+      #       --signer-workflow ilpanich/axiam-rust-sdk/.github/workflows/sdk-ci-rust.yml \
+      #       --source-ref refs/tags/v<version>
       #
       # The subjects are the tarballs the `cargo package` steps retained. They
       # are the exact bytes crates.io serves — not a re-packaged lookalike:
