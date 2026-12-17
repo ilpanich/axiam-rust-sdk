@@ -184,7 +184,8 @@ pub fn build_channel_with_diagnostics(
 /// The gRPC transport's rustls `ClientConfig`: what tonic's own TLS would
 /// build (native roots plus any custom CA, the §6.1 identity, ALPN `h2`) from
 /// the provider tonic would choose (the process default, else *ring*), except
-/// that the key-exchange preference puts `X25519MLKEM768` first.
+/// that the key-exchange preference puts `X25519MLKEM768` first and TLS 1.3 is
+/// the only protocol version offered (CONTRACT.md §6.3).
 fn grpc_tls_config(
     config: &GrpcChannelConfig,
     diagnostics: &KexDiagnostics,
@@ -207,7 +208,7 @@ fn grpc_tls_config(
     }
 
     let builder = ClientConfig::builder_with_provider(crate::pq::ring_transport_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(crate::pq::TLS_PROTOCOL_VERSIONS)
         .map_err(|e| configure(e.to_string()))?
         .with_root_certificates(roots);
 

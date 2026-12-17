@@ -33,6 +33,17 @@
 //! guarantee, so the transport stays classical and the capability query says
 //! so.
 //!
+//! # TLS 1.3 minimum (contract 1.73, CONTRACT.md §6.3)
+//!
+//! The same three `ClientConfig`s are built with `with_protocol_versions`
+//! listing TLS 1.3 alone, so a peer capped at TLS 1.2 fails the handshake as
+//! the transport's ordinary network error. Like the group order, the floor is
+//! per transport, never process-wide, and nothing lowers it. JWKS and
+//! discovery fetches ride the REST client's `reqwest::Client`, and the §6.1
+//! identity is presented on these same configs, so both inherit it. A
+//! `reqwest::Client`, tonic `Channel` or lapin `Channel` the caller built and
+//! handed in is the caller's, and so is its floor (§6.3 rule 4).
+//!
 //! # The capability query
 //!
 //! [`post_quantum_kex_available`] reports, per transport compiled into this
@@ -109,8 +120,8 @@ impl KexDiagnostics {
     /// transport negotiated.
     ///
     /// `None` until a TLS 1.3 handshake has completed: before the first
-    /// connection, over a plaintext loopback URL, or when the peer negotiated
-    /// TLS 1.2 (whose key exchange rustls does not report this way).
+    /// connection, or over a plaintext loopback URL. Every transport the SDK
+    /// dials refuses TLS 1.2 (CONTRACT.md §6.3).
     pub fn negotiated_key_exchange_group(&self) -> Option<String> {
         self.last
             .lock()
@@ -142,6 +153,14 @@ mod native {
     use rustls::pki_types::ServerName;
 
     use super::KexDiagnostics;
+
+    /// The protocol versions every `ClientConfig` this SDK builds offers:
+    /// TLS 1.3 only (CONTRACT.md §6.3 rule 1). Set per transport with
+    /// `with_protocol_versions`, never process-wide (rule 2), and no API
+    /// lowers it (rule 3): a peer capped at TLS 1.2 fails the handshake with
+    /// rustls's `PeerIncompatible(Tls12NotOffered…)` / protocol-version alert.
+    pub(crate) const TLS_PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+        &[&rustls::version::TLS13];
 
     /// The IANA name of a TLS `NamedGroup`, as CONTRACT.md §6.2 rule 5 spells
     /// it; an unregistered code point reads as its hex value.

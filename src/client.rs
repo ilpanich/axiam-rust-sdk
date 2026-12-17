@@ -705,14 +705,14 @@ reason: None,
     }
 }
 
-/// The REST transport's rustls `ClientConfig` (CONTRACT.md §6, §6.1, §6.2),
-/// built per client — never by installing a process-default provider.
+/// The REST transport's rustls `ClientConfig` (CONTRACT.md §6, §6.1, §6.2,
+/// §6.3), built per client — never by installing a process-default provider.
 ///
 /// It is what reqwest's own rustls backend would build — the platform
 /// verifier plus any custom CA, the §6.1 identity, ALPN `http/1.1`, SNI — from
 /// the provider reqwest would choose (the process default, else aws-lc-rs),
 /// except that the key-exchange preference puts `X25519MLKEM768` first
-/// (`crate::pq`). Verification is never relaxed: the only verifier is the
+/// (`crate::pq`) and TLS 1.3 is the only protocol version offered (§6.3). Verification is never relaxed: the only verifier is the
 /// platform's, with the custom CA *added* to it.
 #[cfg(not(target_arch = "wasm32"))]
 fn rest_tls_config(
@@ -734,7 +734,7 @@ fn rest_tls_config(
     };
     let verifier = crate::pq::platform_verifier(roots, provider.clone()).map_err(construct)?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(crate::pq::TLS_PROTOCOL_VERSIONS)
         .map_err(|e| construct(e.to_string()))?
         // Not a relaxation: `dangerous()` is merely how rustls names "bring
         // your own verifier", and the one brought is the platform verifier,
@@ -1484,8 +1484,8 @@ impl AxiamClient {
     /// one (CONTRACT.md §6.2 rule 5). For diagnostics; not a secret.
     ///
     /// `None` before the first handshake, over a plaintext loopback
-    /// `base_url`, when the server negotiated TLS 1.2, and always in the
-    /// browser build.
+    /// `base_url`, and always in the browser build. (A TLS 1.2 server is
+    /// refused outright, CONTRACT.md §6.3.)
     pub fn negotiated_key_exchange_group(&self) -> Option<String> {
         self.inner.kex.negotiated_key_exchange_group()
     }

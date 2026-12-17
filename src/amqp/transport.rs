@@ -126,7 +126,8 @@ impl AmqpTlsConfig {
     /// What lapin's rustls backend would build — the platform verifier with
     /// [`Self::ca_cert_pem`] added, the client identity — from the provider it
     /// would choose (the process default, else aws-lc-rs), except that the
-    /// key-exchange preference puts `X25519MLKEM768` first. Unlike lapin's
+    /// key-exchange preference puts `X25519MLKEM768` first and TLS 1.3 is the
+    /// only protocol version offered (CONTRACT.md §6.3). Unlike lapin's
     /// backend, it never installs that provider as the process default.
     fn rustls_config(
         &self,
@@ -143,7 +144,7 @@ impl AmqpTlsConfig {
         };
         let verifier = crate::pq::platform_verifier(roots, provider.clone()).map_err(invalid)?;
         let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(crate::pq::TLS_PROTOCOL_VERSIONS)
             .map_err(|e| invalid(e.to_string()))?
             // Not a relaxation: `dangerous()` is merely how rustls names
             // "bring your own verifier", and the one brought is the platform

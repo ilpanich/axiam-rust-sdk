@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Contract 1.73 (CONTRACT.md §6.3, §34.17): TLS 1.3 minimum.** The REST client (including JWKS,
+  discovery and §6.1 mTLS calls), the gRPC channel and the AMQP connection now build their rustls
+  `ClientConfig` with TLS 1.3 as the only protocol version, per client and with no opt-out; a
+  TLS 1.2-only peer fails the handshake as `AxiamError::Network`. The browser build leaves the
+  floor to the browser. Re-vendored `CONTRACT.md`. Breaking only for a deployment with a
+  TLS 1.2-only hop between the SDK and AXIAM.
+- Release workflow: the npm self-upgrade before Trusted Publishing is pinned (`npm@12.2.3`) and
+  runs with `--ignore-scripts`.
 - Contract 1.72: re-vendored `CONTRACT.md`. §12.8 now binds the Go SDK's login glue; no new rule, no
   new operation.
 
