@@ -527,7 +527,9 @@ jobs:
       # way an integrator can tie a downloaded .crate back to the workflow that
       # built it:
       #
-      #   gh attestation verify axiam-sdk-<version>.crate --repo ilpanich/axiam-rust-sdk
+      #   gh attestation verify axiam-sdk-<version>.crate --repo ilpanich/axiam-rust-sdk \
+      #       --signer-workflow ilpanich/axiam-rust-sdk/.github/workflows/sdk-ci-rust.yml \
+      #       --source-ref refs/tags/v<version>
       #
       # The subjects are the tarballs the `cargo package` steps retained. They
       # are the exact bytes crates.io serves — not a re-packaged lookalike:
