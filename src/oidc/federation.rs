@@ -56,7 +56,6 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
-use crate::rest::auth::CsrfHeaderExt;
 
 use super::exchange::{SsoCompleteResult, SsoStartResult, network_err};
 
@@ -563,24 +562,7 @@ impl AxiamClient {
         body: &B,
         operation: &str,
     ) -> Result<SsoCompleteResult, AxiamError> {
-        let response = self
-            .http()
-            .post(url)
-            .header("X-Tenant-ID", self.tenant_header_value())
-            .maybe_csrf_header(self)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| network_err(&format!("{operation} request failed"), e))?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no response body".to_string());
-            return Err(AxiamError::from_http_status(status, message));
-        }
+        let response = self.post_federation_json_url(url, operation, body).await?;
 
         let wire: SsoLoginSuccessResponseWire = response
             .json()

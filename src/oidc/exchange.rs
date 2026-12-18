@@ -780,6 +780,17 @@ impl AxiamClient {
             .base_url()
             .join(path)
             .expect("federation path is a well-formed relative URL literal");
+        self.post_federation_json_url(url, op, body).await
+    }
+
+    /// [`Self::post_federation_json`] for a caller that already holds the
+    /// absolute URL.
+    pub(crate) async fn post_federation_json_url<B: Serialize + ?Sized>(
+        &self,
+        url: url::Url,
+        op: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, AxiamError> {
         let response = self
             .http()
             .post(url)
