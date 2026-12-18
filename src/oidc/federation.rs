@@ -462,31 +462,9 @@ impl AxiamClient {
             org_slug,
         };
 
-        let url = self
-            .base_url()
-            .join(SSO_OAUTH2_START_PATH)
-            .expect("sso_start_oauth2 path is a well-formed relative URL literal");
         let response = self
-            .http()
-            .post(url)
-            .header("X-Tenant-ID", self.tenant_header_value())
-            .maybe_csrf_header(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| network_err("sso_start_oauth2 request failed", e))?;
-
-        if !response.status().is_success() {
-            // The federation endpoints document no error schema, so this is
-            // the plain §2 status mapping — never an `OAuth2ErrorResponse`
-            // parse, which §12.3 rule 3 scopes to `/oauth2/*`.
-            let status = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no response body".to_string());
-            return Err(AxiamError::from_http_status(status, message));
-        }
+            .post_federation_json(SSO_OAUTH2_START_PATH, "sso_start_oauth2", &body)
+            .await?;
 
         let wire: OAuth2StartResponseWire = response
             .json()

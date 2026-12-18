@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use uuid::Uuid;
 
 use crate::AxiamError;
-use crate::grpc::client::{RefreshFn, status_to_axiam_error};
+use crate::grpc::client::{RefreshFn, refresh_and_retry, status_to_axiam_error};
 use crate::grpc::r#gen::user_info_service_client::UserInfoServiceClient;
 use crate::grpc::r#gen::{GetUserInfoRequest, GetUserInfoResponse as WireGetUserInfoResponse};
 use crate::grpc::interceptor::AuthInterceptor;
@@ -119,8 +119,7 @@ impl UserInfoGrpcClient {
     }
 
     /// Drive the shared single-flight refresh (§9) then retry `attempt` exactly
-    /// once. Mirrors `AuthzGrpcClient::refresh_and_retry` — the interceptor is
-    /// synchronous and must never touch the async refresh mutex (Pitfall 3).
+    /// once; see [`crate::grpc::client::refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
         original: tonic::Status,
@@ -130,22 +129,6 @@ impl UserInfoGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        // CONTRACT 1.52 N4.5 (C-12): see `AuthzGrpcClient::refresh_and_retry`.
-        if !self.token_manager.has_refresh_token().await {
-            return Err(status_to_axiam_error(original));
-        }
-
-        let observed = self
-            .token_manager
-            .cached_access_token()
-            .map(|t| t.expose().clone())
-            .unwrap_or_default();
-
-        let refresh_fn = Arc::clone(&self.refresh_fn);
-        self.token_manager
-            .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
-            .await?;
-
-        attempt().await.map_err(status_to_axiam_error)
+        refresh_and_retry(&self.token_manager, &self.refresh_fn, original, attempt).await
     }
 }
