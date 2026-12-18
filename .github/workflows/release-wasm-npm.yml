@@ -93,8 +93,10 @@ jobs:
       # Load-bearing, not hygiene: Trusted Publishing needs npm >= 11.5.1, and
       # `setup-node` with Node 22 ships npm 10.x, which does not know about it
       # at all and would quietly look for a token that is not there.
+      # Pinned to an exact version, and installed without lifecycle scripts,
+      # because this job holds the publishing credential (Sonar S8543, S6505).
       - name: Upgrade npm
-        run: npm install -g npm@latest && npm --version
+        run: npm install -g --ignore-scripts npm@12.2.3 && npm --version
 
       # Which credential will npm ACTUALLY use? Answer it here, in two
       # seconds, rather than after a wasm toolchain install, two release builds

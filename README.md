@@ -69,7 +69,7 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
-This SDK conforms to **contract 1.71**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
+This SDK conforms to **contract 1.73**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
 §21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36 and §37, with §32.7 and
 §33.2 signed (including §6.1 mTLS, the §10.1 minimum
 local-verification set — **including rule 9, sender-constrained tokens** — and §13 webhook
@@ -106,7 +106,8 @@ signed authorization response.
 
 Contract 1.70 (§6.2, post-quantum key exchange) is implemented on all three transports — see
 "Post-quantum key exchange" below. Contract 1.71 (§34.15, ECDSA P-384 and P-521 keys) is carried
-as well. `KeyAlgorithm` gains `EcdsaP384`
+as well. Contract 1.73 (§6.3, TLS 1.3 minimum) is implemented on all three transports — see
+"TLS 1.3 minimum" below. `KeyAlgorithm` gains `EcdsaP384`
 and `EcdsaP521` and decodes as an open enum (a value this SDK does not know is
 `KeyAlgorithm::Unknown` holding the text, as `CertificateType` is, §27.13 rule 2); the three
 requests that carry it (`ca_certificates.generate`, `ca_certificates.generate_signing_ca`,
@@ -2517,6 +2518,25 @@ the §24.6a JSON bridge instead.
   escape hatch is `with_custom_ca(pem)` for development environments with self-signed
   certificates — there is no API surface that disables or skips certificate verification.
 
+### TLS 1.3 minimum (contract 1.73, CONTRACT.md §6.3)
+
+Every TLS connection this SDK dials itself offers **TLS 1.3 only**: the REST client (and with it
+every JWKS, discovery and §12 OIDC fetch, which share its `reqwest::Client`), the gRPC channel and
+the AMQP broker connection, with or without a §6.1 client certificate. Each transport's own rustls
+`ClientConfig` is built with `with_protocol_versions(&[&TLS13])` — per client, never through a
+process-default provider or any other global — and there is no API that lowers the floor. A peer
+that speaks only TLS 1.2 (an old load balancer, ingress or AMQP broker in front of AXIAM) fails the
+handshake, surfaced as `AxiamError::Network` carrying rustls's protocol-version error.
+
+**Floor enforced by the platform/caller** (rule 4): the browser build (`axiam-sdk-wasm`) leaves
+TLS to the browser's `fetch`, which exposes no protocol-version setting; and a `reqwest::Client`
+you pass to `JwksVerifier::new`, a tonic `Channel` you pass to `AuthzGrpcClient::new`, or a lapin
+`Channel` you pass to `AuthzRequester::new` is yours, with whatever floor you gave it.
+
+`tests/tls13_minimum_test.rs` points each transport at an in-process rustls server through
+`with_custom_ca` / `custom_ca_pem` / `ca_cert_pem`: a server capped at TLS 1.2 is refused, a TLS 1.3
+server completes the handshake.
+
 ### Post-quantum key exchange (contract 1.70, CONTRACT.md §6.2)
 
 Every TLS connection this SDK dials itself offers the hybrid group **`X25519MLKEM768`**
@@ -2558,7 +2578,7 @@ about it, and treat its answer as `false` unless you configured it yourself.
 `KexDiagnostics` returned by `grpc::build_channel_with_diagnostics` and
 `amqp::connect_amqps_with_diagnostics`, read the IANA name (`"X25519MLKEM768"`, `"x25519"`, …) of
 the most recent completed TLS 1.3 handshake on that transport; `None` before the first, over a
-plaintext loopback URL, or when TLS 1.2 was negotiated.
+plaintext loopback URL.
 
 ```rust,no_run
 # fn run() -> Result<(), Box<dyn std::error::Error>> {

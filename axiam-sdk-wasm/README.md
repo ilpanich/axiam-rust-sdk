@@ -97,6 +97,7 @@ it describes.
 | Local JWKS verification, the §12 OIDC relying-party helpers | Compiled into the module but not exported across the wasm boundary: session tokens arrive as `HttpOnly` cookies, so page script never holds a token to verify locally |
 | mTLS (`with_client_cert`) | The browser picks the client certificate, not page script |
 | Custom CA roots (`with_custom_ca`) | The browser owns the trust store |
+| TLS 1.3 minimum (CONTRACT.md §6.3) | `fetch` exposes no protocol-version knob: the floor is **enforced by the platform** (the browser's own TLS policy), not by this module (§6.3 rule 4) |
 | Request timeouts, redirect policy | `fetch` exposes neither |
 
 The two capabilities a caller could plausibly *ask* for and silently not get —
