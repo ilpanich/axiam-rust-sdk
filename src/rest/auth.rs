@@ -500,6 +500,34 @@ pub(crate) async fn absorb_session_cookies(client: &AxiamClient) -> Result<Claim
 // ---------------------------------------------------------------------------
 
 impl AxiamClient {
+    /// The `200` leg shared by [`Self::login`] and [`Self::verify_mfa`]: parse
+    /// the success body, absorb the session cookies, cache the principal
+    /// tenant and scope, and build the [`LoginResult`].
+    async fn complete_login_success(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<LoginResult, AxiamError> {
+        let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
+        absorb_session_cookies(self).await?;
+        // §5.2.2: cache the principal tenant before building the
+        // result, so a later `opaque_enrollment_for_self` seals
+        // against the account's own tenant without a second round
+        // trip.
+        if let Some(pt) = wire.user.principal_tenant_id.or(wire.user.tenant_id) {
+            self.set_resolved_principal_tenant_id(pt);
+        }
+        // §5.2 rule 1: this client now holds a login result, so the
+        // acting-tenant helper gates on what it reported.
+        self.set_principal_scope(Some(wire.user.principal_scope()));
+        Ok(LoginResult::success_with_user(
+            wire.session_id,
+            wire.expires_in,
+            &wire.user,
+        ))
+    }
+}
+
+impl AxiamClient {
     /// `POST /api/v1/auth/login` (CONTRACT.md §1).
     ///
     /// On success (no MFA), the access token is read from the cookie jar,
@@ -534,25 +562,7 @@ impl AxiamClient {
             })?;
 
         match response.status().as_u16() {
-            200 => {
-                let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
-                absorb_session_cookies(self).await?;
-                // §5.2.2: cache the principal tenant before building the
-                // result, so a later `opaque_enrollment_for_self` seals
-                // against the account's own tenant without a second round
-                // trip.
-                if let Some(pt) = wire.user.principal_tenant_id.or(wire.user.tenant_id) {
-                    self.set_resolved_principal_tenant_id(pt);
-                }
-                // §5.2 rule 1: this client now holds a login result, so the
-                // acting-tenant helper gates on what it reported.
-                self.set_principal_scope(Some(wire.user.principal_scope()));
-                Ok(LoginResult::success_with_user(
-                    wire.session_id,
-                    wire.expires_in,
-                    &wire.user,
-                ))
-            }
+            200 => self.complete_login_success(response).await,
             202 => {
                 let wire: MfaRequiredResponseWire = response.json().await.map_err(deser_err)?;
                 self.set_pending_mfa_challenge(Sensitive::new(wire.challenge_token.clone()));
@@ -625,25 +635,7 @@ impl AxiamClient {
             })?;
 
         match response.status().as_u16() {
-            200 => {
-                let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
-                absorb_session_cookies(self).await?;
-                // §5.2.2: cache the principal tenant before building the
-                // result, so a later `opaque_enrollment_for_self` seals
-                // against the account's own tenant without a second round
-                // trip.
-                if let Some(pt) = wire.user.principal_tenant_id.or(wire.user.tenant_id) {
-                    self.set_resolved_principal_tenant_id(pt);
-                }
-                // §5.2 rule 1: this client now holds a login result, so the
-                // acting-tenant helper gates on what it reported.
-                self.set_principal_scope(Some(wire.user.principal_scope()));
-                Ok(LoginResult::success_with_user(
-                    wire.session_id,
-                    wire.expires_in,
-                    &wire.user,
-                ))
-            }
+            200 => self.complete_login_success(response).await,
             status => Err(map_error_response(status, response).await),
         }
     }

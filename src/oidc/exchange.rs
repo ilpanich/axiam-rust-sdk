@@ -713,6 +713,106 @@ impl AxiamClient {
 // live in `discovery.rs`/`authorize.rs`)
 // ---------------------------------------------------------------------------
 
+/// The caller-owned inputs of one `introspect` / `revoke` call.
+struct IntrospectOrRevokeCall<'a> {
+    token: &'a Sensitive<String>,
+    token_type_hint: Option<&'a str>,
+    tenant_id: Option<Uuid>,
+    configuration: Option<OidcConfiguration>,
+}
+
+impl AxiamClient {
+    /// Shared body of `introspect` and `revoke` (RFC 7662 / RFC 7009): resolve
+    /// the discovery document, tenant and confidential-client credentials,
+    /// pick the (mTLS-preferred) endpoint, POST the form and map a non-2xx
+    /// answer. `op` names the operation in error messages.
+    async fn post_introspect_or_revoke(
+        &self,
+        op: &str,
+        call: IntrospectOrRevokeCall<'_>,
+        select: impl for<'a> Fn(&'a MtlsEndpointAliases) -> Option<&'a str>,
+        top_level: impl for<'a> Fn(&'a OidcConfiguration) -> &'a str,
+    ) -> Result<reqwest::Response, AxiamError> {
+        let configuration = match call.configuration {
+            Some(c) => c,
+            None => self.oidc_discover().await?,
+        };
+        let tenant_id = self.resolve_oidc_tenant_id(call.tenant_id).await?;
+        let client_id = self.oidc_client_id_or_err()?.to_string();
+        let client_secret = self.oidc_client_secret_or_err(op)?;
+
+        let endpoint = self.mtls_preferred(&configuration, select, top_level(&configuration))?;
+        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let form = IntrospectOrRevokeForm {
+            token: call.token.expose().as_str(),
+            client_id: &client_id,
+            client_secret: &client_secret,
+            token_type_hint: call.token_type_hint,
+        };
+
+        let response = self
+            .idp_form_post(url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| network_err(&format!("{op} request failed"), e))?;
+
+        if !response.status().is_success() {
+            return Err(oauth2_error_or_fallback(response).await);
+        }
+        Ok(response)
+    }
+
+    /// POST a JSON `body` to one of the public federation paths
+    /// (`/api/v1/auth/federation/...`) and return the 2xx response.
+    ///
+    /// These endpoints document no error schema, so a non-2xx answer is the
+    /// plain CONTRACT.md §2 status mapping — never an `OAuth2ErrorResponse`
+    /// parse, which §12.3 rule 3 scopes to `/oauth2/*`. `op` names the
+    /// operation in the network-error message.
+    pub(crate) async fn post_federation_json<B: Serialize>(
+        &self,
+        path: &str,
+        op: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, AxiamError> {
+        let url = self
+            .base_url()
+            .join(path)
+            .expect("federation path is a well-formed relative URL literal");
+        self.post_federation_json_url(url, op, body).await
+    }
+
+    /// [`Self::post_federation_json`] for a caller that already holds the
+    /// absolute URL.
+    pub(crate) async fn post_federation_json_url<B: Serialize + ?Sized>(
+        &self,
+        url: url::Url,
+        op: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, AxiamError> {
+        let response = self
+            .http()
+            .post(url)
+            .header("X-Tenant-ID", self.tenant_header_value())
+            .maybe_csrf_header(self)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| network_err(&format!("{op} request failed"), e))?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let message = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "no response body".to_string());
+            return Err(AxiamError::from_http_status(status, message));
+        }
+        Ok(response)
+    }
+}
+
 impl AxiamClient {
     /// `POST /oauth2/token` with `grant_type=authorization_code`
     /// (CONTRACT.md §12.1) — exchange an authorization code for a token
@@ -897,37 +997,19 @@ impl AxiamClient {
         &self,
         params: IntrospectParams,
     ) -> Result<IntrospectionResult, AxiamError> {
-        let configuration = match params.configuration {
-            Some(c) => c,
-            None => self.oidc_discover().await?,
-        };
-        let tenant_id = self.resolve_oidc_tenant_id(params.tenant_id).await?;
-        let client_id = self.oidc_client_id_or_err()?.to_string();
-        let client_secret = self.oidc_client_secret_or_err("introspect")?;
-
-        let endpoint = self.mtls_preferred(
-            &configuration,
-            |a| a.introspection_endpoint.as_deref(),
-            &configuration.introspection_endpoint,
-        )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
-        let form = IntrospectOrRevokeForm {
-            token: params.token.expose().as_str(),
-            client_id: &client_id,
-            client_secret: &client_secret,
-            token_type_hint: params.token_type_hint.as_deref(),
-        };
-
         let response = self
-            .idp_form_post(url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| network_err("introspect request failed", e))?;
-
-        if !response.status().is_success() {
-            return Err(oauth2_error_or_fallback(response).await);
-        }
+            .post_introspect_or_revoke(
+                "introspect",
+                IntrospectOrRevokeCall {
+                    token: &params.token,
+                    token_type_hint: params.token_type_hint.as_deref(),
+                    tenant_id: params.tenant_id,
+                    configuration: params.configuration,
+                },
+                |a| a.introspection_endpoint.as_deref(),
+                |c| &c.introspection_endpoint,
+            )
+            .await?;
 
         let wire: IntrospectionResponseWire = response
             .json()
@@ -957,37 +1039,18 @@ impl AxiamClient {
     /// A client-side [`AxiamError::Auth`] when no `client_secret` is
     /// configured.
     pub async fn revoke(&self, params: RevokeParams) -> Result<(), AxiamError> {
-        let configuration = match params.configuration {
-            Some(c) => c,
-            None => self.oidc_discover().await?,
-        };
-        let tenant_id = self.resolve_oidc_tenant_id(params.tenant_id).await?;
-        let client_id = self.oidc_client_id_or_err()?.to_string();
-        let client_secret = self.oidc_client_secret_or_err("revoke")?;
-
-        let endpoint = self.mtls_preferred(
-            &configuration,
+        self.post_introspect_or_revoke(
+            "revoke",
+            IntrospectOrRevokeCall {
+                token: &params.token,
+                token_type_hint: params.token_type_hint.as_deref(),
+                tenant_id: params.tenant_id,
+                configuration: params.configuration,
+            },
             |a| a.revocation_endpoint.as_deref(),
-            &configuration.revocation_endpoint,
-        )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
-        let form = IntrospectOrRevokeForm {
-            token: params.token.expose().as_str(),
-            client_id: &client_id,
-            client_secret: &client_secret,
-            token_type_hint: params.token_type_hint.as_deref(),
-        };
-
-        let response = self
-            .idp_form_post(url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| network_err("revoke request failed", e))?;
-
-        if !response.status().is_success() {
-            return Err(oauth2_error_or_fallback(response).await);
-        }
+            |c| &c.revocation_endpoint,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1047,31 +1110,9 @@ impl AxiamClient {
             org_slug,
         };
 
-        let url = self
-            .base_url()
-            .join(SSO_START_PATH)
-            .expect("sso_start path is a well-formed relative URL literal");
         let response = self
-            .http()
-            .post(url)
-            .header("X-Tenant-ID", self.tenant_header_value())
-            .maybe_csrf_header(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| network_err("sso_start request failed", e))?;
-
-        if !response.status().is_success() {
-            // Addendum item 12: the federation start endpoint documents no
-            // response schema for its errors, so it is NOT parsed as an
-            // OAuth2ErrorResponse — plain §2 status mapping only.
-            let status = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no response body".to_string());
-            return Err(AxiamError::from_http_status(status, message));
-        }
+            .post_federation_json(SSO_START_PATH, "sso_start", &body)
+            .await?;
 
         let wire: OidcStartResponseWire = response
             .json()
@@ -1118,28 +1159,9 @@ impl AxiamClient {
             code: &params.code,
         };
 
-        let url = self
-            .base_url()
-            .join(SSO_CALLBACK_PATH)
-            .expect("sso_complete path is a well-formed relative URL literal");
         let response = self
-            .http()
-            .post(url)
-            .header("X-Tenant-ID", self.tenant_header_value())
-            .maybe_csrf_header(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| network_err("sso_complete request failed", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no response body".to_string());
-            return Err(AxiamError::from_http_status(status, message));
-        }
+            .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body)
+            .await?;
 
         let wire: SsoLoginSuccessResponseWire = response
             .json()

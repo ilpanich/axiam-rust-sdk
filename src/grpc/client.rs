@@ -280,8 +280,7 @@ impl AuthzGrpcClient {
     }
 
     /// Drive the shared single-flight refresh (§9) then retry `attempt`
-    /// exactly once. The interceptor itself never performs this — it is
-    /// synchronous and must not touch the async refresh mutex (Pitfall 3).
+    /// exactly once; see [`refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
         original: tonic::Status,
@@ -291,28 +290,44 @@ impl AuthzGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        // CONTRACT 1.52 N4.5 (C-12): a credential with no refresh token
-        // (the §6.1 device shape) is never refreshed, on either transport.
-        // With nothing to spend, surface the server's own UNAUTHENTICATED
-        // message rather than entering the guard, which would return its
-        // own generic "no refresh token available" text instead.
-        if !self.token_manager.has_refresh_token().await {
-            return Err(status_to_axiam_error(original));
-        }
-
-        let observed = self
-            .token_manager
-            .cached_access_token()
-            .map(|t| t.expose().clone())
-            .unwrap_or_default();
-
-        let refresh_fn = Arc::clone(&self.refresh_fn);
-        self.token_manager
-            .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
-            .await?;
-
-        attempt().await.map_err(status_to_axiam_error)
+        refresh_and_retry(&self.token_manager, &self.refresh_fn, original, attempt).await
     }
+}
+
+/// Drive the shared single-flight refresh (§9) then retry `attempt` exactly
+/// once. The interceptor itself never performs this — it is synchronous and
+/// must not touch the async refresh mutex (Pitfall 3). Shared by
+/// `AuthzGrpcClient` and [`crate::grpc::userinfo`].
+pub(crate) async fn refresh_and_retry<T, F, Fut>(
+    token_manager: &TokenManager,
+    refresh_fn: &RefreshFn,
+    original: tonic::Status,
+    attempt: F,
+) -> Result<T, AxiamError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    // CONTRACT 1.52 N4.5 (C-12): a credential with no refresh token
+    // (the §6.1 device shape) is never refreshed, on either transport.
+    // With nothing to spend, surface the server's own UNAUTHENTICATED
+    // message rather than entering the guard, which would return its
+    // own generic "no refresh token available" text instead.
+    if !token_manager.has_refresh_token().await {
+        return Err(status_to_axiam_error(original));
+    }
+
+    let observed = token_manager
+        .cached_access_token()
+        .map(|t| t.expose().clone())
+        .unwrap_or_default();
+
+    let refresh_fn = Arc::clone(refresh_fn);
+    token_manager
+        .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
+        .await?;
+
+    attempt().await.map_err(status_to_axiam_error)
 }
 
 /// Map a terminal gRPC [`tonic::Status`] to an [`AxiamError`] per
