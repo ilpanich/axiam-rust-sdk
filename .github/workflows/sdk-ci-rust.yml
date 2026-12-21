@@ -158,6 +158,17 @@ jobs:
       - name: Install protoc (build.rs gRPC codegen)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # tokio 1.55.0 declares rust-version 1.85 but depends on parking_lot ^0.13,
+      # which requires Rust 1.95. Resolver 3 trusts tokio's own rust-version, so
+      # it cannot fall back on its own and the MSRV job fails to resolve. Hold
+      # tokio at the last release on parking_lot 0.12 for the MSRV leg only;
+      # drop this once tokio fixes its rust-version or our MSRV reaches 1.95.
+      - name: Hold tokio below 1.55 on the MSRV toolchain
+        if: matrix.toolchain == '1.89'
+        run: |
+          cargo generate-lockfile
+          cargo update -p tokio --precise 1.54.2
+
       # Style gates run on stable only: clippy's lint set grows with every
       # release, so running it under the pinned MSRV compiler would turn each
       # new lint into a spurious MSRV-job failure. The MSRV job's job is to
