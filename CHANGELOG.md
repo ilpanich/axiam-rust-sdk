@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-21
+
 ### Added
 
 - **Contract 1.74 (CONTRACT.md §38, §27.16, §34.18, §5.2 rule 4).** Browser provider linking on
   `AxiamClient`: `list_my_provider_links`, `start_provider_link`, `complete_provider_link`,
   `unlink_provider` (no native link; it is a MAY). Management surface grows to 206 operations:
   `users.list_lock_reports`, `get_lock_report`, `resolve_lock_report`, `invite_provider_link`.
+
+- Implement contract 1.74 — provider linking, lock reports, role sources, step-up
+
+- TLS 1.3 minimum on every transport (contract 1.73, §6.3); pin npm in wasm release
 
 ### Changed
 
@@ -35,6 +41,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs with `--ignore-scripts`.
 - Contract 1.72: re-vendored `CONTRACT.md`. §12.8 now binds the Go SDK's login glue; no new rule, no
   new operation.
+
+- Hold tokio below 1.55 on the MSRV leg
+
+- Route the session federation POST through post_federation_json_url
+
+- Share introspect/revoke, federation POST, login and gRPC refresh helpers
+
+- Leave generated code out of duplication detection
+
+- Import coverage into SonarQube analysis
+
+- Add SonarQube Cloud analysis with secretless (OIDC) authentication
+
+- re-sync CONTRACT.md to 1.72 (SB-05)
+
+### Fixed
+
+- Pin attestation verification to the release workflow and tag (SB-26 review, N11)
+
+- Resolve origin/main unambiguously in the tag-on-main gate (SB-23, N9)
 
 ## [1.6.0] - 2026-12-16
 
