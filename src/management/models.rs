@@ -56,6 +56,85 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+/// A report filed by the owner of an old address through an email-change
+/// notice: "this change was not me, lock the account".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountLockReport {
+    /// The email change the report is about.
+    pub change_id: Uuid,
+    /// When the email change was made.
+    pub changed_at: String,
+    /// The account's address once the lock was done: `old_email` when it was
+    /// restored, the address the account had otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_email: Option<String>,
+    /// The report id.
+    pub id: Uuid,
+    /// `true` until every step of the lock finished: the password scramble, the
+    /// removal of every TOTP secret and WebAuthn credential, and the revocation
+    /// of every session and refresh token (O-7b, L2). The redemption files the
+    /// report with it set; the handler clears it only once all of those
+    /// succeeded, so a crash or a failure part-way leaves it set, and the unlock
+    /// completes the wipe before anything else.
+    pub lock_incomplete: bool,
+    /// The address the change wrote.
+    pub new_email: String,
+    /// The address before the change; the account was put back on it.
+    pub old_email: String,
+    /// `outcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<UnlockOutcome>,
+    /// Whether the lock put the account back on `old_email` (O-7b, H2b). `false`
+    /// when that address belonged to another account of the tenant: the account
+    /// then kept `current_email`, which the lock marked unverified.
+    pub previous_address_restored: bool,
+    /// When the report was filed (the link was used).
+    pub reported_at: String,
+    /// The reviewer's note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    /// When a reviewer resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    /// The reviewer who resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<Uuid>,
+    /// `open` until a reviewer resolves it.
+    pub status: AccountLockReportStatus,
+    /// The tenant of the account.
+    pub tenant_id: Uuid,
+    /// The locked account.
+    pub user_id: Uuid,
+}
+
+/// Whether a report still waits for a reviewer.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`AccountLockReportStatus::Unknown`\] carrying the string, rather than
+/// failing the response it arrived in -- CONTRACT §27.11 rule 1. A closed
+/// enum here turns the next value the server adds into a parse error on the
+/// whole `list`, taking down every record on the page over one field of one
+/// of them. `#\[non_exhaustive\]` is what makes adding a known variant later
+/// non-breaking for callers; this is what makes *not* knowing it survivable
+/// at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AccountLockReportStatus {
+    /// `open`
+    #[serde(rename = "open")]
+    Open,
+    /// `resolved`
+    #[serde(rename = "resolved")]
+    Resolved,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
 /// One `AssertionConsumerService` endpoint of a service provider.
 ///
 /// The list of these is an **allow-list**, checked the way OAuth2 redirect
@@ -1310,6 +1389,13 @@ impl From<&CreateFederationConfigRequest> for CreateFederationConfigRequestWire 
     }
 }
 
+/// `POST /api/v1/users/{user_id}/federation-link-invitations`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateFederationLinkInvitationRequest {
+    /// The provider the user is invited to link.
+    pub federation_config_id: Uuid,
+}
+
 /// `CreateGroupRequest` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateGroupRequest {
@@ -2256,6 +2342,21 @@ pub struct FederationConfigResponse {
     /// OAuth2-variant userinfo endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo_endpoint: Option<String>,
+}
+
+/// An invitation that was mailed. The secret is never returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FederationLinkInvitationResponse {
+    /// When the mailed link stops working.
+    pub expires_at: String,
+    /// The provider.
+    pub federation_config_id: Uuid,
+    /// Invitation id.
+    pub id: Uuid,
+    /// Whether the mail was enqueued.
+    pub mail_sent: bool,
+    /// The invited user.
+    pub user_id: Uuid,
 }
 
 /// `FederationLinkResponse` (generated from openapi.json).
@@ -3610,21 +3711,69 @@ pub struct OAuth2Policy {
 }
 
 /// `OidcAuthorizeRequest` (generated from openapi.json).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// This type carries secret material (§27.5), so the field is
+/// \[`Sensitive`\](crate::Sensitive) and the type derives neither `Serialize`
+/// nor `Deserialize`. Read the secret with `.expose()`, deliberately, at the
+/// point you need it.
+#[derive(Debug, Clone)]
 pub struct OidcAuthorizeRequest {
     /// ID of the federation config to use.
     pub config_id: Uuid,
-    /// Nonce for replay protection (generated by the caller).
+    /// U-2b — the caller's current password (step-up). Required: linking a
+    /// provider adds a way to sign in to the caller's account.
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub current_password: Option<Sensitive<String>>,
+    /// Nonce for replay protection (generated by the caller). Ignored: the server
+    /// generates and keeps its own.
     pub nonce: String,
-    /// Redirect URI the external IdP should return the user to.
+    /// Redirect URI the external IdP should return the user to: an origin this
+    /// deployment's console is served from (U-bundle review L4), as for
+    /// `/users/me/federation-links/start`.
     pub redirect_uri: String,
-    /// CSRF state value (generated by the caller).
-    pub state: String,
+    /// Accepted for compatibility and **ignored** (U-bundle review L4): the
+    /// server generates the `state`, writes it into the authorization URL and
+    /// returns it in the response. A caller-chosen value would let whoever chose
+    /// it plant a link attempt another session completes.
+    pub state: Option<String>,
+}
+
+/// Wire twin of [`OidcAuthorizeRequest`] -- plain strings, private, never logged.
+///
+/// Not `Debug`: it holds the plaintext the public type wraps (§7 rule 1).
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct OidcAuthorizeRequestWire {
+    pub(crate) config_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_password: Option<String>,
+    pub(crate) nonce: String,
+    pub(crate) redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state: Option<String>,
+}
+
+impl From<&OidcAuthorizeRequest> for OidcAuthorizeRequestWire {
+    fn from(v: &OidcAuthorizeRequest) -> Self {
+        Self {
+            config_id: v.config_id,
+            current_password: v
+                .current_password
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+            nonce: v.nonce.clone(),
+            redirect_uri: v.redirect_uri.clone(),
+            state: v.state.clone(),
+        }
+    }
 }
 
 /// `OidcAuthorizeResponse` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OidcAuthorizeResponse {
+    /// The `state` the server generated and put in `url` (U-bundle review L4).
+    /// The provider returns it; pass it to `oidc/callback`.
+    pub state: String,
     /// The full authorization URL to redirect the user to.
     pub url: String,
 }
@@ -3652,11 +3801,15 @@ pub struct OidcCallbackRequest {
 /// `OidcCallbackResponse` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OidcCallbackResponse {
+    /// The provider account that was linked, as its owner can recognise it: the
+    /// email the provider reported, or its subject masked to the last four
+    /// characters (U-bundle review M2).
+    pub external_account: String,
     /// `federation_link_id`.
     pub federation_link_id: Uuid,
     /// `newly_provisioned`.
     pub newly_provisioned: bool,
-    /// `user_id`.
+    /// The caller, to whose account the identity is linked (U-2b).
     pub user_id: Uuid,
 }
 
@@ -6463,6 +6616,64 @@ pub enum UnknownAaguidAction {
     Unknown(String),
 }
 
+/// Where the unlock's password-reset mail goes: the reviewer's decision
+/// (O-7b, maintainer decision D-b), recorded on the report.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`UnlockOutcome::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum UnlockOutcome {
+    /// `restore_previous`
+    #[serde(rename = "restore_previous")]
+    RestorePrevious,
+    /// `reject_report`
+    #[serde(rename = "reject_report")]
+    RejectReport,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+/// Body of `POST /api/v1/account-lock-reports/{report_id}/unlock`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnlockRequest {
+    /// Where the password-reset mail goes, and so which address the account is
+    /// put on, verified: `restore_previous` (the report's `old_email`; the report
+    /// is genuine) or `reject_report` (the report's `new_email`; the change was
+    /// genuine). Required. Verify the person out of band, never through either
+    /// mailbox.
+    pub outcome: UnlockOutcome,
+    /// The reviewer's note: how the request was checked. Recorded on the report;
+    /// at most 2000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+}
+
+/// What the unlock did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnlockResponse {
+    /// The account's status after the unlock (`Active` unless it was in a state
+    /// other than `Locked`, which the unlock leaves alone).
+    pub account_status: UserStatus,
+    /// Whether a password-reset mail was enqueued to the address `outcome` chose.
+    /// `false` for an account whose password is not AXIAM's (directory or
+    /// federated) and when the daily reset limit refused it.
+    pub password_reset_sent: bool,
+    /// The resolved report.
+    pub report: AccountLockReport,
+}
+
 /// `PATCH /api/v1/tenants/{tenant_id}/directory` — a **sparse** update.
 ///
 /// Every member optional: absent leaves the stored value, and for the two
@@ -7142,20 +7353,60 @@ pub struct UpdateTenant {
 /// `None` is left unchanged, and is omitted from the wire request entirely
 /// rather than sent as `null` (§27.4 rule 5). Construct it with
 /// `..Default::default()`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// This type carries secret material (§27.5), so the field is
+/// \[`Sensitive`\](crate::Sensitive) and the type derives neither `Serialize`
+/// nor `Deserialize`. Read the secret with `.expose()`, deliberately, at the
+/// point you need it.
+#[derive(Debug, Clone, Default)]
 pub struct UpdateUserRequest {
+    /// The caller's current password. Required when a user changes their OWN
+    /// email address — the address a password reset is mailed to — as `POST
+    /// /api/v1/auth/password/change` requires it (SB-08). Ignored on every other
+    /// update, and on an administrator's update of another user.
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub current_password: Option<Sensitive<String>>,
     /// `email`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     /// `metadata`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
     /// `status`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<UserStatus>,
     /// `username`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+}
+
+/// Wire twin of [`UpdateUserRequest`] -- plain strings, private, never logged.
+///
+/// Not `Debug`: it holds the plaintext the public type wraps (§7 rule 1).
+#[derive(Clone, Serialize, Default, Deserialize)]
+pub(crate) struct UpdateUserRequestWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<UserStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) username: Option<String>,
+}
+
+impl From<&UpdateUserRequest> for UpdateUserRequestWire {
+    fn from(v: &UpdateUserRequest) -> Self {
+        Self {
+            current_password: v
+                .current_password
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+            email: v.email.clone(),
+            metadata: v.metadata.clone(),
+            status: v.status.clone(),
+            username: v.username.clone(),
+        }
+    }
 }
 
 /// `UpdateWebhookRequest` (generated from openapi.json).
@@ -7292,6 +7543,63 @@ pub struct UserResponse {
     pub updated_at: String,
     /// `username`.
     pub username: String,
+}
+
+/// One row of `GET /users/{user_id}/roles`: the assignment plus its origin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserRoleAssignment {
+    /// The group the role comes from; present only for `source: "group"`, and
+    /// only when the caller also holds `groups:get` (U-bundle review L2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    /// Name of that group, under the same condition as `group_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// Whether the assignment reaches the descendants of `resource_id` as well as
+    /// the resource itself (`true`, the default, and the value of every
+    /// assignment written before the field existed) or applies at that resource
+    /// only (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<bool>,
+    /// `None` means the role was assigned globally (no resource scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<Uuid>,
+    /// `role`.
+    pub role: Role,
+    /// Whether the role was assigned to the user or inherited from a group. A
+    /// role held both ways is listed twice, once per source.
+    pub source: UserRoleSource,
+    /// The tenants this assignment reaches. See \[`TenantScope`\].
+    #[serde(default, skip_serializing_if = "skip_empty_list")]
+    pub tenant_scope: Option<Vec<Uuid>>,
+}
+
+/// Where a user's role assignment comes from.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`UserRoleSource::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum UserRoleSource {
+    /// `direct`
+    #[serde(rename = "direct")]
+    Direct,
+    /// `group`
+    #[serde(rename = "group")]
+    Group,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// `UserStatus` (generated from openapi.json).
@@ -7451,6 +7759,10 @@ mod wire_twin_tests {
                 crate::sensitive::implements_debug!(super::OAuth2ClientCreatedResponseWire),
             ),
             (
+                "OidcAuthorizeRequestWire",
+                crate::sensitive::implements_debug!(super::OidcAuthorizeRequestWire),
+            ),
+            (
                 "RotateSecretResponseWire",
                 crate::sensitive::implements_debug!(super::RotateSecretResponseWire),
             ),
@@ -7477,6 +7789,10 @@ mod wire_twin_tests {
             (
                 "UpdateFederationConfigRequestWire",
                 crate::sensitive::implements_debug!(super::UpdateFederationConfigRequestWire),
+            ),
+            (
+                "UpdateUserRequestWire",
+                crate::sensitive::implements_debug!(super::UpdateUserRequestWire),
             ),
             (
                 "UpdateWebhookRequestWire",

@@ -12,6 +12,7 @@
 use uuid::Uuid;
 
 use crate::AxiamError;
+use crate::Sensitive;
 use crate::client::AxiamClient;
 use crate::management::models;
 use crate::management::page::{Page, PageRequest, collect_pages};
@@ -117,6 +118,8 @@ impl<'c> Users<'c> {
         user_id: Uuid,
         body: &models::UpdateUserRequest,
     ) -> Result<models::UserResponse, AxiamError> {
+        let body = models::UpdateUserRequestWire::from(body);
+        let body = &body;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "users.update",
@@ -172,7 +175,11 @@ impl<'c> Users<'c> {
         &self,
         user_id: Uuid,
         method_id: &str,
+        current_password: Option<&Sensitive<String>>,
     ) -> Result<(), AxiamError> {
+        let body = current_password.map(|p| {
+            serde_json::json!({"current_password": crate::management::error::expose_for_wire(p)})
+        });
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "users.delete_mfa_method",
@@ -182,14 +189,21 @@ impl<'c> Users<'c> {
             query: &query,
         };
         self.client
-            .management_send_no_content(call, None::<&()>)
+            .management_send_no_content(call, body.as_ref())
             .await
     }
 
     /// `POST /api/v1/users/{user_id}/reset-mfa`
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.
-    pub async fn reset_mfa(&self, user_id: Uuid) -> Result<(), AxiamError> {
+    pub async fn reset_mfa(
+        &self,
+        user_id: Uuid,
+        current_password: Option<&Sensitive<String>>,
+    ) -> Result<(), AxiamError> {
+        let body = current_password.map(|p| {
+            serde_json::json!({"current_password": crate::management::error::expose_for_wire(p)})
+        });
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "users.reset_mfa",
@@ -199,7 +213,7 @@ impl<'c> Users<'c> {
             query: &query,
         };
         self.client
-            .management_send_no_content(call, None::<&()>)
+            .management_send_no_content(call, body.as_ref())
             .await
     }
 
@@ -224,7 +238,7 @@ impl<'c> Users<'c> {
     pub async fn list_roles(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<models::RoleAssignment>, AxiamError> {
+    ) -> Result<Vec<models::UserRoleAssignment>, AxiamError> {
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "users.list_roles",
@@ -234,7 +248,7 @@ impl<'c> Users<'c> {
             query: &query,
         };
         self.client
-            .management_send::<_, Vec<models::RoleAssignment>>(call, None::<&()>)
+            .management_send::<_, Vec<models::UserRoleAssignment>>(call, None::<&()>)
             .await
     }
 
@@ -253,6 +267,101 @@ impl<'c> Users<'c> {
         };
         self.client
             .management_send::<_, Vec<models::SessionResponse>>(call, None::<&()>)
+            .await
+    }
+
+    /// `GET /api/v1/account-lock-reports`
+    pub async fn list_lock_reports(
+        &self,
+        status: Option<&str>,
+        page: PageRequest,
+    ) -> Result<Page<models::AccountLockReport>, AxiamError> {
+        let mut query = page.query();
+        if let Some(v) = status {
+            query.push(("status", v.to_string()));
+        }
+        let call = Call {
+            operation: "users.list_lock_reports",
+            verb: Verb::Get,
+            path_template: "/api/v1/account-lock-reports",
+            path: "/api/v1/account-lock-reports".to_string(),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, Page<models::AccountLockReport>>(call, None::<&()>)
+            .await
+    }
+
+    /// Walk `users.list_lock_reports` to exhaustion, concatenating every page.
+    ///
+    /// The auto-paging form §27.4 rule 4 requires. It stops on an empty page even
+    /// if `total` disagrees, so a misreporting server costs one wasted request
+    /// rather than an unbounded loop.
+    pub async fn list_lock_reports_all(
+        &self,
+        status: Option<&str>,
+        start: PageRequest,
+    ) -> Result<Vec<models::AccountLockReport>, AxiamError> {
+        collect_pages(start, |p| self.list_lock_reports(status, p)).await
+    }
+
+    /// `GET /api/v1/account-lock-reports/{report_id}`
+    pub async fn get_lock_report(
+        &self,
+        report_id: Uuid,
+    ) -> Result<models::AccountLockReport, AxiamError> {
+        let query: Vec<(&'static str, String)> = Vec::new();
+        let call = Call {
+            operation: "users.get_lock_report",
+            verb: Verb::Get,
+            path_template: "/api/v1/account-lock-reports/{report_id}",
+            path: format!("/api/v1/account-lock-reports/{report_id}"),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::AccountLockReport>(call, None::<&()>)
+            .await
+    }
+
+    /// `POST /api/v1/account-lock-reports/{report_id}/unlock`
+    /// Not retried on failure (§27.4 rule 8): every write on this surface is
+    /// issued exactly once, including the ones that look idempotent.
+    pub async fn resolve_lock_report(
+        &self,
+        report_id: Uuid,
+        body: &models::UnlockRequest,
+    ) -> Result<models::UnlockResponse, AxiamError> {
+        let query: Vec<(&'static str, String)> = Vec::new();
+        let call = Call {
+            operation: "users.resolve_lock_report",
+            verb: Verb::Post,
+            path_template: "/api/v1/account-lock-reports/{report_id}/unlock",
+            path: format!("/api/v1/account-lock-reports/{report_id}/unlock"),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::UnlockResponse>(call, Some(body))
+            .await
+    }
+
+    /// `POST /api/v1/users/{user_id}/federation-link-invitations`
+    /// Not retried on failure (§27.4 rule 8): every write on this surface is
+    /// issued exactly once, including the ones that look idempotent.
+    pub async fn invite_provider_link(
+        &self,
+        user_id: Uuid,
+        body: &models::CreateFederationLinkInvitationRequest,
+    ) -> Result<models::FederationLinkInvitationResponse, AxiamError> {
+        let query: Vec<(&'static str, String)> = Vec::new();
+        let call = Call {
+            operation: "users.invite_provider_link",
+            verb: Verb::Post,
+            path_template: "/api/v1/users/{user_id}/federation-link-invitations",
+            path: format!("/api/v1/users/{user_id}/federation-link-invitations"),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::FederationLinkInvitationResponse>(call, Some(body))
             .await
     }
 }

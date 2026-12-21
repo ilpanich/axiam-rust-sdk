@@ -83,6 +83,9 @@ async fn enrol_a_passkey(
             &challenge.state_token,
             name,
             webauthn_response_from_json(&response_json)?,
+            // The §5.2 rule 4 step-up: pass the account password when it already
+            // has a confirmed factor.
+            None,
         )
         .await
     {

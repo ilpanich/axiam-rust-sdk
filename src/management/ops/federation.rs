@@ -208,6 +208,8 @@ impl<'c> Federation<'c> {
         &self,
         body: &models::OidcAuthorizeRequest,
     ) -> Result<models::OidcAuthorizeResponse, AxiamError> {
+        let body = models::OidcAuthorizeRequestWire::from(body);
+        let body = &body;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "federation.oidc_authorize",

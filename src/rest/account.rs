@@ -130,15 +130,23 @@ struct LoginSuccessWire {
     user: Option<LoginUserInfoWire>,
 }
 
+/// `MfaConfirmRequest` (§5.2 rule 4): the code, and the step-up password when
+/// the account already has a confirmed factor.
 #[derive(Serialize)]
-struct TotpCodeBody {
+struct MfaConfirmBody {
     totp_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_password: Option<String>,
 }
 
-impl std::fmt::Debug for TotpCodeBody {
+impl std::fmt::Debug for MfaConfirmBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TotpCodeBody")
+        f.debug_struct("MfaConfirmBody")
             .field("totp_code", &"[REDACTED]")
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -245,10 +253,21 @@ impl AxiamClient {
 
     /// `POST /api/v1/auth/mfa/confirm` (CONTRACT.md §25.1) — activate the
     /// factor [`Self::mfa_enroll`] offered.
-    pub async fn mfa_confirm(&self, totp_code: &str) -> Result<bool, AxiamError> {
+    ///
+    /// `current_password` is the §5.2 rule 4 step-up: the server requires it
+    /// (`400 validation_error` when missing, `401` when wrong) once the account
+    /// already has a confirmed factor, and ignores it for a first enrolment.
+    /// It is omitted from the body when `None`, and never logged. The request
+    /// is sent once: a `401` for a wrong password is returned, not re-sent.
+    pub async fn mfa_confirm(
+        &self,
+        totp_code: &str,
+        current_password: Option<&Sensitive<String>>,
+    ) -> Result<bool, AxiamError> {
         self.ensure_open()?;
-        let body = TotpCodeBody {
+        let body = MfaConfirmBody {
             totp_code: totp_code.to_string(),
+            current_password: current_password.map(|p| p.expose().clone()),
         };
         let response = self.account_post(MFA_CONFIRM_PATH, &body).await?;
         match response.status().as_u16() {
@@ -553,13 +572,16 @@ mod tests {
 
     #[test]
     fn totp_code_body_debug_redacts_the_code() {
+        let step_up = uuid::Uuid::new_v4().simple().to_string();
         let rendered = format!(
             "{:?}",
-            TotpCodeBody {
-                totp_code: "654321".into()
+            MfaConfirmBody {
+                totp_code: "654321".into(),
+                current_password: Some(step_up.clone()),
             }
         );
         assert!(!rendered.contains("654321"), "{rendered}");
+        assert!(!rendered.contains(&step_up), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 

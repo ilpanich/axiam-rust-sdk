@@ -69,8 +69,8 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
-This SDK conforms to **contract 1.73**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
-§21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36 and §37, with §32.7 and
+This SDK conforms to **contract 1.74**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
+§21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36, §37 and §38 (browser link), with §32.7 and
 §33.2 signed (including §6.1 mTLS, the §10.1 minimum
 local-verification set — **including rule 9, sender-constrained tokens** — and §13 webhook
 signature verification). §12 is implemented in full at its 1.38 shape: all **thirteen** operations,
@@ -79,7 +79,7 @@ including the four public "Sign in with X" entry points, on the same host object
 The MUST-level §16 (retry policy) and §18 (deterministic shutdown) are implemented and so
 are not named — a MUST is not something an SDK opts into.
 
-§27 is implemented **in full**, both halves: the 202-operation imperative surface *and*
+§27 is implemented **in full**, both halves: the 206-operation imperative surface *and*
 the §27.6 declarative manifest with its §27.7 `manifest!` form. The contract asks an SDK
 that ships only one half to say which; this one ships both. (The manifest has no kind for
 the four namespaces contract 1.54–1.57 added, by the contract's design; `network` from contract
@@ -1670,13 +1670,39 @@ its second factor. These nine operations are how it gets there.
 ```rust
 let enrolment = client.mfa_enroll().await?;
 render_qr(enrolment.totp_uri.expose());
-let enabled = client.mfa_confirm(code_typed_by_user).await?;
+let enabled = client.mfa_confirm(code_typed_by_user, None).await?;
 ```
 
 `secret_base32` and `totp_uri` are both `Sensitive`, and the URI is the one that
 matters: it *is* `otpauth://…?secret=…`, so it contains the secret it sits beside.
 Wrapping only the secret would have wrapped nothing — the URI is the field that
 actually reaches a log, because it is the field you hand to a QR renderer.
+
+## Linking a sign-in provider (§38, contract 1.74)
+
+Four operations on `AxiamClient` link a provider to the account of the person who is **signed in**
+(console sign-in only: a token minted for an OAuth2 client is refused `403`, and the SDK does not
+try another credential). The SDK does not run the browser leg: it returns `authorize_url` and
+`state`, and the application sends the browser there.
+
+```rust
+let start = client
+    .start_provider_link(provider_id, "https://app.example/cb", &password, None)
+    .await?;
+// send the browser to start.authorize_url; at the callback:
+let result = client.complete_provider_link(&start.state, &code).await?;
+println!("linked {}", result.link.external_account); // also when already_linked
+```
+
+Start and complete must use **the same client**: the start response sets the
+`__Host-axiam_fed_bind` cookie in its jar. Nothing here is retried. `list_my_provider_links` and
+`unlink_provider(link_id, &password)` complete the set; `users().invite_provider_link` is the
+administrator's invitation. The native ID-token link (§38 row 3) is not implemented (MAY).
+
+§38.6 posture: Rust | MUST — implemented | MAY — not implemented | MUST — implemented.
+
+`mfa_confirm` and `webauthn_register_finish` take a trailing optional `current_password`
+(§5.2 rule 4): required by the server once the account already has a confirmed factor.
 
 ### `login()` has a third outcome
 
@@ -2025,7 +2051,7 @@ why the ~870 lines of group arithmetic the SRP implementation needed are gone.
 Everything above assumes a populated tenant. `login` signs a user in, `check_access` asks
 about a resource, `verify_webhook` checks a delivery signature — and none of them can
 create the user, declare the resource or register the webhook. `client.management` is the
-part that can: **202 operations across 29 namespaces**, generated from
+part that can: **206 operations across 29 namespaces**, generated from
 `management-registry.json`, which is the whole server API minus what other contract
 sections own and minus organization creation and deletion (§27.0 keeps those out of reach
 of a client library on purpose).
@@ -2133,7 +2159,7 @@ the whole `list` — taking down every record on the page over one field of one 
 
 ### Declarative manifests (§27.6, §27.7)
 
-Calling 202 operations one at a time is rarely what an application wants. What it does at
+Calling 206 operations one at a time is rarely what an application wants. What it does at
 start-up, in a migration, or in a test fixture is assert a shape:
 
 ```rust

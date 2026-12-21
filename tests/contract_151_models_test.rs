@@ -284,9 +284,9 @@ async fn a_subject_side_assignment_reads_absent_as_inheriting() {
         200,
         &format!(
             "[{}, {}, {}]",
-            role(""),
-            role(r#""inherit": true, "#),
-            role(r#""inherit": false, "#)
+            role(r#""source": "direct", "#),
+            role(r#""source": "direct", "inherit": true, "#),
+            role(r#""source": "direct", "inherit": false, "#)
         ),
     )
     .await;
@@ -297,7 +297,10 @@ async fn a_subject_side_assignment_reads_absent_as_inheriting() {
         .await
         .expect("users.list_roles");
     assert_eq!(rows[0].inherit, None, "the wire value is not invented");
-    let read: Vec<bool> = rows.iter().map(models::RoleAssignment::inherits).collect();
+    let read: Vec<bool> = rows
+        .iter()
+        .map(models::UserRoleAssignment::inherits)
+        .collect();
     assert_eq!(read, vec![true, true, false]);
 }
 

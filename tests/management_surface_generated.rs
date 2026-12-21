@@ -33,7 +33,7 @@ fn example_id() -> Uuid {
 ///
 /// §27.9: assert the count and the names, so a partial regeneration fails
 /// here instead of quietly shipping 140 of 147.
-const EXERCISED: [&str; 202] = [
+const EXERCISED: [&str; 206] = [
     "organizations.list",
     "organizations.get",
     "organizations.update",
@@ -54,6 +54,10 @@ const EXERCISED: [&str; 202] = [
     "users.unlock",
     "users.list_roles",
     "users.list_sessions",
+    "users.list_lock_reports",
+    "users.get_lock_report",
+    "users.resolve_lock_report",
+    "users.invite_provider_link",
     "groups.list",
     "groups.create",
     "groups.get",
@@ -443,7 +447,7 @@ async fn users_surface() {
     .await;
     client
         .users()
-        .delete_mfa_method(example_id(), "example")
+        .delete_mfa_method(example_id(), "example", None)
         .await
         .expect("users.delete_mfa_method");
 
@@ -458,7 +462,7 @@ async fn users_surface() {
     .await;
     client
         .users()
-        .reset_mfa(example_id())
+        .reset_mfa(example_id(), None)
         .await
         .expect("users.reset_mfa");
 
@@ -471,7 +475,7 @@ async fn users_surface() {
         .expect("users.unlock");
 
     // users.list_roles
-    mount(&server, "GET", &format!("/api/v1/users/{EXAMPLE_ID}/roles"), 200, r#"[{"role": {"created_at": "2026-08-26T00:00:00Z", "description": "example", "id": "11111111-1111-4111-8111-111111111111", "is_global": true, "name": "example", "tenant_id": "11111111-1111-4111-8111-111111111111", "updated_at": "2026-08-26T00:00:00Z"}}]"#).await;
+    mount(&server, "GET", &format!("/api/v1/users/{EXAMPLE_ID}/roles"), 200, r#"[{"role": {"created_at": "2026-08-26T00:00:00Z", "description": "example", "id": "11111111-1111-4111-8111-111111111111", "is_global": true, "name": "example", "tenant_id": "11111111-1111-4111-8111-111111111111", "updated_at": "2026-08-26T00:00:00Z"}, "source": "direct"}]"#).await;
     client
         .users()
         .list_roles(example_id())
@@ -485,6 +489,54 @@ async fn users_surface() {
         .list_sessions(example_id())
         .await
         .expect("users.list_sessions");
+
+    // users.list_lock_reports
+    mount(&server, "GET", "/api/v1/account-lock-reports", 200, r#"{"items": [{"change_id": "11111111-1111-4111-8111-111111111111", "changed_at": "2026-08-26T00:00:00Z", "id": "11111111-1111-4111-8111-111111111111", "lock_incomplete": true, "new_email": "example", "old_email": "example", "previous_address_restored": true, "reported_at": "2026-08-26T00:00:00Z", "status": "open", "tenant_id": "11111111-1111-4111-8111-111111111111", "user_id": "11111111-1111-4111-8111-111111111111"}], "total": 1, "offset": 0, "limit": 50}"#).await;
+    client
+        .users()
+        .list_lock_reports(None, PageRequest::first(50))
+        .await
+        .expect("users.list_lock_reports");
+    client
+        .users()
+        .list_lock_reports_all(None, PageRequest::first(50))
+        .await
+        .expect("users.list_lock_reports auto-paging");
+
+    // users.get_lock_report
+    mount(&server, "GET", &format!("/api/v1/account-lock-reports/{EXAMPLE_ID}"), 200, r#"{"change_id": "11111111-1111-4111-8111-111111111111", "changed_at": "2026-08-26T00:00:00Z", "id": "11111111-1111-4111-8111-111111111111", "lock_incomplete": true, "new_email": "example", "old_email": "example", "previous_address_restored": true, "reported_at": "2026-08-26T00:00:00Z", "status": "open", "tenant_id": "11111111-1111-4111-8111-111111111111", "user_id": "11111111-1111-4111-8111-111111111111"}"#).await;
+    client
+        .users()
+        .get_lock_report(example_id())
+        .await
+        .expect("users.get_lock_report");
+
+    // users.resolve_lock_report
+    mount(&server, "POST", &format!("/api/v1/account-lock-reports/{EXAMPLE_ID}/unlock"), 200, r#"{"account_status": "Active", "password_reset_sent": true, "report": {"change_id": "11111111-1111-4111-8111-111111111111", "changed_at": "2026-08-26T00:00:00Z", "id": "11111111-1111-4111-8111-111111111111", "lock_incomplete": true, "new_email": "example", "old_email": "example", "previous_address_restored": true, "reported_at": "2026-08-26T00:00:00Z", "status": "open", "tenant_id": "11111111-1111-4111-8111-111111111111", "user_id": "11111111-1111-4111-8111-111111111111"}}"#).await;
+    client
+        .users()
+        .resolve_lock_report(
+            example_id(),
+            &models::UnlockRequest {
+                outcome: models::UnlockOutcome::RestorePrevious,
+                resolution_note: None,
+            },
+        )
+        .await
+        .expect("users.resolve_lock_report");
+
+    // users.invite_provider_link
+    mount(&server, "POST", &format!("/api/v1/users/{EXAMPLE_ID}/federation-link-invitations"), 201, r#"{"expires_at": "2026-08-26T00:00:00Z", "federation_config_id": "11111111-1111-4111-8111-111111111111", "id": "11111111-1111-4111-8111-111111111111", "mail_sent": true, "user_id": "11111111-1111-4111-8111-111111111111"}"#).await;
+    client
+        .users()
+        .invite_provider_link(
+            example_id(),
+            &models::CreateFederationLinkInvitationRequest {
+                federation_config_id: example_id(),
+            },
+        )
+        .await
+        .expect("users.invite_provider_link");
 }
 
 /// Reaches every operation in the `groups` namespace.
@@ -1779,22 +1831,23 @@ async fn federation_surface() {
         "POST",
         "/api/v1/federation/oidc/authorize",
         200,
-        r#"{"url": "example"}"#,
+        r#"{"state": "example", "url": "example"}"#,
     )
     .await;
     client
         .federation()
         .oidc_authorize(&models::OidcAuthorizeRequest {
             config_id: example_id(),
+            current_password: None,
             nonce: "example".to_string(),
             redirect_uri: "example".to_string(),
-            state: "example".to_string(),
+            state: None,
         })
         .await
         .expect("federation.oidc_authorize");
 
     // federation.oidc_callback
-    mount(&server, "POST", "/api/v1/federation/oidc/callback", 200, r#"{"federation_link_id": "11111111-1111-4111-8111-111111111111", "newly_provisioned": true, "user_id": "11111111-1111-4111-8111-111111111111"}"#).await;
+    mount(&server, "POST", "/api/v1/federation/oidc/callback", 200, r#"{"external_account": "example", "federation_link_id": "11111111-1111-4111-8111-111111111111", "newly_provisioned": true, "user_id": "11111111-1111-4111-8111-111111111111"}"#).await;
     client
         .federation()
         .oidc_callback(&models::OidcCallbackRequest {
