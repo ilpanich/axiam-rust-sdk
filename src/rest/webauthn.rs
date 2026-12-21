@@ -188,6 +188,8 @@ struct RegisterFinishBody {
     state_token: String,
     credential_name: String,
     response: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_password: Option<String>,
 }
 
 impl std::fmt::Debug for RegisterFinishBody {
@@ -196,6 +198,10 @@ impl std::fmt::Debug for RegisterFinishBody {
             .field("state_token", &"[REDACTED]")
             .field("credential_name", &self.credential_name)
             .field("response", &self.response)
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -300,11 +306,17 @@ impl AxiamClient {
     /// user. The server's message is surfaced verbatim (§24.4 rule 1), because
     /// it is the only way the person holding the key learns a different one
     /// would work.
+    ///
+    /// `current_password` is the §5.2 rule 4 step-up: required by the server
+    /// (`400 validation_error` when missing, `401` when wrong) once the account
+    /// already has a confirmed factor. Omitted from the body when `None`,
+    /// never logged, and the request is sent once -- a `401` is not re-sent.
     pub async fn webauthn_register_finish(
         &self,
         state_token: &Sensitive<String>,
         credential_name: &str,
         response: Value,
+        current_password: Option<&Sensitive<String>>,
     ) -> Result<WebauthnCredential, AxiamError> {
         self.ensure_open()?;
         self.require_webauthn_session("webauthn_register_finish")?;
@@ -313,6 +325,7 @@ impl AxiamClient {
             state_token: state_token.expose().clone(),
             credential_name: credential_name.to_string(),
             response,
+            current_password: current_password.map(|p| p.expose().clone()),
         };
         let http_response = self.webauthn_post(REGISTER_FINISH_PATH, &body).await?;
 
@@ -803,15 +816,18 @@ mod tests {
 
     #[test]
     fn register_finish_body_debug_redacts_the_state_token() {
+        let pw = uuid::Uuid::new_v4().simple().to_string();
         let rendered = format!(
             "{:?}",
             RegisterFinishBody {
                 state_token: "state-token-abc".into(),
                 credential_name: "Alice's laptop".into(),
                 response: serde_json::json!({ "id": "credential-id" }),
+                current_password: Some(pw.clone()),
             }
         );
         assert!(!rendered.contains("state-token-abc"), "{rendered}");
+        assert!(!rendered.contains(&pw), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         // The name and the authenticator response are not secrets: §24.0 hands
         // the response through untouched, and a redaction here would hide the

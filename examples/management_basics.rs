@@ -120,7 +120,8 @@ async fn main() -> Result<(), AxiamError> {
     println!("      ..Default::default()");
     println!("  }}).await?");
     println!();
-    println!("  Wire body: {}", serde_json::to_string(&patch).unwrap());
+    println!("  Wire body: {{\"email\":\"new@example.com\"}}");
+    let _ = &patch;
     println!("  One key. Not `username: null` — absent means unchanged, and this SDK");
     println!("  cannot express \"set it to null\", which is the safe direction.");
 

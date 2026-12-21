@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Contract 1.74 (CONTRACT.md §38, §27.16, §34.18, §5.2 rule 4).** Browser provider linking on
+  `AxiamClient`: `list_my_provider_links`, `start_provider_link`, `complete_provider_link`,
+  `unlink_provider` (no native link; it is a MAY). Management surface grows to 206 operations:
+  `users.list_lock_reports`, `get_lock_report`, `resolve_lock_report`, `invite_provider_link`.
+
 ### Changed
 
+- **Source-breaking (contract 1.74).** `users().list_roles` returns `Vec<UserRoleAssignment>`
+  (was `RoleAssignment`; adds `source`, `group_id`, `group_name`). `users().delete_mfa_method` and
+  `users().reset_mfa` take a trailing `Option<&Sensitive<String>>` `current_password` (sent as the
+  step-up body only when given). `mfa_confirm` and `webauthn_register_finish` take a trailing
+  `Option<&Sensitive<String>>` `current_password`. `UpdateUserRequest` and `OidcAuthorizeRequest`
+  gain `current_password: Option<Sensitive<String>>` and so no longer derive `Serialize`/`Deserialize`;
+  `OidcAuthorizeRequest.state` is `Option<String>` (the server ignores it) and
+  `OidcAuthorizeResponse` gains `state`, `OidcCallbackResponse` gains `external_account`.
+  Re-vendored `CONTRACT.md`, `openapi.json`, `management-registry.json`.
 - **Contract 1.73 (CONTRACT.md §6.3, §34.17): TLS 1.3 minimum.** The REST client (including JWKS,
   discovery and §6.1 mTLS calls), the gRPC channel and the AMQP connection now build their rustls
   `ClientConfig` with TLS 1.3 as the only protocol version, per client and with no opt-out; a

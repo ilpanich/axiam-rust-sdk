@@ -255,7 +255,7 @@ async fn mfa_confirm_activates_the_factor() {
 
     assert!(
         build_client(&server.uri())
-            .mfa_confirm("123456")
+            .mfa_confirm("123456", None)
             .await
             .expect("confirm")
     );
@@ -271,7 +271,7 @@ async fn mfa_confirm_raises_on_a_wrong_code() {
         .await;
 
     let err = build_client(&server.uri())
-        .mfa_confirm("000000")
+        .mfa_confirm("000000", None)
         .await
         .expect_err("wrong code");
     assert!(matches!(err, AxiamError::Auth { .. }));

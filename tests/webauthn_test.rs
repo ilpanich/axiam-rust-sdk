@@ -376,12 +376,38 @@ async fn authenticator_response_is_sent_back_verbatim() {
             &Sensitive::new(STATE_TOKEN.into()),
             "laptop",
             registration_response(),
+            None,
         )
         .await
         .expect("finish");
 
     let sent = &bodies.lock().expect("lock")[0];
     assert_eq!(sent["response"], registration_response());
+}
+
+/// §5.2 rule 4: `current_password` rides along only when given.
+#[tokio::test]
+async fn register_finish_sends_current_password_only_when_given() {
+    let server = MockServer::start().await;
+    let client = signed_in_client(&server).await;
+    let bodies = mount_capturing(&server, REGISTER_FINISH, credential_body()).await;
+
+    let pw = Uuid::new_v4().simple().to_string();
+    for password in [Some(Sensitive::new(pw.clone())), None] {
+        client
+            .webauthn_register_finish(
+                &Sensitive::new(STATE_TOKEN.into()),
+                "laptop",
+                registration_response(),
+                password.as_ref(),
+            )
+            .await
+            .expect("finish");
+    }
+
+    let sent = bodies.lock().expect("lock");
+    assert_eq!(sent[0]["current_password"], pw.as_str());
+    assert!(sent[1].get("current_password").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +609,7 @@ async fn register_finish_returns_the_credential() {
             &Sensitive::new(STATE_TOKEN.into()),
             "Alice's laptop",
             registration_response(),
+            None,
         )
         .await
         .expect("finish");
@@ -632,6 +659,7 @@ async fn a_403_is_an_authorization_error_carrying_the_policy_message() {
             &Sensitive::new(STATE_TOKEN.into()),
             "key",
             registration_response(),
+            None,
         )
         .await
         .expect_err("403");

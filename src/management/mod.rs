@@ -3,7 +3,7 @@
 //! Every other part of this SDK assumes a populated tenant. [`login`] signs a
 //! user in; [`check_access`] asks about a resource; [`webhook`] verifies a
 //! delivery signature. None of them can create the user, declare the resource
-//! or register the webhook. This module is the part that can: **202 operations
+//! or register the webhook. This module is the part that can: **206 operations
 //! across 29 namespaces** (contract 1.62 added `network`), which is the whole server API minus what other
 //! contract sections already own and minus organization creation and deletion,
 //! which §27.0 keeps deliberately out of reach of a client library.
@@ -124,6 +124,16 @@ impl models::RoleAssignment {
     /// `false` would turn every pre-existing assignment into a non-inheritable
     /// one on this side of the wire, which is why this reader exists rather
     /// than leaving each caller to pick a default.
+    #[must_use]
+    pub fn inherits(&self) -> bool {
+        self.inherit.unwrap_or(true)
+    }
+}
+
+#[cfg(feature = "rest")]
+impl models::UserRoleAssignment {
+    /// Whether this assignment reaches the descendants of its resource; absent
+    /// means `true`, exactly as [`models::RoleAssignment::inherits`].
     #[must_use]
     pub fn inherits(&self) -> bool {
         self.inherit.unwrap_or(true)

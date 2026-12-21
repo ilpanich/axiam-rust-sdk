@@ -41,7 +41,7 @@ async fn enrol_totp(
     // a log, because it is the one you hand to a QR renderer (§25.3).
     render_qr(enrolment.totp_uri.expose());
 
-    if client.mfa_confirm(code_from_user).await? {
+    if client.mfa_confirm(code_from_user, None).await? {
         println!("TOTP is now active");
     }
     Ok(())

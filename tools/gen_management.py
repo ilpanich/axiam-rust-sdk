@@ -307,6 +307,11 @@ PRECHECKS: dict[str, str] = {
 
 # The body the generated surface test sends to an operation with a PRECHECK —
 # the defaulted body every other test uses would be refused locally.
+# CONTRACT §27.16 (d): the two operations whose registry `request_body` is
+# `untyped` because the spec body is the nullable `StepUpRequest`. They take an
+# optional `current_password` instead of a raw JSON value.
+STEP_UP_BODY_OPS = frozenset({"users.delete_mfa_method", "users.reset_mfa"})
+
 PRECHECK_TEST_BODIES: dict[str, str] = {
     "saml.parse_sp_metadata": 'models::ParseSamlSpMetadata::from_url("https://sp.example/metadata")',
 }
@@ -1304,6 +1309,8 @@ def emit_namespace(
     body = "\n".join(lines)
 
     imports = ["use crate::AxiamError;", "use crate::client::AxiamClient;"]
+    if "Sensitive<" in body.split(import_marker, 1)[1]:
+        imports.insert(1, "use crate::Sensitive;")
     if "models::" in body:
         imports.append("use crate::management::models;")
     paging = [n for n in ("Page", "PageRequest", "collect_pages")
@@ -1398,6 +1405,17 @@ def emit_operation(
             prelude.append(f"        let body = models::{pascal(schema)}Wire::from(body);")
             prelude.append("        let body = &body;")
         body_arg = "Some(body)"
+    elif op["request_body"] == "untyped" and canonical in STEP_UP_BODY_OPS:
+        # CONTRACT §27.16 (d): the body is the nullable `StepUpRequest`. An
+        # optional, secret argument instead of a raw JSON value; no body at all
+        # (and so no Content-Type) when it is absent.
+        args.append("current_password: Option<&Sensitive<String>>")
+        prelude.append(
+            "        let body = current_password.map(|p| {\n"
+            "            serde_json::json!({\"current_password\": crate::management::error::expose_for_wire(p)})\n"
+            "        });"
+        )
+        body_arg = "body.as_ref()"
     elif op["request_body"] == "untyped":
         args.append("body: &serde_json::Value")
         body_arg = "Some(body)"
@@ -1807,6 +1825,8 @@ def call_arguments(
             args.append(f"&{PRECHECK_TEST_BODIES[canonical]}")
         else:
             args.append(f"&{struct_literal(op['request_schema'], types, secrets.get(op['request_schema'], set()))}")
+    elif op["request_body"] == "untyped" and f"{namespace}.{opname}" in STEP_UP_BODY_OPS:
+        args.append("None")
     elif op["request_body"] == "untyped":
         args.append("&serde_json::json!({})")
     return args, route
