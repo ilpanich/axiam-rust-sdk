@@ -227,7 +227,10 @@ impl std::fmt::Debug for ReactorConfig {
     /// in a diagnostic, so it is named but never rendered.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactorConfig")
-            .field("amqp_url", &self.amqp_url)
+            .field(
+                "amqp_url",
+                &crate::amqp::transport::redact_userinfo(&self.amqp_url),
+            )
             .field("tenant_id", &self.tenant_id)
             .field("reactor_id", &self.reactor_id)
             .field("signing_key", &self.signing_key)
@@ -269,7 +272,13 @@ pub struct ReactorConfigBuilder {
 impl std::fmt::Debug for ReactorConfigBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactorConfigBuilder")
-            .field("amqp_url", &self.amqp_url)
+            .field(
+                "amqp_url",
+                &self
+                    .amqp_url
+                    .as_deref()
+                    .map(crate::amqp::transport::redact_userinfo),
+            )
             .field("tenant_id", &self.tenant_id)
             .field("reactor_id", &self.reactor_id)
             .field("signing_key_set", &self.signing_key.is_some())
@@ -1807,6 +1816,35 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret-subkey"));
         assert!(!rendered.contains("115, 117, 112")); // byte-rendered form
+    }
+
+    /// The broker URL carries the broker password; `Debug` must not render it,
+    /// on the builder (which holds any string) or on the built config.
+    #[test]
+    fn debug_output_never_renders_the_broker_password() {
+        for url in [
+            "amqps://reactor:hunter2-password@broker.example.com:5671/vhost",
+            "amqps://reactor:hunter2/pass@word@broker.example.com:5671",
+            "reactor:hunter2-password@broker.example.com",
+        ] {
+            let builder = ReactorConfig::builder().amqp_url(url);
+            let rendered = format!("{builder:?}");
+            assert!(!rendered.contains("hunter2"), "got: {rendered}");
+            assert!(rendered.contains("broker.example.com"), "got: {rendered}");
+        }
+        let config = ReactorConfig::builder()
+            .amqp_url("amqps://reactor:hunter2-password@broker.example.com:5671")
+            .tenant_id(Uuid::nil())
+            .reactor_id(Uuid::nil())
+            .signing_key(Sensitive::new(vec![0u8; 32]))
+            .build()
+            .expect("valid config");
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("hunter2"), "got: {rendered}");
+        assert!(
+            rendered.contains("broker.example.com:5671"),
+            "got: {rendered}"
+        );
     }
 
     #[test]

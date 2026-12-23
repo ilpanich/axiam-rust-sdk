@@ -61,7 +61,7 @@ use crate::pq::KexDiagnostics;
 /// where it turns TLS into an expensive no-op against exactly the attacker TLS
 /// exists to stop. [`Self::ca_cert_pem`] covers the legitimate reason people
 /// reach for it without covering the rest.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AmqpTlsConfig {
     /// PEM bundle of the CA(s) that issued the broker's certificate (rule 2).
     ///
@@ -92,6 +92,20 @@ pub struct AmqpTlsConfig {
     pub client_cert_pem: Option<Vec<u8>>,
     /// PEM private key matching [`Self::client_cert_pem`]. Secret material.
     pub client_key_pem: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for AmqpTlsConfig {
+    /// The private key is named but never rendered.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmqpTlsConfig")
+            .field("ca_cert_pem", &self.ca_cert_pem)
+            .field("client_cert_pem", &self.client_cert_pem)
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl AmqpTlsConfig {
@@ -174,7 +188,20 @@ impl AmqpTlsConfig {
     }
 }
 
+/// A broker URL fit for a diagnostic: whatever precedes its last `@` (the
+/// user name and password) is replaced. Cut at the last `@` rather than parsed,
+/// so a URL nobody can parse does not render its password either.
+pub(crate) fn redact_userinfo(url: &str) -> String {
+    let Some(at) = url.rfind('@') else {
+        return url.to_string();
+    };
+    let start = url.find("://").map(|i| i + 3).filter(|i| *i <= at);
+    format!("{}[REDACTED]{}", &url[..start.unwrap_or(0)], &url[at..])
+}
+
 /// Reject any broker URL that is not `amqps://` (§8b rules 1 and 5).
+///
+/// The refused URL is not echoed in the error: it carries the broker password.
 ///
 /// # Why there is no loopback exception here
 ///
@@ -196,14 +223,14 @@ pub fn ensure_amqps(amqp_url: &str) -> Result<(), AxiamError> {
     if amqp_url.trim().to_ascii_lowercase().starts_with("amqps://") {
         return Ok(());
     }
-    Err(AxiamError::network(format!(
-        "AMQP url must use the encrypted `amqps://` scheme (got {amqp_url:?}). Broker \
+    Err(AxiamError::network(
+        "AMQP url must use the encrypted `amqps://` scheme. Broker \
          traffic carries authorization requests, audit events and reactor replies across \
          a trust boundary, and HMAC signing gives them authenticity and replay protection \
          but NOT confidentiality. There is no plaintext fallback and no verification-skip \
          switch (CONTRACT.md §8b rules 1, 4 and 5); supply a private broker CA via \
-         `AmqpTlsConfig::ca_cert_pem` if the broker certificate is not publicly issued."
-    )))
+         `AmqpTlsConfig::ca_cert_pem` if the broker certificate is not publicly issued.",
+    ))
 }
 
 /// Validate the URL and TLS material, then open one `amqps://` connection.
@@ -328,6 +355,32 @@ mod tests {
     #[test]
     fn an_amqps_prefixed_impostor_is_not_amqps() {
         assert!(ensure_amqps("amqpsomething://broker:5671").is_err());
+    }
+
+    /// A broker URL carries the broker password, so a refusal never echoes it.
+    #[test]
+    fn a_refused_url_is_never_echoed() {
+        for url in [
+            "amqp://user:hunter2-password@broker.example.com:5672",
+            "user:hunter2-password@broker.example.com",
+        ] {
+            let err = ensure_amqps(url).expect_err("plaintext must be refused");
+            for rendered in [format!("{err}"), format!("{err:?}")] {
+                assert!(!rendered.contains("hunter2-password"), "got: {rendered}");
+                assert!(!rendered.contains("user:"), "got: {rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn tls_config_debug_never_renders_the_client_key() {
+        let config = AmqpTlsConfig {
+            client_key_pem: Some(b"private-key-material".to_vec()),
+            ..Default::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("112, 114, 105"), "got: {rendered}");
+        assert!(rendered.contains("client_key_pem"), "got: {rendered}");
     }
 
     #[test]
