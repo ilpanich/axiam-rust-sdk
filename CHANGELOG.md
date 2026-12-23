@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or
   the client private key (H-075).
+- `verify_webhook` refuses an empty secret with `WebhookVerifyError::SignatureMismatch` (H-046).
 
 ## [1.7.1] - 2026-12-22
 

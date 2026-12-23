@@ -271,6 +271,7 @@ impl<'a> WebhookVerifyOptions<'a> {
 /// # }
 /// ```
 ///
+/// An empty `secret` accepts nothing ([`WebhookVerifyError::SignatureMismatch`]).
 /// A wrong secret, a tampered body, a stale or future-dated `t`, or a header
 /// with no `v1` all return `Err`; none of those errors reveal the expected
 /// signature.
@@ -280,6 +281,11 @@ pub fn verify_webhook<'a>(
     body: &'a [u8],
     options: &WebhookVerifyOptions<'a>,
 ) -> Result<WebhookEvent<'a>, WebhookVerifyError> {
+    // With an empty secret anybody can compute the MAC: nothing can verify.
+    if secret.expose().is_empty() {
+        return Err(WebhookVerifyError::SignatureMismatch);
+    }
+
     // ---- 1. Parse the header into comma-separated `key=value` pairs. -------
     // Unknown keys and future schemes are ignored for forward compatibility,
     // but exactly one `t` and at least one `v1` are required.
@@ -436,6 +442,23 @@ mod tests {
     }
 
     // ---- Required test 1: valid signature + fresh timestamp -> accepted ----
+    /// H-046: with an empty secret anybody can compute the MAC, so a delivery
+    /// "signed" with it proves nothing and is refused.
+    #[test]
+    fn an_empty_secret_accepts_nothing() {
+        let header = format!("t={TS},v1={}", server_signature("", TS, BODY));
+        let outcome = verify_webhook(
+            &Sensitive::new(String::new()),
+            &header,
+            BODY,
+            &WebhookVerifyOptions::new().now(TS),
+        );
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(WebhookVerifyError::SignatureMismatch)
+        );
+    }
+
     #[test]
     fn valid_fresh_signature_is_accepted() {
         let opts = WebhookVerifyOptions::new().now(TS + 5);
