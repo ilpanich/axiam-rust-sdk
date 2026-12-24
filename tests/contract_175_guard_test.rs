@@ -199,7 +199,7 @@ mod actix {
     async fn status(app_data: impl FnOnce(&mut web::ServiceConfig), token: &str) -> u16 {
         let app = test::init_service(App::new().configure(app_data).route(
             "/",
-            web::get().to(|_: AxiamUser| async { HttpResponse::Ok() }),
+            web::get().to(|_: AxiamUser| async { HttpResponse::Ok().finish() }),
         ))
         .await;
         let request = test::TestRequest::get()

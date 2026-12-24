@@ -23,6 +23,7 @@ async fn main() -> Result<(), AxiamError> {
     let desired = manifest! {
         resource workspace = "workspace", "collection";
         resource documents = "documents", "collection", under workspace;
+        resource archive   = "archive", "collection", under workspace;
         scope    drafts    = "draft", "Unpublished documents", in documents;
         scope    published = "published", "Published documents", in documents;
 
@@ -41,7 +42,11 @@ async fn main() -> Result<(), AxiamError> {
         grant contractor, deny write;
 
         group staff = "Staff", "Everyone on the team";
-        assign role editor, to group staff;
+        // One role on several scopes (contract 1.75, needs a 1.75 server).
+        // For a role named here, this list is complete: `apply` removes an
+        // assignment of it to `staff` on any other scope.
+        assign role editor, to group staff, at documents;
+        assign role editor, to group staff, at archive, here only;
 
         user alice = "alice", "alice@example.com",
              password Sensitive::new("correct horse battery staple".into());
@@ -83,7 +88,10 @@ async fn main() -> Result<(), AxiamError> {
     println!();
     println!(" 1. Nothing is ever deleted. A manifest is usually a SUBSET of a tenant's");
     println!("    truth; pruning would turn \"make sure these roles exist\" into \"delete");
-    println!("    the other forty\". There is no prune option, on purpose.");
+    println!("    the other forty\". There is no prune option, on purpose. But for a");
+    println!("    subject and a role the manifest names together, the scopes listed are");
+    println!("    all of them: `apply` unassigns any other (`Change::Remove` in the");
+    println!("    plan), so read `plan` before you `apply`.");
     println!();
     println!(" 2. A field the manifest does not state is never a difference, so this is");
     println!("    safe against a tenant that also holds hand-made state.");

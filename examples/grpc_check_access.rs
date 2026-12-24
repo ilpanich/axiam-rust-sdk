@@ -16,8 +16,9 @@
 //! from environment variables and does not require a live AXIAM server to
 //! `cargo build --example grpc_check_access --features "rest grpc"`.
 //!
-//! `AXIAM_PASSWORD` is required (there is no default); the example exits with an
-//! error when it is unset.
+//! `AXIAM_PASSWORD` and `AXIAM_TENANT_ID` (the tenant's UUID, which the token
+//! verifier asserts) are required; the example exits with an error when one is
+//! unset.
 //!
 //! Run: `cargo run --example grpc_check_access --features "rest grpc"`
 
@@ -55,7 +56,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AXIAM_BASE_URL").unwrap_or_else(|_| "https://localhost:8443".to_string());
     let grpc_url =
         std::env::var("AXIAM_GRPC_URL").unwrap_or_else(|_| "https://localhost:9443".to_string());
-    let tenant_slug = std::env::var("AXIAM_TENANT_SLUG").unwrap_or_else(|_| "acme".to_string());
+    let tenant_id: Uuid = std::env::var("AXIAM_TENANT_ID")
+        .map_err(|_| "AXIAM_TENANT_ID must be set")?
+        .parse()?;
+    // CONTRACT.md §5.1: a password sign-in names the organization.
+    let org_slug = std::env::var("AXIAM_ORG_SLUG").unwrap_or_else(|_| "acme".to_string());
     let email = std::env::var("AXIAM_EMAIL").unwrap_or_else(|_| "user@example.com".to_string());
     let password = std::env::var("AXIAM_PASSWORD").map_err(|_| "AXIAM_PASSWORD must be set")?;
 
@@ -64,7 +69,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http = reqwest::Client::builder()
         .cookie_provider(Arc::clone(&jar))
         .build()?;
-    let jwks_verifier = Arc::new(JwksVerifier::new(http.clone(), &base_url_parsed)?);
+    let jwks_verifier = Arc::new(
+        JwksVerifier::new(http.clone(), &base_url_parsed)?
+            .expect_tenant_id(tenant_id)
+            .expect_audience("axiam:user"),
+    );
     let token_manager = Arc::new(TokenManager::new());
 
     // A minimal login call populating the shared TokenManager — a
@@ -74,7 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response = http
         .post(base_url_parsed.join("/api/v1/auth/login")?)
         .json(&serde_json::json!({
-            "tenant_slug": tenant_slug,
+            "tenant_id": tenant_id,
+            "org_slug": org_slug,
             "username_or_email": email,
             "password": password,
         }))
@@ -89,12 +99,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access_cookie = extract_cookie(&jar, &base_url_parsed, "axiam_access")
         .ok_or("server response did not set the axiam_access cookie")?;
     let claims: Claims = jwks_verifier.verify(&access_cookie).await?;
-    let tenant_id = Uuid::parse_str(&claims.tenant_id)?;
+    let org_id = claims.org_id.clone().ok_or("the token names no org_id")?;
+    // The refresh cookie is scoped to the refresh endpoint's path.
+    let refresh_url = base_url_parsed.join("/api/v1/auth/refresh")?;
 
     token_manager
         .set_tokens(
             Sensitive::new(access_cookie.clone()),
-            extract_cookie(&jar, &base_url_parsed, "axiam_refresh").map(Sensitive::new),
+            extract_cookie(&jar, &refresh_url, "axiam_refresh").map(Sensitive::new),
             Some(claims.exp),
             Some(tenant_id),
         )
@@ -117,10 +129,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let jar = Arc::clone(&refresh_jar);
         let base_url = refresh_base_url.clone();
         let jwks_verifier = Arc::clone(&refresh_jwks);
+        let org_id = org_id.clone();
+        let refresh_url = refresh_url.clone();
         Box::pin(async move {
+            let csrf = extract_cookie(&jar, &base_url, "axiam_csrf").unwrap_or_default();
             let response = http
-                .post(base_url.join("/api/v1/auth/refresh").unwrap())
-                .json(&serde_json::json!({ "tenant_id": tenant_id, "org_id": Uuid::nil() }))
+                .post(refresh_url.clone())
+                .header("X-CSRF-Token", csrf)
+                .json(&serde_json::json!({ "tenant_id": tenant_id, "org_id": org_id }))
                 .send()
                 .await
                 .map_err(|e| {
@@ -141,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let claims = jwks_verifier.verify(&access).await?;
             Ok(axiam_sdk::token::refresh_guard::RefreshedTokens {
                 access: Sensitive::new(access),
-                refresh: extract_cookie(&jar, &base_url, "axiam_refresh").map(Sensitive::new),
+                refresh: extract_cookie(&jar, &refresh_url, "axiam_refresh").map(Sensitive::new),
                 exp: Some(claims.exp),
                 tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
             })
@@ -154,10 +170,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| Uuid::parse_str(&s).ok())
         .unwrap_or_else(Uuid::new_v4);
-    let subject_id = std::env::var("AXIAM_SUBJECT_ID")
-        .ok()
-        .and_then(|s| Uuid::parse_str(&s).ok())
-        .unwrap_or_else(Uuid::new_v4);
+    // Ask about the signed-in user unless told otherwise; asking about another
+    // subject needs `authz:check_as`.
+    let subject_id = match std::env::var("AXIAM_SUBJECT_ID") {
+        Ok(id) => Uuid::parse_str(&id)?,
+        Err(_) => Uuid::parse_str(&claims.sub)?,
+    };
 
     // CheckAccess (CONTRACT.md §1).
     let decision = grpc_client

@@ -87,7 +87,7 @@ enum Groups {
     HybridOnly,
     X25519Only,
     /// Only the NIST-curve hybrid (rule 7).
-    P256HybridOnly,
+    P256Hybrid,
 }
 
 /// What the server saw of each handshake: the group it negotiated, or why it
@@ -112,7 +112,7 @@ impl Server {
         provider.kx_groups = match groups {
             Groups::HybridOnly => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
             Groups::X25519Only => vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
-            Groups::P256HybridOnly => {
+            Groups::P256Hybrid => {
                 vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768]
             }
         };
@@ -232,11 +232,11 @@ fn assert_outcome(
     client_group: Option<Option<String>>,
 ) {
     match (groups, offered) {
-        (Groups::HybridOnly, true) | (Groups::X25519Only | Groups::P256HybridOnly, _) => {
+        (Groups::HybridOnly, true) | (Groups::X25519Only | Groups::P256Hybrid, _) => {
             let expected = match groups {
                 Groups::HybridOnly => HYBRID,
                 Groups::X25519Only => "x25519",
-                Groups::P256HybridOnly => P256_HYBRID,
+                Groups::P256Hybrid => P256_HYBRID,
             };
             assert_eq!(
                 server.as_deref(),
@@ -337,7 +337,7 @@ async fn rest_x25519_only_server() {
 #[cfg(feature = "rest")]
 #[tokio::test]
 async fn rest_p256_hybrid_only_server() {
-    rest_against(Groups::P256HybridOnly, false).await;
+    rest_against(Groups::P256Hybrid, false).await;
 }
 
 /// The default build links aws-lc-rs and installs no provider, so the REST
@@ -405,7 +405,7 @@ async fn grpc_x25519_only_server() {
 #[cfg(feature = "grpc")]
 #[tokio::test]
 async fn grpc_p256_hybrid_only_server() {
-    grpc_against(Groups::P256HybridOnly, false).await;
+    grpc_against(Groups::P256Hybrid, false).await;
 }
 
 /// tonic alone would dial on *ring*, which has no ML-KEM; the SDK's own
@@ -470,7 +470,7 @@ async fn amqp_x25519_only_server() {
 #[cfg(feature = "amqp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn amqp_p256_hybrid_only_server() {
-    amqp_against(Groups::P256HybridOnly, false).await;
+    amqp_against(Groups::P256Hybrid, false).await;
 }
 
 #[cfg(feature = "amqp")]

@@ -29,17 +29,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let email = std::env::var("AXIAM_EMAIL").unwrap_or_else(|_| "user@example.com".to_string());
     let password = std::env::var("AXIAM_PASSWORD").map_err(|_| "AXIAM_PASSWORD must be set")?;
 
-    let client = AxiamClient::builder()
+    let mut builder = AxiamClient::builder()
         .base_url(&base_url)?
         .tenant_slug(tenant_slug)
-        .org_slug(org_slug)
-        .build()?;
+        .org_slug(org_slug);
+    // §6.2 rule 8, off by default: order SecP384r1MLKEM1024 first.
+    if std::env::var_os("AXIAM_PREFER_STRONGEST_KEX").is_some() {
+        builder = builder.prefer_strongest_kex();
+    }
+    let client = builder.build()?;
 
     let login_result = client.login(&email, &password).await?;
     if login_result.mfa_required {
         eprintln!("MFA is required for this account — see examples/login_mfa.rs first.");
         return Ok(());
     }
+    println!("key exchange: {:?}", client.negotiated_key_exchange_group());
 
     let resource_id = std::env::var("AXIAM_RESOURCE_ID")
         .ok()

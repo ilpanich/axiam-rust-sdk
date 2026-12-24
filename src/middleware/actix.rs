@@ -195,7 +195,8 @@ pub struct AxiamUser {
 #[derive(Debug)]
 pub struct AxiamExtractorError {
     error: AxiamError,
-    challenge: Option<String>,
+    // Boxed to keep the error small enough to return by value.
+    challenge: Option<Box<str>>,
     /// The application, not the caller, is at fault: answer `500`.
     misconfigured: bool,
 }
@@ -249,10 +250,7 @@ impl actix_web::ResponseError for AxiamExtractorError {
             // authorization server. Additive — the JSON body below is the
             // unchanged §10 shape, so a client that does not speak §28 sees
             // exactly the 401 it saw before.
-            builder.insert_header((
-                actix_web::http::header::WWW_AUTHENTICATE,
-                challenge.as_str(),
-            ));
+            builder.insert_header((actix_web::http::header::WWW_AUTHENTICATE, &**challenge));
         }
         builder.json(ErrorBody {
             error: error.into(),
@@ -276,7 +274,7 @@ impl AxiamExtractorError {
                 set_reason: None,
                 retry_after: None,
             },
-            challenge,
+            challenge: challenge.map(String::into_boxed_str),
             misconfigured: false,
         }
     }
@@ -493,7 +491,7 @@ impl actix_web::FromRequest for AxiamUser {
                 .await
                 .map_err(|e| AxiamExtractorError {
                     error: e,
-                    challenge: invalid_token_challenge.clone(),
+                    challenge: invalid_token_challenge.clone().map(String::into_boxed_str),
                     misconfigured: false,
                 })?;
 

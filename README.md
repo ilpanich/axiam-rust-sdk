@@ -277,6 +277,7 @@ hard `invalid_grant`.
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .retry_enabled(false)
     .build()?;
 ```
@@ -310,6 +311,7 @@ use axiam_sdk::telemetry::TelemetryEvent;
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .telemetry_hook(|event: &TelemetryEvent| match event {
         TelemetryEvent::RequestEnd { operation, duration, outcome, .. } => {
             metrics::histogram!("axiam.request", duration, "op" => *operation, "outcome" => format!("{outcome:?}"));
@@ -346,6 +348,7 @@ An optional TTL-bounded cache for `check_access` results. **Disabled by default*
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .decision_memo_ttl(Duration::from_secs(5))   // 0 = off, which is the default
     .build()?;
 ```
@@ -394,8 +397,16 @@ route guard MUST be told which tenant it is guarding:
 ```rust,ignore
 let verifier = JwksVerifier::new(http, &base_url)?
     .expect_tenant_id(tenant_uuid)      // §10.1 rule 4 — required, fails closed without it
-    .expect_audience("axiam:user");     // §10.1 rule 6 — optional, recommended
+    .expect_audience("axiam:user")      // §10.1 rule 6 — required as well
+    .into_guard()?;                     // refuses here, at startup, without an audience
 ```
+
+The audience is what this service is: `axiam:user` for people, `axiam:m2m` for machines, its own
+identifier for an OAuth2 resource server. Several are accepted with `expect_audiences`, and a
+service that really takes any audience of its tenant says so with `accept_any_tenant_audience()`.
+The guard extractor reads `web::Data<GuardVerifier>`, the type `into_guard` returns. UMA
+permission tokens (RPT) are refused unless the verifier opts in with
+`accept_permission_tokens()`; an accepted one is confined to the permissions it lists.
 
 `JwksVerifier::verify_signature_only_unchecked` is the §10.1 raw signature-only
 primitive, for integrators implementing their own policy. It checks the signature and
@@ -438,6 +449,7 @@ use axiam_sdk::token::revocation::RevocationFeed;
 
 let verifier = JwksVerifier::new(http.clone(), &base_url)?
     .expect_tenant_id(tenant_uuid)
+    .expect_audience("axiam:user")
     .with_revocation_feed(RevocationFeed::new(http, &base_url)?);
 ```
 
@@ -1006,8 +1018,10 @@ app's own (usually service-account) `AxiamClient` session is never mistaken for
 the end user.
 
 Register a `web::Data<AxiamClient>` (used to issue the check) and a
-`web::Data<JwksVerifier>` (used by the extractor) as app data, then annotate
-handlers:
+`web::Data<GuardVerifier>` (used by the extractor, built with
+`JwksVerifier::into_guard`) as app data, then annotate
+handlers. The client must be signed in, as an account of the application's own that
+holds `authz:check_as`:
 
 ```rust,ignore
 use axiam_sdk::{require_access, require_auth, require_role, require_scope};
@@ -1321,7 +1335,8 @@ let verifier = web::Data::new(
     JwksVerifier::new(http, &base)?
         .expect_tenant_id(uuid::Uuid::nil()) // your tenant
         .expect_audience(metadata.document.resource.clone())
-        .with_resource_metadata_url(metadata.metadata_url.clone())?,
+        .with_resource_metadata_url(metadata.metadata_url.clone())?
+        .into_guard()?,
 );
 
 // 3. Publish the document. Passing `Some(&verifier)` is what lets the SDK check
@@ -2672,6 +2687,7 @@ use axiam_sdk::client::AxiamClient;
 let client = AxiamClient::builder()
     .base_url("https://iam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .build()?;
 assert!(client.post_quantum_kex_available().rest);
 client.login("user@example.com", "password").await?;

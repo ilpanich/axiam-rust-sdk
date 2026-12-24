@@ -7,12 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+Read these before upgrading; several calls that used to succeed now fail.
+
+- **Route guards need an audience.** Build the guard's verifier with
+  `.expect_audience("axiam:user").into_guard()?` (or `"axiam:m2m"`, or your resource identifier;
+  `expect_audiences` for several, `accept_any_tenant_audience()` to opt out) and register the
+  resulting `GuardVerifier` as `app_data`. A plain `JwksVerifier` registered there answers every
+  guarded request with `500 internal_error`. `JwksVerifier::verify` itself fails with a
+  configuration error without an audience or the opt-out. An access token whose `aud` is an array
+  is still refused.
+- **UMA permission tokens (RPT) are refused** unless the verifier opts in with
+  `accept_permission_tokens()`. `require_role` and `require_scope` always refuse one, and
+  `require_access` denies a pair it does not list without asking the server.
+- **`amqp::hmac::sign_payload`, `verify_payload`, `ReactorReply::sign` and `signature_valid` return
+  a `Result`**, and they, `consume`, `consume_with_tls`, `AuthzRequester` and the reactor refuse an
+  empty signing key.
+- **`GrpcChannelConfig` and `AmqpTlsConfig` have a new field, `prefer_strongest_kex`.** A full
+  struct literal needs it, or `..Default::default()`.
+- **Management manifests.** `apply` now removes an assignment the manifest does not list, for a
+  subject and a role it names together. Run `plan` first and read it (`Change::Remove`). Moving an
+  assignment needs an AXIAM server that implements contract 1.75; an older server refuses the move
+  and the old assignment stays.
+- **SSF receivers need a synchronised clock.** A SET older than the replay window, or more than
+  300 seconds ahead, is refused, and a custom `ReplayStore` is asked to remember a `jti` for the
+  window plus 600 seconds.
+
 ### Security
 
+- A route guard must state its audience, and refuses a UMA permission token unless opted in (H-059).
+- A JWK is used only if it is an Ed25519 key whose `alg` is absent or `EdDSA` (CA-07).
+- An empty AMQP signing key is refused. A token without a non-empty string `sub` is refused (access,
+  ID and logout tokens). `exp`, `nbf` and `iat` must be a finite number from 0 to 253402300799;
+  fractions are accepted and rounded so that a token never lives longer. A huge `iat` in a logout
+  token no longer panics.
+- Cancelling the caller that started a session refresh no longer cancels it for the others.
+- An SSF SET's age is bounded on both sides (H-116).
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or
   the client private key (H-075).
 - `verify_webhook` refuses an empty secret with `WebhookVerifyError::SignatureMismatch` (H-046).
+
+### Added
+
+- `GuardVerifier`, `JwksVerifier::into_guard`, `expect_audiences`, `accept_any_tenant_audience`,
+  `accept_permission_tokens`, `expected_audiences`; `Claims::permissions` and
+  `AxiamUser::permissions`.
+- `SsfReceiver::with_clock`, `MemoryReplayStore::with_clock`.
+- TLS offers `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` as well as `X25519MLKEM768`;
+  `AxiamClientBuilder::prefer_strongest_kex` orders `SecP384r1MLKEM1024` first.
+- A manifest binds one role on several scopes of one subject; `Change::Remove`,
+  `Outcome::Removed`. Two entries with one natural name are refused before any request.
 
 ## [1.7.1] - 2026-12-22
 

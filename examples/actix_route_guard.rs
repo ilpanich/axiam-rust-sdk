@@ -3,8 +3,9 @@
 //!
 //! Demonstrates, in one app:
 //!
-//! - registering a shared [`axiam_sdk::token::JwksVerifier`] and an
-//!   [`axiam_sdk::client::AxiamClient`] as `app_data`;
+//! - building a [`axiam_sdk::token::GuardVerifier`] with `into_guard()`, which
+//!   refuses a verifier with no expected audience, and registering it and a
+//!   signed-in [`axiam_sdk::client::AxiamClient`] as `app_data`;
 //! - [`axiam_sdk::middleware::AxiamUser`] as a plain handler parameter (§10):
 //!   the extractor reads the session from the `axiam_access` cookie (falling
 //!   back to `Authorization: Bearer`), verifies it locally against the cached
@@ -18,16 +19,23 @@
 //!   bad/absent UUID → 400, authz transport failure → 503 (fail closed);
 //! - `#[require_role("admin")]` (§11): a local, no-round-trip role check.
 //!
+//! UMA permission tokens (RPT) are refused; see `uma_resource_server.rs` for
+//! the opt-in.
+//!
 //! This example is illustrative/compilable — it starts a real Actix-Web server
 //! bound to `AXIAM_LISTEN_ADDR` (default `127.0.0.1:8080`) and does not require
 //! a live AXIAM server to `cargo build --example actix_route_guard --features
-//! actix,macros`. Serving real traffic requires a reachable `AXIAM_BASE_URL`
-//! (for the extractor's JWKS fetch and the `require_access` check).
+//! actix,macros`. Serving real traffic requires `AXIAM_TENANT_ID`,
+//! `AXIAM_ORG_SLUG` and the application's own `AXIAM_SERVICE_EMAIL` and
+//! `AXIAM_SERVICE_PASSWORD` (see `support/decision_session.rs`), and a
+//! reachable `AXIAM_BASE_URL`.
 //!
 //! Run: `cargo run --example actix_route_guard --features actix,macros`
 
+#[path = "support/decision_session.rs"]
+mod decision_session;
+
 use actix_web::{App, HttpServer, web};
-use axiam_sdk::client::AxiamClient;
 use axiam_sdk::middleware::AxiamUser;
 use axiam_sdk::token::JwksVerifier;
 use axiam_sdk::{require_access, require_auth, require_role};
@@ -68,42 +76,34 @@ async fn admin_panel() -> &'static str {
 }
 
 #[actix_web::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url =
         std::env::var("AXIAM_BASE_URL").unwrap_or_else(|_| "https://localhost:8443".to_string());
     let listen_addr =
         std::env::var("AXIAM_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
 
-    let base_url_parsed = url::Url::parse(&base_url).expect("AXIAM_BASE_URL must be a valid URL");
-    let http = reqwest::Client::new();
+    let base_url_parsed = url::Url::parse(&base_url)?;
     // CONTRACT.md §10.1 rule 4: a route guard MUST know which tenant it is
     // guarding. `/oauth2/jwks` is organization-wide, so a valid signature
-    // proves only "some tenant in this org" — without `expect_tenant_id` the
-    // verifier fails closed on every request. `expect_audience` (rule 6) is
-    // optional but recommended for a user-facing resource server.
+    // proves only "some tenant in this org". Rule 6: it MUST also state its
+    // audience — `axiam:user` for a service that serves people, `axiam:m2m`
+    // for one that serves machines. `into_guard` refuses a verifier without.
     let tenant_id: uuid::Uuid = std::env::var("AXIAM_TENANT_ID")
-        .expect("AXIAM_TENANT_ID is required: the §10 guard asserts it on every token")
-        .parse()
-        .expect("AXIAM_TENANT_ID must be a UUID");
-    let jwks_verifier = JwksVerifier::new(http, &base_url_parsed)
-        .expect("failed to construct JwksVerifier")
+        .map_err(|_| "AXIAM_TENANT_ID is required: the §10 guard asserts it on every token")?
+        .parse()?;
+    let guard_verifier = JwksVerifier::new(reqwest::Client::new(), &base_url_parsed)?
         .expect_tenant_id(tenant_id)
-        .expect_audience("axiam:user");
+        .expect_audience("axiam:user")
+        .into_guard()?;
 
-    // The `AxiamClient` the `#[require_access]` guard uses to issue checks. In
-    // production this typically holds a service-account session; the guard
-    // sends the request user's id as `subject_id` so the check is made for the
-    // end user, not the service account (§11.2).
-    let client = AxiamClient::builder()
-        .base_url(&base_url)
-        .expect("valid base_url")
-        .tenant_slug("acme")
-        .build()
-        .expect("failed to build AxiamClient");
+    // The `AxiamClient` the `#[require_access]` guard asks with: the
+    // application's own session. The guard sends the request user's id as
+    // `subject_id`, so the decision is about the end user (§11.2).
+    let client = decision_session::sign_in(&base_url, tenant_id).await?;
 
     // `web::Data<T>` is `Arc`-backed: build each once here, then `.clone()` the
     // cheap handles into every worker's factory closure below.
-    let jwks_data = web::Data::new(jwks_verifier);
+    let jwks_data = web::Data::new(guard_verifier);
     let client_data = web::Data::new(client);
 
     println!("Listening on http://{listen_addr}");
@@ -123,5 +123,6 @@ async fn main() -> std::io::Result<()> {
     })
     .bind(&listen_addr)?
     .run()
-    .await
+    .await?;
+    Ok(())
 }
