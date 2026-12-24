@@ -150,6 +150,10 @@ pub enum WebhookVerifyError {
         /// The configured tolerance, in seconds.
         tolerance_secs: u64,
     },
+    /// The configured tolerance is above [`crate::MAX_TOLERANCE`]; nothing was
+    /// verified.
+    #[error("webhook tolerance is above the maximum of 365 days")]
+    ToleranceTooLarge,
 }
 
 impl From<WebhookVerifyError> for AxiamError {
@@ -194,6 +198,7 @@ impl<'a> WebhookVerifyOptions<'a> {
 
     /// Override the two-sided freshness window (default
     /// [`DEFAULT_TOLERANCE`], 300 s). Sub-second precision is truncated.
+    /// [`verify_webhook`] refuses one above [`crate::MAX_TOLERANCE`].
     pub fn tolerance(mut self, tolerance: Duration) -> Self {
         self.tolerance = tolerance;
         self
@@ -284,6 +289,11 @@ pub fn verify_webhook<'a>(
     // With an empty secret anybody can compute the MAC: nothing can verify.
     if secret.expose().is_empty() {
         return Err(WebhookVerifyError::SignatureMismatch);
+    }
+
+    // A window this wide is no freshness check at all.
+    if options.tolerance > crate::MAX_TOLERANCE {
+        return Err(WebhookVerifyError::ToleranceTooLarge);
     }
 
     // ---- 1. Parse the header into comma-separated `key=value` pairs. -------

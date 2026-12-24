@@ -90,6 +90,12 @@ mod memo;
 /// why `std::time` cannot be used directly.
 pub mod time;
 
+/// The largest tolerance, leeway or replay window this SDK accepts: 365 days.
+/// A larger one (the AMQP and reactor `freshness_skew`, the webhook
+/// `tolerance`, the DPoP `leeway_secs`, the SSF `replay_window`) is refused,
+/// because it would switch the freshness check off.
+pub const MAX_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
+
 pub use error::{
     AuthzKind, AxiamError, IdTokenFailureReason, OAuthProtocolError, SetFailureReason,
 };

@@ -360,6 +360,7 @@ impl ReactorConfigBuilder {
 
     /// Override the ±300 s `issued_at` acceptance window. The same window,
     /// doubled, bounds how long a `nonce` is remembered for replay detection.
+    /// [`Self::build`] refuses one above [`crate::MAX_TOLERANCE`].
     pub fn freshness_skew(mut self, skew: Duration) -> Self {
         self.freshness_skew = Some(skew);
         self
@@ -408,6 +409,9 @@ impl ReactorConfigBuilder {
         self.tls.validate()?;
         if let Some(key) = &self.signing_key {
             crate::amqp::hmac::require_key(key.expose())?;
+        }
+        if let Some(skew) = self.freshness_skew {
+            crate::amqp::consumer::require_skew(skew)?;
         }
         let freshness_skew = self
             .freshness_skew

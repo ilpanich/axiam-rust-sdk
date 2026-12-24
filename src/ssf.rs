@@ -201,7 +201,8 @@ pub struct SsfReceiverConfig {
     /// The bearer for [`SsfReceiver::poll`]; `None` for a push-only receiver.
     pub access_token_provider: Option<AccessTokenProvider>,
     /// How old a SET's `iat` may be, and so how long a `jti` is remembered
-    /// (plus ten minutes). At least [`MIN_REPLAY_WINDOW`].
+    /// (plus ten minutes). At least [`MIN_REPLAY_WINDOW`], at most
+    /// [`crate::MAX_TOLERANCE`].
     pub replay_window: Duration,
     /// Where accepted `jti`s are kept; `None` uses a [`MemoryReplayStore`].
     pub replay_store: Option<Arc<dyn ReplayStore>>,
@@ -395,7 +396,8 @@ impl SsfReceiver {
     ///
     /// # Errors
     /// A local `ValidationError` when `replay_window` is below
-    /// [`MIN_REPLAY_WINDOW`], or `issuer` / `audience` is empty.
+    /// [`MIN_REPLAY_WINDOW`] or above [`crate::MAX_TOLERANCE`], or `issuer` /
+    /// `audience` is empty.
     pub fn new(client: &AxiamClient, config: SsfReceiverConfig) -> Result<Self, AxiamError> {
         use crate::management::error::local_refusal;
         if config.replay_window < MIN_REPLAY_WINDOW {
@@ -403,6 +405,13 @@ impl SsfReceiver {
                 "ssf.receiver",
                 "replay_window",
                 "must be at least seven days, the transmitter's buffer retention (CONTRACT.md §32.7)",
+            ));
+        }
+        if config.replay_window > crate::MAX_TOLERANCE {
+            return Err(local_refusal(
+                "ssf.receiver",
+                "replay_window",
+                "must be at most 365 days (axiam_sdk::MAX_TOLERANCE)",
             ));
         }
         if config.issuer.is_empty() || config.audience.is_empty() {

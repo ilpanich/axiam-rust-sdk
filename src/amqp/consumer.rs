@@ -444,6 +444,16 @@ pub(crate) async fn verify_and_dispatch<D, F, Fut>(
     delivery.ack().await;
 }
 
+/// A `freshness_skew` above [`crate::MAX_TOLERANCE`] is refused.
+pub(crate) fn require_skew(skew: StdDuration) -> Result<(), AxiamError> {
+    if skew > crate::MAX_TOLERANCE {
+        return Err(AxiamError::network(
+            "freshness_skew is above the maximum of 365 days (axiam_sdk::MAX_TOLERANCE)",
+        ));
+    }
+    Ok(())
+}
+
 /// Connect to the AMQP broker at `amqp_url`, declare `queue` as durable if
 /// it does not already exist, and consume from it — verifying each
 /// delivery's HMAC-SHA256 signature (CONTRACT.md §8) BEFORE invoking
@@ -532,6 +542,9 @@ where
 {
     // §8 rule 1: an empty key is refused before the broker is dialled.
     require_key(signing_key.expose())?;
+    if let Some(skew) = freshness_skew {
+        require_skew(skew)?;
+    }
     // §8b rules 1 and 5: refuse anything but `amqps://`, before a socket is
     // opened and with no fallback path to take. Signed message bodies and the
     // per-tenant context would otherwise cross an unencrypted link — HMAC

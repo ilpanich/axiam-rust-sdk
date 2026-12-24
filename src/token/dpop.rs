@@ -268,7 +268,7 @@ pub struct DpopRequest<'a> {
     /// check 10 here; omitting it means the caller must do that comparison
     /// itself, which `Claims::verify_token_binding` does.
     pub expected_jkt: Option<&'a str>,
-    /// The `iat` window, both directions.
+    /// The `iat` window, both directions. At most [`crate::MAX_TOLERANCE`].
     pub leeway_secs: u64,
     /// Override for the current UNIX time, for tests.
     pub now_unix: Option<u64>,
@@ -312,6 +312,11 @@ pub fn verify_dpop_proof(
     request: &DpopRequest<'_>,
     jti_store: &dyn JtiStore,
 ) -> Result<String, AxiamError> {
+    if request.leeway_secs > crate::MAX_TOLERANCE.as_secs() {
+        return Err(auth(
+            "DpopRequest::leeway_secs is above the maximum of 365 days (axiam_sdk::MAX_TOLERANCE)",
+        ));
+    }
     if proof.is_empty() {
         return Err(auth("DPoP proof is missing or empty"));
     }

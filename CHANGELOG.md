@@ -33,6 +33,10 @@ Read these before upgrading; several calls that used to succeed now fail.
 - **SSF receivers need a synchronised clock.** A SET older than the replay window, or more than
   300 seconds ahead, is refused, and a custom `ReplayStore` is asked to remember a `jti` for the
   window plus 600 seconds.
+- **Very large tolerances are refused.** An AMQP or reactor `freshness_skew`, webhook `tolerance`,
+  DPoP `leeway_secs` or SSF `replay_window` above 365 days (`MAX_TOLERANCE`) is an error. Before,
+  some were replaced by the default without a word and others switched the freshness check off.
+  `WebhookVerifyError` has a new variant, `ToleranceTooLarge`.
 - **A sign-in, `logout` or `close` abandons a refresh in flight.** Callers waiting on it get
   `AxiamError::Auth`, and their requests are not replayed. This also applies when the new sign-in
   then fails. After `logout`, authenticated calls fail with `AxiamError::Auth` without a request
