@@ -1435,6 +1435,12 @@ impl AxiamClient {
     ) -> Result<(), AxiamError> {
         let state = self.inner.token_manager.lock();
         self.still_wanted(&state, sign_in)?;
+        if state.superseded(sign_in.start) {
+            return Err(AxiamError::auth(
+                "a sign-in started after this one has already signed this client in; this \
+                 challenge was not kept",
+            ));
+        }
         self.set_pending_mfa_challenge(challenge);
         Ok(())
     }

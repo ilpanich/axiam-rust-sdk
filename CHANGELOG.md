@@ -85,6 +85,7 @@ Read these before upgrading; several calls that used to succeed now fail.
 
 - A wrong current password is presented once, not twice (CONTRACT.md §5.2 rule 4).
 - A `307`/`308` no longer sends a sign-in, a refresh or a write again, with its body.
+- An MFA challenge of an older sign-in is not stored after a newer sign-in was adopted.
 - A session change no longer drops an application-supplied refresh after the server rotated the
   single-use refresh token, which left the application unable to end the session the server held.
 - One cookie store per session: a late answer of an earlier session can no longer set cookies or a

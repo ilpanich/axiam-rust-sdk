@@ -85,6 +85,12 @@ impl TokenState {
         self.started
     }
 
+    /// Whether a sign-in started after number `start` has been adopted.
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    pub(crate) fn superseded(&self, start: u64) -> bool {
+        start < self.adopted
+    }
+
     /// Mark sign-in number `start` as adopted, unless one started after it
     /// already was (§9 rule 10).
     #[cfg_attr(not(feature = "rest"), allow(dead_code))]

@@ -397,3 +397,25 @@ async fn a_read_still_follows_a_same_origin_redirect() {
         .expect("followed");
     assert_eq!(count(&server, "/elsewhere").await, 1);
 }
+
+// ------------------------------------------------------ R10: a late challenge
+
+#[tokio::test]
+async fn a_challenge_of_an_older_sign_in_is_not_stored() {
+    let mut server = matrix_support::Server::start().await;
+    let client = slug_client(&server.url);
+    let older = tokio::spawn({
+        let client = client.clone();
+        async move { client.login("a@example.com", "pw").await }
+    });
+    let held = server.next(matrix_support::LOGIN).await;
+    matrix_support::login(&mut server, &client, &Session::new("b")).await;
+    held.reply(
+        matrix_support::Reply::new(202)
+            .body(json!({"mfa_required": true, "challenge_token": "of-a",
+                "available_methods": ["totp"]})),
+    );
+    assert_auth(older.await.expect("join"));
+    assert_auth(client.verify_mfa("000000").await);
+    server.assert_quiet();
+}
