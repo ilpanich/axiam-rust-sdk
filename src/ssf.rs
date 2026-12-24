@@ -525,7 +525,8 @@ impl SsfReceiver {
     /// 8. no `exp`, no `sub`; `jti`, `iat`, `sub_id` present; exactly one
     ///    `events` member; `iat` no older than the replay window and at most
     ///    300 s ahead of this receiver's wall clock, which therefore has to be
-    ///    synchronized \[`invalid_request`\];
+    ///    synchronized \[`invalid_request`\]; A `nbf`, where present, is a time at most
+    ///    300 s ahead.
     /// 9. a `jti` not seen within the replay window \[`replayed`\] — recorded
     ///    only once steps 1–8 passed.
     ///
@@ -647,6 +648,15 @@ impl SsfReceiver {
         }
         if iat - now > MAX_IAT_AHEAD_SECS {
             return Err(refuse(InvalidRequest, "iat is in the future"));
+        }
+        // A SET carries no `nbf`; one that is there is honoured.
+        if let Some(nbf) = claims.get("nbf") {
+            let nbf = time_claim(nbf)
+                .ok_or_else(|| refuse(InvalidRequest, "nbf is not a time"))?
+                .ceil() as i64;
+            if nbf - now > MAX_IAT_AHEAD_SECS {
+                return Err(refuse(InvalidRequest, "nbf is in the future"));
+            }
         }
         let sub_id = claims
             .get("sub_id")

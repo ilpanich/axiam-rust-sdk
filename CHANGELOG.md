@@ -51,6 +51,10 @@ Read these before upgrading; several calls that used to succeed now fail.
 - A refresh still in flight can no longer restore an earlier session's tokens or cookies after a
   sign-in, device login, `logout` or `close` (§9 rule 8). `logout` and `close` empty the cookie jar,
   and so does a device login.
+- A back-channel logout token whose `sid` or `sub` is present but not a non-empty string is refused,
+  also when the other one is good.
+- A logout token with a `nbf` more than the clock allowance (at most 60 s) in the future is refused,
+  and a SET with a `nbf` more than 300 s ahead or unreadable is `invalid_request`.
 - An SSF SET's age is bounded on both sides (H-116).
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or

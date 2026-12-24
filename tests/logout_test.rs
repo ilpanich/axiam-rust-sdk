@@ -708,3 +708,66 @@ async fn an_empty_sub_without_a_sid_names_nothing() {
         .await
         .expect_err("an empty sub identifies nothing");
 }
+
+/// The outcome of a logout token whose default claims are overridden by `extra`,
+/// without the claims named in `omit_sid` / `omit_sub`.
+async fn verify_with(omit_sid: bool, omit_sub: bool, extra: &[(&str, serde_json::Value)]) -> bool {
+    let server = MockServer::start().await;
+    let configuration = logout_fixture(&server, "logout-key").await;
+    let key = generate_signing_key("logout-key");
+    let token = sign_logout_token(
+        &key,
+        LogoutTokenOptions {
+            sid: omit_sid.then_some(None),
+            omit_sub,
+            extra_claims: extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let client = build_client(&server.uri(), false);
+    client
+        .verify_logout_token(&token, &configuration)
+        .await
+        .is_ok()
+}
+
+/// §12.7.3 rule 5: a `sid` or `sub` that is present is a non-empty string, even
+/// when the other one is good.
+#[tokio::test]
+async fn a_present_but_unusable_sid_or_sub_is_refused() {
+    use serde_json::json;
+    let cases: [(bool, bool, &str, serde_json::Value); 8] = [
+        (false, false, "sub", json!("")),
+        (false, false, "sub", json!(null)),
+        (false, false, "sub", json!(7)),
+        (false, false, "sid", json!("")),
+        (false, true, "sid", json!("")),
+        (false, false, "sid", json!(7)),
+        (false, false, "sid", json!(null)),
+        (false, true, "sid", json!(["s"])),
+    ];
+    let mut accepted = Vec::new();
+    for (omit_sid, omit_sub, claim, value) in cases {
+        if verify_with(omit_sid, omit_sub, &[(claim, value.clone())]).await {
+            accepted.push(format!("{claim}: {value} (without sub: {omit_sub})"));
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
+}
+
+/// §12.7.3 rule 6: a future `nbf` is refused beyond the clock allowance.
+#[tokio::test]
+async fn a_future_nbf_is_refused_beyond_the_clock_allowance() {
+    use serde_json::json;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(!verify_with(false, false, &[("nbf", json!(now + 3600))]).await);
+    assert!(!verify_with(false, false, &[("nbf", json!(now + 90))]).await);
+    assert!(verify_with(false, false, &[("nbf", json!(now + 30))]).await);
+    assert!(verify_with(false, false, &[("nbf", json!(now - 30))]).await);
+}

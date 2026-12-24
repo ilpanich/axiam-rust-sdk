@@ -1140,3 +1140,32 @@ async fn the_iat_bounds_follow_the_receivers_clock() {
     *clock.lock().unwrap() = start + 300 + window;
     assert_eq!(reason(&r, &ahead).await, SetFailureReason::Replayed);
 }
+
+/// §32.7 step 8: a `nbf`, where present, is a time and no more than 300 seconds
+/// ahead.
+#[tokio::test]
+async fn a_future_or_unreadable_nbf_is_invalid_request() {
+    let server = MockServer::start().await;
+    let key = Key::generate();
+    jwks(&server, vec![key.jwk()]).await;
+    let r = receiver(&server);
+    for nbf in [
+        json!(now() + 3600),
+        json!(now() + 330),
+        json!("tomorrow"),
+        json!(null),
+        json!(-1),
+    ] {
+        let set = key.sign_set(&with(claims(), "nbf", nbf.clone()));
+        let refused = r.verify_set(&set).await.err();
+        assert_eq!(
+            refused.and_then(|e| e.set_failure_reason()),
+            Some(SetFailureReason::InvalidRequest),
+            "nbf {nbf}"
+        );
+    }
+    for nbf in [now() - 30, now() + 270] {
+        let set = key.sign_set(&with(claims(), "nbf", json!(nbf)));
+        r.verify_set(&set).await.expect("within the allowance");
+    }
+}
