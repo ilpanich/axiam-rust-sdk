@@ -519,3 +519,14 @@ fn an_extreme_iat_is_refused_without_overflowing() {
     let result = result.expect("verify_dpop_proof must not panic on an extreme iat");
     assert!(result.is_err(), "extreme iat must be refused");
 }
+
+#[test]
+fn an_integral_float_iat_counts_as_an_integer() {
+    let key = ed25519_key(78);
+    let proof = sign_proof(
+        &key.signing,
+        &json!({"typ": "dpop+jwt", "alg": "EdDSA", "jwk": key.jwk}),
+        &claims_with(json!({"iat": now() as f64})),
+    );
+    verify_dpop_proof(&proof, &request(), &InMemoryJtiStore::new()).expect("an integral iat");
+}

@@ -406,6 +406,9 @@ impl ReactorConfigBuilder {
         // to refuse, not the one to wave through.
         crate::amqp::transport::ensure_amqps(&amqp_url)?;
         self.tls.validate()?;
+        if let Some(key) = &self.signing_key {
+            crate::amqp::hmac::require_key(key.expose())?;
+        }
         let freshness_skew = self
             .freshness_skew
             .and_then(|d| chrono::Duration::from_std(d).ok())
@@ -1135,7 +1138,7 @@ mod tests {
             hmac_signature: None,
         };
         let canonical = serde_json::to_vec(&message).unwrap();
-        message.hmac_signature = Some(crate::amqp::hmac::sign_payload(key, &canonical));
+        message.hmac_signature = Some(crate::amqp::hmac::sign_payload(key, &canonical).unwrap());
         serde_json::to_vec(&message).unwrap()
     }
 
@@ -1285,7 +1288,10 @@ mod tests {
 
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Allow);
-        assert!(reply.signature_valid(&key), "the reply must be signed");
+        assert!(
+            reply.signature_valid(&key).unwrap(),
+            "the reply must be signed"
+        );
         assert_eq!(reply.key_version, 2);
         assert!(!reply.require_mfa);
 
@@ -1388,7 +1394,7 @@ mod tests {
 
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Mutate);
-        assert!(reply.signature_valid(&key));
+        assert!(reply.signature_valid(&key).unwrap());
         let patch = reply.patch.expect("a patch");
         assert_eq!(patch.get("sub").map(String::as_str), Some("root"));
         assert_eq!(patch.get("ext.department").map(String::as_str), Some("eng"));
@@ -1411,7 +1417,7 @@ mod tests {
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Allow);
         assert!(reply.require_mfa);
-        assert!(reply.signature_valid(&key));
+        assert!(reply.signature_valid(&key).unwrap());
     }
 
     /// §22.13 permits an SDK to refuse this client-side. This one does, which

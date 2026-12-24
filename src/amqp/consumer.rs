@@ -43,7 +43,7 @@ use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, Que
 use lapin::types::FieldTable;
 
 use crate::amqp::authz_requester::{cut_trailing_signature, parse_strict_object};
-use crate::amqp::hmac::verify_payload;
+use crate::amqp::hmac::{require_key, verify_payload};
 use crate::amqp::messages::{AuditEventMessage, AuthzRequest};
 use crate::amqp::transport::{AmqpTlsConfig, connect_amqps};
 use crate::error::AxiamError;
@@ -390,7 +390,7 @@ fn verified_body(
         return Err(Malformed);
     }
     // (4) 2d-2e: constant-time HMAC over the canonical bytes.
-    if !verify_payload(signing_key, &canonical, signature) {
+    if !matches!(verify_payload(signing_key, &canonical, signature), Ok(true)) {
         return Err(Signature);
     }
     // (5) 2f: decode from the verified bytes, then (6)-(8) the v2 gates.
@@ -530,6 +530,8 @@ where
     F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send,
 {
+    // §8 rule 1: an empty key is refused before the broker is dialled.
+    require_key(signing_key.expose())?;
     // §8b rules 1 and 5: refuse anything but `amqps://`, before a socket is
     // opened and with no fallback path to take. Signed message bodies and the
     // per-tenant context would otherwise cross an unencrypted link — HMAC
@@ -701,7 +703,7 @@ mod tests {
     ) -> (serde_json::Value, Vec<u8>) {
         let key = b"consumer-test-signing-key";
         let canonical = authz_canonical(key_version, nonce, issued_at);
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let data = wire_bytes_with_signature(&canonical, &sig);
         (serde_json::from_slice(&data).unwrap(), data)
     }
@@ -911,7 +913,7 @@ mod tests {
         let canonical = authz_canonical(2, "77777777-7777-7777-7777-777777777777", Utc::now());
         // Sign the hand-built declaration-order canonical bytes — NOT bytes
         // produced by re-serializing a `Value` the same way the verifier does.
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let data = wire_bytes_with_signature(&canonical, &sig);
         let delivery = RecordingDelivery::new(data);
         let replay = ReplayGuard::with_default_skew();
@@ -942,7 +944,7 @@ mod tests {
         let key = b"declaration-order-signing-key";
         let canonical = authz_canonical(2, "88888888-8888-8888-8888-888888888888", Utc::now());
         // Signature is over the pristine canonical bytes...
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         // ...but the delivered body flips `action` from read -> write, so the
         // recomputed HMAC must not match.
         let tampered_canonical = canonical.replace("\"read\"", "\"write\"");
@@ -976,7 +978,7 @@ mod tests {
         // repaired by moving it, even though the HMAC over the rest is valid.
         let key = b"declaration-order-signing-key";
         let canonical = authz_canonical(2, "99999999-9999-9999-9999-999999999999", Utc::now());
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let data = format!("{{\"hmac_signature\":\"{sig}\",{}", &canonical[1..]).into_bytes();
         let (calls, delivery) = dispatch(key, data).await;
         assert!(calls.is_empty(), "the handler must not run");
@@ -1019,7 +1021,7 @@ mod tests {
         let canonical = authz_canonical(2, "12121212-1212-1212-1212-121212121212", Utc::now())
             .replace("\"read\"", "\"a&b</c>/\u{e9}\u{20ac}\\u0001\"");
         assert!(canonical.contains("a&b</c>/\u{e9}\u{20ac}\\u0001"));
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let (calls, delivery) = dispatch(key, wire_bytes_with_signature(&canonical, &sig)).await;
         assert_eq!(calls.len(), 1, "a genuine message must verify");
         assert_eq!(calls[0]["action"], "a&b</c>/\u{e9}\u{20ac}\u{1}");
@@ -1043,7 +1045,7 @@ mod tests {
             ),
             Utc::now().to_rfc3339()
         );
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let (calls, delivery) = dispatch_as(
             key,
             wire_bytes_with_signature(&canonical, &sig),
@@ -1073,7 +1075,7 @@ mod tests {
             ),
             Utc::now().to_rfc3339()
         );
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let (calls, delivery) = dispatch_as(
             key,
             wire_bytes_with_signature(&canonical, &sig),
@@ -1092,13 +1094,13 @@ mod tests {
     async fn duplicate_key_or_trailing_content_is_nacked_and_the_handler_never_runs() {
         let key = b"declaration-order-signing-key";
         let canonical = authz_canonical(2, "13131313-1313-1313-1313-131313131313", Utc::now());
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let genuine = wire_bytes_with_signature(&canonical, &sig);
 
         // A duplicate key, signed over what a re-serializing verifier would
         // have produced (the last value, in the first one's position).
         let dup_canonical = canonical.replace("\"read\"", "\"write\"");
-        let dup_sig = sign_payload(key, dup_canonical.as_bytes());
+        let dup_sig = sign_payload(key, dup_canonical.as_bytes()).unwrap();
         let dup = wire_bytes_with_signature(
             &dup_canonical.replace(
                 "\"action\":\"write\"",
@@ -1120,7 +1122,8 @@ mod tests {
                         "\"action\":\"read\",\"action\":\"write\"",
                     )
                     .as_bytes(),
-            ),
+            )
+            .unwrap(),
         );
         let mut trailing_garbage = genuine.clone();
         trailing_garbage.extend_from_slice(b"x");
@@ -1250,9 +1253,10 @@ mod tests {
     async fn ambiguous_or_malformed_envelopes_are_refused() {
         let key = b"declaration-order-signing-key";
         let canonical = authz_canonical(2, "15151515-1515-1515-1515-151515151515", Utc::now());
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let genuine = wire_bytes_with_signature(&canonical, &sig);
-        let signed = |c: &str| wire_bytes_with_signature(c, &sign_payload(key, c.as_bytes()));
+        let signed =
+            |c: &str| wire_bytes_with_signature(c, &sign_payload(key, c.as_bytes()).unwrap());
 
         let mut trailing_ws = genuine.clone();
         trailing_ws.push(b'\n');
@@ -1287,7 +1291,8 @@ mod tests {
         let key = b"declaration-order-signing-key";
         let now = Utc::now();
         let canonical = authz_canonical(2, "16161616-1616-1616-1616-161616161616", now);
-        let signed = |c: &str| wire_bytes_with_signature(c, &sign_payload(key, c.as_bytes()));
+        let signed =
+            |c: &str| wire_bytes_with_signature(c, &sign_payload(key, c.as_bytes()).unwrap());
 
         // Declared members, wrong order.
         let reordered = canonical.replacen(
@@ -1333,7 +1338,7 @@ mod tests {
         // key_version = 1 predates NEW-4; the HMAC over this body is
         // perfectly valid, but the hard-cutover gate must still reject it.
         let canonical = authz_canonical(1, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Utc::now());
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let data = wire_bytes_with_signature(&canonical, &sig);
         let delivery = RecordingDelivery::new(data);
         let replay = ReplayGuard::with_default_skew();
@@ -1365,7 +1370,7 @@ mod tests {
         // 10 minutes in the past — outside the default ±5 minute skew.
         let stale = Utc::now() - chrono::Duration::minutes(10);
         let canonical = authz_canonical(2, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", stale);
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         let data = wire_bytes_with_signature(&canonical, &sig);
         let delivery = RecordingDelivery::new(data);
         let replay = ReplayGuard::with_default_skew();
@@ -1395,7 +1400,7 @@ mod tests {
         let key = b"declaration-order-signing-key";
         let nonce = "cccccccc-cccc-cccc-cccc-cccccccccccc";
         let canonical = authz_canonical(2, nonce, Utc::now());
-        let sig = sign_payload(key, canonical.as_bytes());
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
         // Same ReplayGuard for both deliveries — the nonce dedup only works
         // if state is retained across messages on the same consumer.
         let replay = ReplayGuard::with_default_skew();
@@ -1468,14 +1473,14 @@ mod tests {
                 .as_str()
                 .unwrap_or_else(|| panic!("{message_type}.hmac_signature_hex present"));
 
-            let sig = sign_payload(&subkey, canonical.as_bytes());
+            let sig = sign_payload(&subkey, canonical.as_bytes()).unwrap();
             assert_eq!(
                 sig, expected_hmac,
                 "{message_type}: SDK sign_payload output must be byte-for-byte identical to \
                  the server-generated reference vector"
             );
             assert!(
-                verify_payload(&subkey, canonical.as_bytes(), expected_hmac),
+                verify_payload(&subkey, canonical.as_bytes(), expected_hmac).unwrap(),
                 "{message_type}: the server-generated signature must verify against the same \
                  derived subkey + canonical bytes"
             );
@@ -1888,7 +1893,7 @@ mod tests {
         let stale = fresh - chrono::Duration::hours(2);
         let nonce = "66666666-6666-6666-6666-666666666666";
         let sign = |canonical: String| {
-            let sig = sign_payload(key, canonical.as_bytes());
+            let sig = sign_payload(key, canonical.as_bytes()).unwrap();
             wire_bytes_with_signature(&canonical, &sig)
         };
         // (5) decode failure after a good HMAC: the nonce is not a UUID.

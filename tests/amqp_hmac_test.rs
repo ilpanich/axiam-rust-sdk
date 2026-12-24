@@ -9,7 +9,7 @@
 //! ```ignore
 //! let key = b"test-amqp-signing-key";
 //! let payload = b"{\"tenant_id\":\"...\",\"action\":\"read\"}";
-//! println!("{}", axiam_amqp::messages::sign_payload(key, payload));
+//! println!("{}", axiam_amqp::messages::sign_payload(key, payload).unwrap());
 //! ```
 //!
 //! and is asserted against literally below — NOT re-derived via a
@@ -35,7 +35,7 @@ fn fixed_issued_at() -> chrono::DateTime<Utc> {
 const FIXTURE_KEY: &[u8] = b"test-amqp-signing-key";
 const FIXTURE_PAYLOAD: &[u8] = b"{\"tenant_id\":\"...\",\"action\":\"read\"}";
 
-/// Expected hex output of `sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD)`,
+/// Expected hex output of `sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD).unwrap()`,
 /// computed once from the server reference implementation
 /// (`crates/axiam-amqp/src/messages.rs:35-39`) using the same
 /// `hmac = "0.12"` / `sha2 = "0.10"` / `hex = "0.4"` crates. HMAC-SHA256 is
@@ -47,33 +47,33 @@ const EXPECTED_HEX: &str = "267552b92ccef4be266885e6345220ca2f9361fe346f57a1d3ca
 
 #[test]
 fn amqp_hmac_byte_identical_to_server_reference() {
-    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD);
+    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD).unwrap();
     assert_eq!(
         sig, EXPECTED_HEX,
         "SDK sign_payload output must be byte-identical to the server reference \
          (crates/axiam-amqp/src/messages.rs::sign_payload) for the same key + payload"
     );
     assert!(
-        verify_payload(FIXTURE_KEY, FIXTURE_PAYLOAD, &sig),
+        verify_payload(FIXTURE_KEY, FIXTURE_PAYLOAD, &sig).unwrap(),
         "a signature produced by sign_payload must verify against the same key + payload"
     );
 }
 
 #[test]
 fn amqp_hmac_wrong_key_fails_verify() {
-    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD);
+    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD).unwrap();
     assert!(
-        !verify_payload(b"wrong-key", FIXTURE_PAYLOAD, &sig),
+        !verify_payload(b"wrong-key", FIXTURE_PAYLOAD, &sig).unwrap(),
         "wrong key must not verify"
     );
 }
 
 #[test]
 fn amqp_hmac_tampered_payload_fails_verify() {
-    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD);
+    let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD).unwrap();
     let tampered = b"{\"tenant_id\":\"...\",\"action\":\"write\"}";
     assert!(
-        !verify_payload(FIXTURE_KEY, tampered, &sig),
+        !verify_payload(FIXTURE_KEY, tampered, &sig).unwrap(),
         "tampered payload must not verify"
     );
 }
@@ -83,7 +83,7 @@ fn amqp_hmac_missing_signature_fails_verify() {
     // hex::decode("") yields an empty byte vec; verify_slice against an
     // empty expected MAC must fail closed, never panic or succeed.
     assert!(
-        !verify_payload(FIXTURE_KEY, FIXTURE_PAYLOAD, ""),
+        !verify_payload(FIXTURE_KEY, FIXTURE_PAYLOAD, "").unwrap(),
         "an empty/invalid signature must never verify"
     );
 }
@@ -257,7 +257,7 @@ fn producer_emits_the_vectors_wire_json_byte_for_byte() {
         canonical,
         vector["canonical_signed_json"].as_str().unwrap().as_bytes()
     );
-    request.hmac_signature = Some(sign_payload(&subkey, &canonical));
+    request.hmac_signature = Some(sign_payload(&subkey, &canonical).unwrap());
     assert_eq!(
         serde_json::to_string(&request).unwrap(),
         vector["wire_json"].as_str().unwrap()

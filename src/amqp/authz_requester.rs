@@ -62,7 +62,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::amqp::consumer::AckableDelivery;
-use crate::amqp::hmac::{sign_payload, verify_payload};
+use crate::amqp::hmac::{require_key, sign_payload, verify_payload};
 use crate::amqp::messages::AuthzRequest;
 use crate::amqp::transport::{AmqpTlsConfig, connect_amqps};
 use crate::error::AxiamError;
@@ -384,11 +384,7 @@ impl AuthzRequester {
         S: Stream<Item = D> + Send + 'static,
         D: AckableDelivery + Send + Sync + 'static,
     {
-        if signing_key.expose().is_empty() {
-            return Err(AxiamError::network(
-                "the authz requester needs the tenant signing key",
-            ));
-        }
+        require_key(signing_key.expose())?;
         validate_reply_queue(&reply_queue)?;
         let (closed, _) = watch::channel(false);
         let inner = Arc::new(Inner {
@@ -631,7 +627,10 @@ impl Inner {
 
         // Rule 2: HMAC-SHA256 under the requester's own tenant subkey,
         // constant-time, before anything else is read from the body.
-        if !verify_payload(self.key.expose(), &canonical, sig_hex) {
+        if !matches!(
+            verify_payload(self.key.expose(), &canonical, sig_hex),
+            Ok(true)
+        ) {
             return Err(Discard::Signature);
         }
 
@@ -840,7 +839,7 @@ pub(crate) fn build_authz_request(
     };
     let mut canonical = serde_json::to_vec(&request)
         .map_err(|e| AxiamError::network(format!("failed to encode the authz request: {e}")))?;
-    let signature = sign_payload(key, &canonical);
+    let signature = sign_payload(key, &canonical)?;
     // The canonical form ends in `}`; the signature member goes before it.
     canonical.pop();
     canonical.extend_from_slice(SIG_MEMBER);
@@ -923,7 +922,7 @@ mod tests {
     }
 
     fn sign_with(key: &[u8], canonical: &str) -> Vec<u8> {
-        wire_with(canonical, &sign_payload(key, canonical.as_bytes()))
+        wire_with(canonical, &sign_payload(key, canonical.as_bytes()).unwrap())
     }
 
     type HmacSha256 = Hmac<Sha256>;
@@ -1137,7 +1136,7 @@ mod tests {
         let (canonical, sig) = cut_trailing_signature(&wire).unwrap();
         assert_eq!(canonical, v.canonical.as_bytes());
         assert_eq!(sig, v.sig);
-        assert!(verify_payload(&vec_key(), &canonical, sig));
+        assert!(verify_payload(&vec_key(), &canonical, sig).unwrap());
     }
 
     #[tokio::test]
@@ -1360,7 +1359,7 @@ mod tests {
                 v1.sig,
                 VEC_NONCE,
                 "77777777-7777-7777-7777-777777777777",
-                &sign_payload(&good, other_corr.as_bytes()),
+                &sign_payload(&good, other_corr.as_bytes()).unwrap(),
             ],
         )
         .await;
@@ -1596,7 +1595,7 @@ mod tests {
         let text = String::from_utf8(p1.body.clone()).unwrap();
         assert!(text.contains(r#""action":"docs:a&b</\"c\">""#), "{text}");
         let (canonical, sig) = cut_trailing_signature(&p1.body).expect("trailing signature");
-        assert!(verify_payload(&vec_key(), &canonical, sig));
+        assert!(verify_payload(&vec_key(), &canonical, sig).unwrap());
         // The server's DTO reads it back, signature member included.
         let parsed: AuthzRequest = serde_json::from_slice(&p1.body).unwrap();
         assert_eq!(parsed.hmac_signature.as_deref(), Some(sig));

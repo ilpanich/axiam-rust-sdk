@@ -668,3 +668,43 @@ async fn a_failing_jwks_endpoint_is_fetched_once_per_window_for_unknown_kids() {
         "one initial fetch and at most one forced re-fetch, got {fetches}"
     );
 }
+
+// Contract 1.75: time claims are range-checked before any arithmetic on them.
+#[tokio::test]
+async fn an_extreme_iat_is_refused_without_overflowing() {
+    let server = MockServer::start().await;
+    let configuration = logout_fixture(&server, "logout-key").await;
+    let key = generate_signing_key("logout-key");
+    let token = sign_logout_token(
+        &key,
+        LogoutTokenOptions {
+            issued_at_sec: Some(i64::MIN),
+            ..Default::default()
+        },
+    );
+
+    let client = build_client(&server.uri(), false);
+    let verification = client.verify_logout_token(&token, &configuration);
+    verification.await.expect_err("out of range");
+}
+
+#[tokio::test]
+async fn an_empty_sub_without_a_sid_names_nothing() {
+    let server = MockServer::start().await;
+    let configuration = logout_fixture(&server, "logout-key").await;
+    let key = generate_signing_key("logout-key");
+    let token = sign_logout_token(
+        &key,
+        LogoutTokenOptions {
+            sid: Some(None),
+            subject: Some(""),
+            ..Default::default()
+        },
+    );
+
+    let client = build_client(&server.uri(), false);
+    let verification = client.verify_logout_token(&token, &configuration);
+    verification
+        .await
+        .expect_err("an empty sub identifies nothing");
+}

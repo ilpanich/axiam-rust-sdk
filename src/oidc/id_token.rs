@@ -75,13 +75,13 @@ pub struct IdTokenClaims {
     /// Audience — contains the relying party's `client_id` (§12.4 rule 4).
     pub aud: Audience,
     /// Expiry time (epoch seconds).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
     pub exp: Option<i64>,
     /// Issued-at time (epoch seconds).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
     pub iat: Option<i64>,
     /// Not-before time (epoch seconds), when the server sends one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
     pub nbf: Option<i64>,
     /// The `nonce` echoed back from the authorization request (§12.4 rule 6).
     #[serde(default)]
@@ -160,6 +160,14 @@ pub fn check_id_token_claims(
         return Err(AxiamError::id_token_invalid(
             IdTokenFailureReason::InvalidIssuer,
             "iss does not equal the discovery document issuer",
+        ));
+    }
+
+    // OIDC Core §2: an ID token names its subject.
+    if claims.sub.is_empty() {
+        return Err(AxiamError::id_token_invalid(
+            IdTokenFailureReason::InvalidSignature,
+            "id_token has an empty sub",
         ));
     }
 
@@ -259,6 +267,13 @@ mod tests {
     #[test]
     fn accepts_a_fully_valid_claim_set() {
         assert!(check_id_token_claims(claims(), &expectations(), NOW).is_ok());
+    }
+
+    #[test]
+    fn an_empty_sub_is_refused() {
+        let mut c = claims();
+        c.sub = String::new();
+        assert!(check_id_token_claims(c, &expectations(), NOW).is_err());
     }
 
     #[test]

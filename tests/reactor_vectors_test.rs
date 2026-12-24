@@ -258,7 +258,7 @@ fn every_reply_vector_reproduces_its_canonical_bytes_and_mac() {
                 // …and through the SDK's own signing path.
                 reply.sign(&key).expect("sign");
                 assert_eq!(reply.hmac_signature.as_deref(), Some(expected));
-                assert!(reply.signature_valid(&key));
+                assert!(reply.signature_valid(&key).unwrap());
             }
             checked += 1;
         }
@@ -487,7 +487,7 @@ fn a_stale_or_future_issued_at_is_refused_in_both_directions() {
             r
         };
         assert!(
-            reply.signature_valid(&key),
+            reply.signature_valid(&key).unwrap(),
             "{vector}: the signature is valid; only the freshness gate refuses it"
         );
         assert!(!axiam_sdk::amqp::reactor::is_fresh(
@@ -533,7 +533,10 @@ fn a_valid_reply_replayed_against_another_correlation_is_refused() {
 
     let mut reply = reply_from_vector(&vector["message"]);
     reply.sign(&key).unwrap();
-    assert!(reply.signature_valid(&key), "the signature really is valid");
+    assert!(
+        reply.signature_valid(&key).unwrap(),
+        "the signature really is valid"
+    );
     assert_eq!(vector["expected_rejection"], "wrong_correlation");
 
     let presented_against: Uuid = vector["verify_against_correlation_id"]

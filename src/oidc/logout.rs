@@ -34,7 +34,9 @@ pub const MAX_LOGOUT_TOKEN_AGE_SECS: i64 = 300;
 struct LogoutTokenClaims {
     iss: String,
     aud: String,
+    #[serde(deserialize_with = "crate::token::jwks::time_field")]
     iat: i64,
+    #[serde(deserialize_with = "crate::token::jwks::time_field")]
     exp: i64,
     jti: String,
     #[serde(default)]
@@ -223,8 +225,9 @@ impl AxiamClient {
             ));
         }
 
-        // 5. Something must be named.
-        if claims.sid.is_none() && claims.sub.is_none() {
+        // 5. Something must be named; an empty `sub` names nothing.
+        let sub = claims.sub.filter(|sub| !sub.is_empty());
+        if claims.sid.is_none() && sub.is_none() {
             return Err(AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidSignature,
                 "logout token names neither sid nor sub, so it identifies no session",
@@ -259,7 +262,7 @@ impl AxiamClient {
 
         Ok(VerifiedLogoutToken {
             sid: claims.sid,
-            sub: claims.sub,
+            sub,
             jti: claims.jti,
         })
     }

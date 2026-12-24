@@ -101,7 +101,50 @@ pub struct RptPermission {
     /// The scopes it allowed on that resource.
     pub resource_scopes: Vec<String>,
     /// Absolute expiry, seconds since the epoch.
+    #[serde(deserialize_with = "time_field")]
     pub exp: i64,
+}
+
+/// The latest time claim read: the last second of the year 9999.
+const MAX_TIME_CLAIM: i64 = 253_402_300_799;
+
+/// The seconds of a time claim: an integer-valued number in
+/// `0..=MAX_TIME_CLAIM` (`5.0` and `1e10` count), `None` for anything else.
+fn time_claim(value: &serde_json::Value) -> Option<i64> {
+    let seconds = value.as_f64()?;
+    (seconds.fract() == 0.0 && (0.0..=MAX_TIME_CLAIM as f64).contains(&seconds))
+        .then_some(seconds as i64)
+}
+
+/// The first of `exp`, `nbf` and `iat` that `payload` holds without it being a
+/// time claim. Checked on the raw payload, before any other time check, so that
+/// no later comparison overflows and no mistyped member is silently skipped.
+#[cfg(any(feature = "rest", feature = "actix"))]
+pub(crate) fn bad_time_claim(payload: &serde_json::Value) -> Option<&'static str> {
+    ["exp", "nbf", "iat"].into_iter().find(|name| {
+        payload
+            .get(name)
+            .is_some_and(|value| time_claim(value).is_none())
+    })
+}
+
+/// Deserialize a required [`time_claim`].
+pub(crate) fn time_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    time_claim(&serde_json::Value::deserialize(d)?)
+        .ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// Deserialize an optional [`time_claim`]; `null` reads as absent.
+pub(crate) fn optional_time_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<i64>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    time_claim(&value)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("not a time claim"))
 }
 
 /// Read a `permissions` member strictly: an array of objects, each a
@@ -143,9 +186,10 @@ pub struct Claims {
     /// Issuer.
     pub iss: String,
     /// Issued-at (Unix timestamp).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_time_field")]
     pub iat: Option<i64>,
     /// Expiration (Unix timestamp).
+    #[serde(deserialize_with = "time_field")]
     pub exp: i64,
     /// Unique token ID / session id.
     #[serde(default)]
@@ -1109,6 +1153,15 @@ impl JwksVerifier {
         validation.validate_aud = false;
         validation.leeway = 0;
 
+        if let Ok(unverified) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+            && let Some(name) = bad_time_claim(&unverified.claims)
+        {
+            return Err(AxiamError::id_token_invalid(
+                IdTokenFailureReason::TokenExpired,
+                format!("{name} claim is not a time (an integer from 0 to the year 9999)"),
+            ));
+        }
+
         let data = decode::<T>(token, &decoding_key, &validation).map_err(|e| {
             use jsonwebtoken::errors::ErrorKind;
             match e.kind() {
@@ -1919,6 +1972,19 @@ fn decode_claims(
     validation: &Validation,
     reject_purpose: bool,
 ) -> Result<(Claims, serde_json::Value), AxiamError> {
+    // The rules on the payload itself read it directly, since `Claims` drops
+    // members it does not name. Only this decoding is "insecure": nothing is
+    // accepted on it until `decode` below has verified the signature over the
+    // same bytes.
+    let payload = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+        .map_err(|_| auth_err("token payload is not JSON"))?
+        .claims;
+    if let Some(name) = bad_time_claim(&payload) {
+        return Err(auth_err(&format!(
+            "token {name} claim is not a time (an integer from 0 to the year 9999)"
+        )));
+    }
+
     let data = decode::<Claims>(token, decoding_key, validation).map_err(|e| {
         use jsonwebtoken::errors::ErrorKind;
         let message = match e.kind() {
@@ -1946,12 +2012,14 @@ fn decode_claims(
         }
     })?;
 
-    // The rules below read the payload itself, not `Claims`, which drops
-    // members it does not name. Only the decoding is "insecure": the signature
-    // was verified above, over these bytes.
-    let payload = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
-        .map_err(|_| auth_err("token payload could not be re-read"))?
-        .claims;
+    // Rule 13: a token stands for a subject.
+    if payload
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(auth_err("token has no subject (CONTRACT.md §10.1 rule 13)"));
+    }
 
     // Rule 11 (contract 1.68): a `purpose` member refuses the token whatever
     // its value, `null` included.

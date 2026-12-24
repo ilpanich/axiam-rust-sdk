@@ -9,6 +9,8 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use crate::AxiamError;
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Compute HMAC-SHA256 of the JSON-serialized message payload.
@@ -23,21 +25,41 @@ type HmacSha256 = Hmac<Sha256>;
 /// audit event use [`AuditEventMessage::sign`](crate::amqp::messages::AuditEventMessage::sign),
 /// which refuses a reserved action first (CONTRACT.md §8) and clears the
 /// signature field before serializing.
-pub fn sign_payload(key: &[u8], payload_json: &[u8]) -> String {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+pub fn sign_payload(key: &[u8], payload_json: &[u8]) -> Result<String, AxiamError> {
+    let mut mac = keyed(key)?;
     mac.update(payload_json);
-    hex::encode(mac.finalize().into_bytes())
+    Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
 /// Verify an HMAC-SHA256 signature over the canonical payload bytes.
 ///
 /// Returns `true` if the signature matches. Uses constant-time comparison
 /// internally (via the `hmac` crate's `verify_slice`).
-pub fn verify_payload(key: &[u8], payload_json: &[u8], signature_hex: &str) -> bool {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+pub fn verify_payload(
+    key: &[u8],
+    payload_json: &[u8],
+    signature_hex: &str,
+) -> Result<bool, AxiamError> {
+    let mut mac = keyed(key)?;
     mac.update(payload_json);
     let expected = hex::decode(signature_hex).unwrap_or_default();
-    mac.verify_slice(&expected).is_ok()
+    Ok(mac.verify_slice(&expected).is_ok())
+}
+
+/// CONTRACT.md §8 rule 1: HMAC accepts a key of zero bytes, so an unconfigured
+/// key would accept whatever anybody signs with it. Refuse it.
+pub(crate) fn require_key(key: &[u8]) -> Result<(), AxiamError> {
+    if key.is_empty() {
+        return Err(crate::management::error::local_refusal(
+            "amqp",
+            "signing_key",
+            "the signing key is empty",
+        ));
+    }
+    Ok(())
+}
+
+fn keyed(key: &[u8]) -> Result<HmacSha256, AxiamError> {
+    require_key(key)?;
+    Ok(<HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length"))
 }

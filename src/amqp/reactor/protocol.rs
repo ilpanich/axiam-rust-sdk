@@ -37,7 +37,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::amqp::hmac::{sign_payload, verify_payload};
+use crate::AxiamError;
+use crate::amqp::hmac::{require_key, sign_payload, verify_payload};
 
 /// Topic exchange every reactor event is published to (§22.1).
 pub const REACTOR_EXCHANGE: &str = "axiam.reactor.events";
@@ -161,6 +162,9 @@ pub enum EventRejection {
     Stale,
     /// This `nonce` was already seen inside the freshness window.
     ReplayedNonce,
+    /// The signing key given to verify with is empty: a configuration error,
+    /// refused before the event is read (CONTRACT.md §8 rule 1).
+    EmptySigningKey,
 }
 
 impl std::fmt::Display for EventRejection {
@@ -173,6 +177,7 @@ impl std::fmt::Display for EventRejection {
             Self::BadSignature => write!(f, "event signature is missing or invalid"),
             Self::Stale => write!(f, "event issued_at is outside the freshness window"),
             Self::ReplayedNonce => write!(f, "event nonce was already seen (replay)"),
+            Self::EmptySigningKey => write!(f, "the signing key is empty"),
         }
     }
 }
@@ -216,6 +221,9 @@ pub fn verify_event(
     now: DateTime<Utc>,
     skew: chrono::Duration,
 ) -> Result<ReactorEvent, EventRejection> {
+    // An unconfigured key is this process's fault, not the event's.
+    require_key(signing_key).map_err(|_| EventRejection::EmptySigningKey)?;
+
     // 1. key_version, before anything else about the body is considered.
     let key_version = body
         .get("key_version")
@@ -235,7 +243,10 @@ pub fn verify_event(
         .ok_or(EventRejection::BadSignature)?
         .to_owned();
     let canonical = canonical_event_bytes(body)?;
-    if !verify_payload(signing_key, &canonical, &signature) {
+    if !matches!(
+        verify_payload(signing_key, &canonical, &signature),
+        Ok(true)
+    ) {
         return Err(EventRejection::BadSignature);
     }
 
@@ -365,22 +376,27 @@ impl ReactorReply {
     ///
     /// Also forces `key_version` to [`REACTOR_KEY_VERSION`]: signing under a
     /// version the server would refuse is never what a caller meant.
-    pub fn sign(&mut self, signing_key: &[u8]) -> Result<(), serde_json::Error> {
+    pub fn sign(&mut self, signing_key: &[u8]) -> Result<(), AxiamError> {
         self.hmac_signature = None;
         self.key_version = REACTOR_KEY_VERSION;
-        let bytes = self.canonical_signed_bytes()?;
-        self.hmac_signature = Some(sign_payload(signing_key, &bytes));
+        let bytes = self
+            .canonical_signed_bytes()
+            .map_err(|e| AxiamError::network(format!("reply serialization failed: {e}")))?;
+        self.hmac_signature = Some(sign_payload(signing_key, &bytes)?);
         Ok(())
     }
 
     /// Verify this reply's own signature — the check the server performs, made
     /// available so an SDK test (or a proxy) can run it locally.
-    pub fn signature_valid(&self, signing_key: &[u8]) -> bool {
+    ///
+    /// # Errors
+    /// An empty `signing_key` (CONTRACT.md §8 rule 1).
+    pub fn signature_valid(&self, signing_key: &[u8]) -> Result<bool, AxiamError> {
         let Some(signature) = self.hmac_signature.as_deref() else {
-            return false;
+            return require_key(signing_key).map(|()| false);
         };
         let Ok(bytes) = self.canonical_signed_bytes() else {
-            return false;
+            return require_key(signing_key).map(|()| false);
         };
         verify_payload(signing_key, &bytes, signature)
     }

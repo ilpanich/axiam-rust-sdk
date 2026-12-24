@@ -245,6 +245,7 @@ fn expected_alg(jwk: &serde_json::Value) -> Result<Algorithm, AxiamError> {
 struct DpopClaims {
     htm: Option<String>,
     htu: Option<String>,
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
     iat: Option<i64>,
     jti: Option<String>,
     ath: Option<String>,
@@ -386,6 +387,13 @@ pub fn verify_dpop_proof(
     let claims = decode::<DpopClaims>(proof, &key, &validation)
         .map_err(|e| auth(format!("DPoP proof signature or claims are invalid: {e}")))?
         .claims;
+    // `exp` and `nbf` play no part in a proof, but a mistyped one is refused
+    // rather than skipped.
+    if let Ok(raw) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(proof)
+        && let Some(name) = crate::token::jwks::bad_time_claim(&raw.claims)
+    {
+        return Err(auth(format!("DPoP proof {name} is not a time")));
+    }
 
     // Check 5 — htm.
     let htm = claims.htm.as_deref().unwrap_or_default();
