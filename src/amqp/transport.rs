@@ -92,6 +92,11 @@ pub struct AmqpTlsConfig {
     pub client_cert_pem: Option<Vec<u8>>,
     /// PEM private key matching [`Self::client_cert_pem`]. Secret material.
     pub client_key_pem: Option<Vec<u8>>,
+    /// Order `SecP384r1MLKEM1024` first in the key-exchange preference
+    /// (CONTRACT.md §6.2 rule 8). Off by default. It costs a larger first
+    /// flight, or one more round trip against a broker that does not select
+    /// the group; it is not a claim of FIPS compliance.
+    pub prefer_strongest_kex: bool,
 }
 
 impl std::fmt::Debug for AmqpTlsConfig {
@@ -148,7 +153,7 @@ impl AmqpTlsConfig {
         diagnostics: &KexDiagnostics,
     ) -> Result<rustls::ClientConfig, AxiamError> {
         let invalid = |detail: String| AxiamError::network(format!("AMQP TLS: {detail}"));
-        let provider = crate::pq::aws_lc_transport_provider();
+        let provider = crate::pq::aws_lc_transport_provider(self.prefer_strongest_kex);
         let roots = match &self.ca_cert_pem {
             // As in lapin's backend: a bundle without certificates adds no
             // roots, and a malformed certificate block is an error.
@@ -439,12 +444,13 @@ mod tests {
             ca_cert_pem: Some(ca.cert.pem()),
             client_cert_pem: Some(client.cert.pem().into_bytes()),
             client_key_pem: Some(client.signing_key.serialize_pem().into_bytes()),
+            ..Default::default()
         };
         let config = cfg
             .rustls_config(&KexDiagnostics::default())
             .expect("a CA bundle and a client identity build a TLS config");
         assert!(config.client_auth_cert_resolver.has_certs());
-        assert!(crate::pq::offers_hybrid_first(config.crypto_provider()));
+        assert!(crate::pq::offers_hybrid(config.crypto_provider()));
     }
 
     #[test]

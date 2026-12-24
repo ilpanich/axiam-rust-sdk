@@ -2575,14 +2575,23 @@ server completes the handshake.
 
 ### Post-quantum key exchange (contract 1.70, CONTRACT.md §6.2)
 
-Every TLS connection this SDK dials itself offers the hybrid group **`X25519MLKEM768`**
-(ML-KEM-768 + X25519) as its **first** TLS 1.3 key-exchange preference, with or without a §6.1
-client certificate, and keeps X25519 (sent as a second key share in the same `ClientHello`, so a
-classical server answers without a `HelloRetryRequest`) and P-256 as fallbacks. It never
-*requires* the group: a server that does not select it gets a classical handshake and nothing
-fails. There is no "require post-quantum" switch. AXIAM's own listeners (1.5.0) support the
-group, and rustls picks the first group *in the client's order*, so these connections are
-post-quantum end to end; a broker or proxy in front of AXIAM negotiates whatever it supports.
+Every TLS connection this SDK dials itself, with or without a §6.1 client certificate, offers
+these TLS 1.3 key-exchange groups in this order (§6.2 rules 1 and 7):
+**`X25519MLKEM768`**, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, X25519, P-256, P-384. A key share
+is sent for the first (and for its X25519 half, so a classical server answers without a
+`HelloRetryRequest`); the two further hybrids are for a peer limited to the NIST curves, which asks
+for them with a `HelloRetryRequest`. The pure ML-KEM groups are not offered. No group is
+*required*: a server that selects no hybrid gets a classical handshake and nothing fails. AXIAM's
+own listeners (1.5.0) support `X25519MLKEM768`, and rustls picks the first group *in the client's
+order*, so these connections are post-quantum end to end; a broker or proxy in front of AXIAM
+negotiates whatever it supports.
+
+**`prefer_strongest_kex`** (§6.2 rule 8, off by default) orders `SecP384r1MLKEM1024` first:
+`AxiamClient::builder().prefer_strongest_kex()` for REST and the gRPC channels built from that
+client, `GrpcChannelConfig::prefer_strongest_kex` and `AmqpTlsConfig::prefer_strongest_kex` for
+ones you configure yourself. It is per client, fails no handshake that would otherwise succeed,
+and costs a larger first flight (about 1.7 KB), or one more round trip against a server that does
+not select the group. Neither order is FIPS mode, FIPS compliance or a certification.
 
 | Transport | TLS stack | Offers `X25519MLKEM768` from | Below that floor |
 |---|---|---|---|
@@ -2593,8 +2602,8 @@ post-quantum end to end; a broker or proxy in front of AXIAM negotiates whatever
 **How, without global state.** Each transport builds its own rustls `ClientConfig` with
 `builder_with_provider`, from a *copy* of the provider it would otherwise have used — the
 process-default `CryptoProvider` if the application installed one, else aws-lc-rs (REST, AMQP) or
-*ring* (gRPC, which therefore still signs as before; see §34.15 below) — with `X25519MLKEM768`
-moved first, taken from aws-lc-rs when the provider has none (ring never does). The SDK never
+*ring* (gRPC, which therefore still signs as before; see §34.15 below) — with the groups put in
+the order above, any hybrid the provider lacks taken from aws-lc-rs (ring has none). The SDK never
 calls `CryptoProvider::install_default` (lapin's own rustls backend would have, on first connect;
 the SDK no longer uses that path) and never modifies a client, channel or connection you built.
 One provider is left as it is: a FIPS-mode provider that does not list the group, since adding
@@ -2632,7 +2641,7 @@ println!("{:?}", client.negotiated_key_exchange_group()); // Some("X25519MLKEM76
 # Ok(()) }
 ```
 
-`tests/pq_kex_test.rs` runs the three §6.2 tests on all three transports against in-process
+`tests/pq_kex_test.rs` runs the §6.2 tests on all three transports against in-process
 rustls/aws-lc-rs TLS 1.3 servers — hybrid-only (asserted according to the query: success and
 `X25519MLKEM768` where it says `true`, a refused handshake where it says `false`), X25519-only,
 and no process-default provider before or after — so CI needs no OpenSSL 3.5 or Go.

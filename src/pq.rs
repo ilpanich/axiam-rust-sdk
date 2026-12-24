@@ -4,11 +4,16 @@
 //! ([`crate::client::AxiamClient`]), the gRPC channel
 //! (`grpc::build_channel`) and the AMQP broker connection
 //! (`amqp::connect_amqps`, which `consume`, `reactor_serve` and
-//! `AuthzRequester::connect` dial through) — offers the hybrid group
-//! [`X25519MLKEM768`] as its **first** TLS 1.3 key-exchange preference, keeps
-//! X25519 (sent as a second key share in the same `ClientHello`) and P-256 as
-//! fallbacks, and never requires the hybrid group: a server that does not
-//! select it gets a classical handshake and nothing fails.
+//! `AuthzRequester::connect` dial through) — offers, in this order,
+//! `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, X25519, P-256
+//! and P-384 (§6.2 rules 1 and 7). No group is required: a server that selects
+//! none of the hybrids gets a classical handshake and nothing fails.
+//!
+//! `prefer_strongest_kex` (on
+//! [`AxiamClientBuilder`](crate::client::AxiamClientBuilder) and
+//! `AmqpTlsConfig`; off by default) puts `SecP384r1MLKEM1024` first (rule 8).
+//! It costs a larger first flight, or one more round trip against a server
+//! that does not select it. Neither order is a claim of FIPS compliance.
 //!
 //! # How, without touching process-global TLS state
 //!
@@ -21,9 +26,9 @@
 //! * otherwise the transport's own default: aws-lc-rs for REST and AMQP,
 //!   *ring* for gRPC (so §34.15 (d)'s gRPC posture is unchanged).
 //!
-//! The copy's key-exchange list is reordered so `X25519MLKEM768` comes first.
-//! When the provider has no such group — *ring* never does — the hybrid group
-//! is taken from aws-lc-rs, which this crate links for exactly that reason.
+//! The copy's key-exchange list is reordered as above. A group the provider
+//! lacks — *ring* has no ML-KEM — is taken from aws-lc-rs, which this crate
+//! links for exactly that reason; the pure ML-KEM groups are removed.
 //! Nothing is installed process-wide: `CryptoProvider::install_default` is
 //! never called, and a client, channel or connection the caller built is never
 //! modified (rule 3).
@@ -49,7 +54,7 @@
 //! [`post_quantum_kex_available`] reports, per transport compiled into this
 //! build, whether a connection the SDK dials *now* will offer the group. It
 //! performs no network I/O; it builds the provider the transport would build
-//! and reads its first group. [`crate::client::AxiamClient::post_quantum_kex_available`]
+//! and reads its groups. [`crate::client::AxiamClient::post_quantum_kex_available`]
 //! reports on that client's own REST transport, which fixed its provider when
 //! it was built.
 //!
@@ -80,7 +85,7 @@ pub struct PostQuantumKexAvailability {
     pub amqp: bool,
 }
 
-/// Whether each TLS transport of this build will offer `X25519MLKEM768` first
+/// Whether each TLS transport of this build will offer `X25519MLKEM768`
 /// on the next connection it dials (CONTRACT.md §6.2 rule 4).
 ///
 /// Derived from the rustls provider each transport would build now — the
@@ -93,11 +98,11 @@ pub struct PostQuantumKexAvailability {
 pub fn post_quantum_kex_available() -> PostQuantumKexAvailability {
     PostQuantumKexAvailability {
         #[cfg(all(feature = "rest", not(target_arch = "wasm32")))]
-        rest: native::offers_hybrid_first(&native::aws_lc_transport_provider()),
+        rest: native::offers_hybrid(&native::aws_lc_transport_provider(false)),
         #[cfg(all(feature = "grpc", not(target_arch = "wasm32")))]
-        grpc: native::offers_hybrid_first(&native::ring_transport_provider()),
+        grpc: native::offers_hybrid(&native::ring_transport_provider(false)),
         #[cfg(all(feature = "amqp", not(target_arch = "wasm32")))]
-        amqp: native::offers_hybrid_first(&native::aws_lc_transport_provider()),
+        amqp: native::offers_hybrid(&native::aws_lc_transport_provider(false)),
         ..PostQuantumKexAvailability::default()
     }
 }
@@ -148,8 +153,8 @@ mod native {
         ClientSessionMemoryCache, ClientSessionStore, Resumption, Tls12ClientSessionValue,
         Tls13ClientSessionValue,
     };
-    use rustls::crypto::CryptoProvider;
     use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup};
     use rustls::pki_types::ServerName;
 
     use super::KexDiagnostics;
@@ -187,38 +192,84 @@ mod native {
         name.to_string()
     }
 
-    /// `provider`, with `X25519MLKEM768` moved (or, if absent, added from
-    /// aws-lc-rs) to the front of its key-exchange preference, and X25519 and
-    /// P-256 present as fallbacks (rule 1).
+    /// The groups this SDK names, in the order of CONTRACT.md §6.2 rule 7.
+    const DEFAULT_ORDER: [NamedGroup; 6] = [
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::secp256r1MLKEM768,
+        NamedGroup::secp384r1MLKEM1024,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+
+    /// The same under `prefer_strongest_kex` (rule 8).
+    const STRONGEST_ORDER: [NamedGroup; 6] = [
+        NamedGroup::secp384r1MLKEM1024,
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::secp256r1MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+
+    /// The groups added from aws-lc-rs when a provider lacks them. P-384 is
+    /// only kept where the provider already has it.
+    const ADDED: [&dyn SupportedKxGroup; 5] = [
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::SECP384R1MLKEM1024,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ];
+
+    /// `provider` with its key-exchange groups in this SDK's order: the groups
+    /// of rule 7 (or rule 8) first, added from aws-lc-rs where it lacks them
+    /// (*ring* has no ML-KEM), then whatever else it offered, less the pure
+    /// ML-KEM groups. rustls sends a key share for the first group only (and
+    /// for its classical half), so the further hybrids cost a `ClientHello`
+    /// nothing but their code points.
     ///
-    /// A FIPS-mode provider that lacks the group is returned unchanged.
-    pub(crate) fn with_hybrid_first(mut provider: CryptoProvider) -> CryptoProvider {
-        let position = provider
-            .kx_groups
-            .iter()
-            .position(|group| group.name() == NamedGroup::X25519MLKEM768);
-        let hybrid = match position {
-            Some(index) => provider.kx_groups.remove(index),
-            None if provider.fips() => return provider,
-            None => kx_group::X25519MLKEM768,
+    /// A FIPS-mode provider that lacks `X25519MLKEM768` is returned unchanged,
+    /// and no group is added to one that has it.
+    pub(crate) fn with_kex_preference(
+        mut provider: CryptoProvider,
+        prefer_strongest: bool,
+    ) -> CryptoProvider {
+        let hybrid = NamedGroup::X25519MLKEM768;
+        let fips = provider.fips();
+        if fips && !provider.kx_groups.iter().any(|g| g.name() == hybrid) {
+            return provider;
+        }
+        let order = if prefer_strongest {
+            STRONGEST_ORDER
+        } else {
+            DEFAULT_ORDER
         };
-        provider.kx_groups.insert(0, hybrid);
-        for fallback in [kx_group::X25519, kx_group::SECP256R1] {
-            if !provider
-                .kx_groups
-                .iter()
-                .any(|group| group.name() == fallback.name())
-            {
-                provider.kx_groups.push(fallback);
+        let mut rest = std::mem::take(&mut provider.kx_groups);
+        for name in order {
+            match rest.iter().position(|g| g.name() == name) {
+                Some(index) => provider.kx_groups.push(rest.remove(index)),
+                None if !fips => provider
+                    .kx_groups
+                    .extend(ADDED.iter().copied().find(|g| g.name() == name)),
+                None => {}
             }
         }
+        rest.retain(|g| {
+            !matches!(
+                g.name(),
+                NamedGroup::MLKEM512 | NamedGroup::MLKEM768 | NamedGroup::MLKEM1024
+            )
+        });
+        provider.kx_groups.extend(rest);
         provider
     }
 
-    /// Whether `provider` offers `X25519MLKEM768` as its first TLS 1.3
-    /// key-exchange group — what the capability query reports.
-    pub(crate) fn offers_hybrid_first(provider: &CryptoProvider) -> bool {
-        provider.kx_groups.first().is_some_and(|group| {
+    /// Whether `provider` offers `X25519MLKEM768` for TLS 1.3 — what the
+    /// capability query reports. After [`with_kex_preference`] it is first,
+    /// or second under `prefer_strongest_kex`.
+    pub(crate) fn offers_hybrid(provider: &CryptoProvider) -> bool {
+        provider.kx_groups.iter().any(|group| {
             group.name() == NamedGroup::X25519MLKEM768
                 && group.usable_for_version(rustls::ProtocolVersion::TLSv1_3)
         })
@@ -234,27 +285,28 @@ mod native {
 
     /// The provider for a REST or AMQP connection: what reqwest and lapin's
     /// TLS stack would have chosen (the process default, else aws-lc-rs),
-    /// with `X25519MLKEM768` first.
+    /// with this SDK's key-exchange preference.
     #[cfg(any(feature = "rest", feature = "amqp"))]
-    pub(crate) fn aws_lc_transport_provider() -> Arc<CryptoProvider> {
-        Arc::new(with_hybrid_first(base_provider(
-            rustls::crypto::aws_lc_rs::default_provider,
-        )))
+    pub(crate) fn aws_lc_transport_provider(prefer_strongest: bool) -> Arc<CryptoProvider> {
+        Arc::new(with_kex_preference(
+            base_provider(rustls::crypto::aws_lc_rs::default_provider),
+            prefer_strongest,
+        ))
     }
 
     /// The provider for a gRPC connection: what tonic would have chosen (the
-    /// process default, else *ring*), with `X25519MLKEM768` first. Signing
+    /// process default, else *ring*), with this SDK's preference. Signing
     /// stays with that provider, so a P-521 client key is still refused by
     /// ring as §34.15 (d) describes.
     #[cfg(feature = "grpc")]
-    pub(crate) fn ring_transport_provider() -> Arc<CryptoProvider> {
+    pub(crate) fn ring_transport_provider(prefer_strongest: bool) -> Arc<CryptoProvider> {
         // rustls deprecates ring's provider because it has "no support for
-        // post-quantum algorithms" — which is the gap `with_hybrid_first`
+        // post-quantum algorithms" — which is the gap `with_kex_preference`
         // fills. It stays the base here only so gRPC signs and encrypts as
         // tonic's own TLS did.
         #[allow(deprecated)]
         let ring = rustls::crypto::ring::default_provider;
-        Arc::new(with_hybrid_first(base_provider(ring)))
+        Arc::new(with_kex_preference(base_provider(ring), prefer_strongest))
     }
 
     impl KexDiagnostics {
@@ -384,7 +436,8 @@ mod native {
 
         #[test]
         fn aws_lc_rs_gets_the_hybrid_first_and_keeps_its_fallbacks() {
-            let provider = with_hybrid_first(rustls::crypto::aws_lc_rs::default_provider());
+            let provider =
+                with_kex_preference(rustls::crypto::aws_lc_rs::default_provider(), false);
             let names = names(&provider);
             assert_eq!(names[0], "X25519MLKEM768", "{names:?}");
             assert!(names.contains(&"x25519".to_string()), "{names:?}");
@@ -394,7 +447,7 @@ mod native {
                 1,
                 "the hybrid group is listed once: {names:?}"
             );
-            assert!(offers_hybrid_first(&provider));
+            assert!(offers_hybrid(&provider));
         }
 
         /// ring has no ML-KEM: the hybrid group is borrowed from aws-lc-rs,
@@ -404,24 +457,31 @@ mod native {
         fn ring_gets_the_hybrid_from_aws_lc_rs() {
             #[allow(deprecated)]
             let ring = rustls::crypto::ring::default_provider();
-            assert!(!offers_hybrid_first(&ring), "ring alone has no ML-KEM");
-            let provider = with_hybrid_first(ring.clone());
+            assert!(!offers_hybrid(&ring), "ring alone has no ML-KEM");
+            let provider = with_kex_preference(ring.clone(), false);
             let names = names(&provider);
             assert_eq!(names[0], "X25519MLKEM768", "{names:?}");
             assert!(names.contains(&"x25519".to_string()), "{names:?}");
             assert!(names.contains(&"secp256r1".to_string()), "{names:?}");
             assert_eq!(provider.cipher_suites.len(), ring.cipher_suites.len());
-            assert!(offers_hybrid_first(&provider));
+            assert!(offers_hybrid(&provider));
         }
 
         #[test]
         fn a_provider_listing_the_hybrid_late_gets_it_moved_first() {
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.kx_groups = vec![kx_group::X25519, kx_group::X25519MLKEM768];
-            let provider = with_hybrid_first(provider);
+            provider.kx_groups.push(kx_group::MLKEM768);
+            let provider = with_kex_preference(provider, false);
             assert_eq!(
                 names(&provider),
-                vec!["X25519MLKEM768", "x25519", "secp256r1"]
+                vec![
+                    "X25519MLKEM768",
+                    "SecP256r1MLKEM768",
+                    "SecP384r1MLKEM1024",
+                    "x25519",
+                    "secp256r1"
+                ]
             );
         }
 
@@ -429,7 +489,7 @@ mod native {
         fn a_classical_only_provider_is_reported_as_such() {
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.kx_groups = vec![kx_group::X25519];
-            assert!(!offers_hybrid_first(&provider));
+            assert!(!offers_hybrid(&provider));
         }
 
         #[test]

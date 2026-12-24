@@ -124,6 +124,7 @@ pub struct AxiamClientBuilder {
     custom_ca_pem: Option<Vec<u8>>,
     client_cert_pem: Option<Vec<u8>>,
     client_key: Option<crate::Sensitive<Vec<u8>>>,
+    prefer_strongest_kex: bool,
     oidc_client_id: Option<String>,
     oidc_client_secret: Option<crate::Sensitive<String>>,
     oidc_discovery_ttl: Option<Duration>,
@@ -293,6 +294,21 @@ impl AxiamClientBuilder {
             self.custom_ca_pem = Some(pem.to_vec());
             Ok(self)
         }
+    }
+
+    /// Prefer the strongest key-exchange group (CONTRACT.md §6.2 rule 8): order
+    /// `SecP384r1MLKEM1024` before `X25519MLKEM768`, on this client's REST
+    /// transport and on the channels built from
+    /// [`AxiamClient::grpc_channel_config`]. Off by default.
+    ///
+    /// A preference only: no handshake fails that would succeed without it. It
+    /// costs a larger first flight, or one more round trip against a server
+    /// that does not select the group. It is not a claim of FIPS compliance.
+    /// An AMQP connection takes `AmqpTlsConfig::prefer_strongest_kex`.
+    #[must_use]
+    pub fn prefer_strongest_kex(mut self) -> Self {
+        self.prefer_strongest_kex = true;
+        self
     }
 
     /// Configure a **client certificate** for mutual TLS (mTLS), per
@@ -597,9 +613,10 @@ reason: None,
                 self.client_cert_pem
                     .as_deref()
                     .zip(self.client_key.as_ref().map(|k| k.expose().as_slice())),
+                self.prefer_strongest_kex,
                 &kex,
             )?;
-            let rest_pq = crate::pq::offers_hybrid_first(tls.crypto_provider());
+            let rest_pq = crate::pq::offers_hybrid(tls.crypto_provider());
             bare_builder = bare_builder.tls_backend_preconfigured(tls.clone());
             client_builder = client_builder.tls_backend_preconfigured(tls);
             (client_builder, bare_builder, rest_pq)
@@ -667,6 +684,8 @@ reason: None,
                 resolved_principal_tenant_id: std::sync::RwLock::new(None),
                 pending_mfa_challenge: std::sync::RwLock::new(None),
                 custom_ca_pem: self.custom_ca_pem,
+                #[cfg(feature = "grpc")]
+                prefer_strongest_kex: self.prefer_strongest_kex,
                 client_cert_pem: self.client_cert_pem,
                 client_key: self.client_key,
                 oidc_client_id: self.oidc_client_id,
@@ -718,13 +737,14 @@ reason: None,
 fn rest_tls_config(
     custom_ca_pem: Option<&[u8]>,
     identity: Option<(&[u8], &[u8])>,
+    prefer_strongest_kex: bool,
     kex: &crate::pq::KexDiagnostics,
 ) -> Result<rustls::ClientConfig, AxiamError> {
     let construct = |detail: String| AxiamError::Network {
         message: format!("failed to construct HTTP client: {detail}"),
         source: None,
     };
-    let provider = crate::pq::aws_lc_transport_provider();
+    let provider = crate::pq::aws_lc_transport_provider(prefer_strongest_kex);
     let roots = match custom_ca_pem {
         Some(pem) => crate::pq::pem_certificates(pem).map_err(|e| AxiamError::Network {
             message: format!("invalid custom CA PEM: {e}"),
@@ -910,6 +930,9 @@ pub(crate) struct AxiamClientInner {
     /// feature — the field is inert, not absent.
     #[cfg_attr(not(feature = "grpc"), allow(dead_code))]
     pub(crate) custom_ca_pem: Option<Vec<u8>>,
+    /// Read only by the gRPC channel config.
+    #[cfg(feature = "grpc")]
+    pub(crate) prefer_strongest_kex: bool,
     /// §6.1 client-certificate chain (PEM), if mTLS was configured — retained
     /// so the same identity applies to the gRPC transport (§6.1 rule 4).
     #[cfg_attr(not(feature = "grpc"), allow(dead_code))]
@@ -1459,6 +1482,7 @@ impl AxiamClient {
             custom_ca_pem: self.inner.custom_ca_pem.clone(),
             client_cert_pem: self.inner.client_cert_pem.clone(),
             client_key: self.inner.client_key.as_ref().map(|k| k.clone_inner()),
+            prefer_strongest_kex: self.inner.prefer_strongest_kex,
             ..Default::default()
         }
     }
