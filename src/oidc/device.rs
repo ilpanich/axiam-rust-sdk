@@ -736,7 +736,12 @@ impl AxiamClient {
                 )
                 .await
             {
-                Ok(tokens) => return Ok(tokens),
+                // Asked for by a session that is gone by now: not handed out.
+                Ok(tokens) => {
+                    self.ensure_open()?;
+                    self.ensure_same_session(polled_under)?;
+                    return Ok(tokens);
+                }
                 Err(failure) => match classify_failure(&failure) {
                     PollOutcome::Pending | PollOutcome::Transient => continue,
                     PollOutcome::SlowDown => {

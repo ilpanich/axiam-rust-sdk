@@ -1706,6 +1706,70 @@ async fn row_18_a_ciba_await_stops_polling() {
     }
 }
 
+/// The poll's request is on the wire when the session changes: its tokens are
+/// not handed out, for the grant was asked for by the session that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_answered_after_a_change_of_session_is_abandoned() {
+    for ciba in [false, true] {
+        let mut server = Server::start().await;
+        let client = polling_client(&server.url);
+        login(&mut server, &client, &Session::new("a")).await;
+        let configuration = provider(&server.url);
+        let polling = client.clone();
+        let call = tokio::spawn(async move {
+            if ciba {
+                polling
+                    .ciba_await(
+                        &CibaInitiateResponse {
+                            auth_req_id: Sensitive::new("r".into()),
+                            expires_in: 600,
+                            interval: 1,
+                            received_at: Instant::now(),
+                        },
+                        CibaAwaitParams {
+                            tenant_id: None,
+                            configuration: Some(configuration),
+                            clock: None,
+                        },
+                    )
+                    .await
+                    .map(drop)
+            } else {
+                polling
+                    .device_login(
+                        DeviceLoginParams {
+                            configuration: Some(configuration),
+                            ..Default::default()
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .map(drop)
+            }
+        });
+        if !ciba {
+            server
+                .next("/oauth2/device_authorization")
+                .await
+                .reply(Reply::new(200).body(json!({
+                    "device_code": "d", "user_code": "U", "expires_in": 60, "interval": 1,
+                    "verification_uri": "https://example.com/device",
+                })));
+        }
+        let poll = server.next("/oauth2/token").await;
+        login(&mut server, &client, &Session::new("b")).await;
+        poll.reply(Reply::new(200).body(json!({
+            "access_token": "of-a", "token_type": "Bearer", "expires_in": 900,
+        })));
+
+        assert_auth(
+            call.await.expect("join"),
+            "the poll of the replaced session",
+        );
+        assert_eq!(server.count("/oauth2/token"), 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A federation sign-in's browser-binding cookie
 // ---------------------------------------------------------------------------

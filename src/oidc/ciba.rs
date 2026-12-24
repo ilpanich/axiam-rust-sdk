@@ -798,7 +798,12 @@ impl AxiamClient {
                 )
                 .await
             {
-                Ok(tokens) => return Ok(tokens),
+                // Asked for by a session that is gone by now: not handed out.
+                Ok(tokens) => {
+                    self.ensure_open()?;
+                    self.ensure_same_session(polled_under)?;
+                    return Ok(tokens);
+                }
                 Err(PollFailure { err, step }) => match step {
                     Step::Pending | Step::Transient => continue,
                     Step::SlowDown => interval += CIBA_SLOW_DOWN_INCREMENT_SECS,

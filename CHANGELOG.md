@@ -89,6 +89,7 @@ Read these before upgrading; several calls that used to succeed now fail.
 - `logout` no longer returns `Ok` without a request when a concurrent refresh stopped before it was
   sent, and no longer gives up on the sign-out when a running refresh fails with a server or network
   error.
+- A device or CIBA poll answered after a sign-in, `logout` or `close` no longer returns its tokens.
 - A code exchange answered without an `id_token` is refused. It used to succeed with no nonce,
   signature or audience checked.
 - A route guard must state its audience, and refuses a UMA permission token unless opted in (H-059).
