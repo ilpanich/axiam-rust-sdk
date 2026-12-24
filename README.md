@@ -301,6 +301,17 @@ client.close().await;                  // local teardown only
 assert!(client.can("read", id, None).await.is_err());
 ```
 
+After `close()` the client holds no token and no cookie.
+
+### Refresh and a change of session (§9 rule 8)
+
+A sign-in of any kind, `logout()` or `close()` made while a `refresh()` is on the wire abandons it:
+the request is dropped, nothing from it is stored, the callers waiting on it get
+`AxiamError::Auth`, and their requests are not replayed under the new session. It is abandoned even
+if the new sign-in then fails, and the earlier session may then need signing in again. `logout()`
+also empties the cookie jar, and until the next sign-in an authenticated call fails without a
+request. Sign-ins and `logout` take turns, so one can wait for another, never for a refresh.
+
 ### Telemetry hooks (§19)
 
 Wire metrics without this crate depending on any metrics library:
@@ -2657,7 +2668,11 @@ not select the group. Neither order is FIPS mode, FIPS compliance or a certifica
 `builder_with_provider`, from a *copy* of the provider it would otherwise have used — the
 process-default `CryptoProvider` if the application installed one, else aws-lc-rs (REST, AMQP) or
 *ring* (gRPC, which therefore still signs as before; see §34.15 below) — with the groups put in
-the order above, any hybrid the provider lacks taken from aws-lc-rs (ring has none). The SDK never
+the order above, any hybrid the provider lacks taken from aws-lc-rs (ring has none). **This
+overrides a deliberate restriction:** an application that installed a process-default provider with a
+shorter group list (P-384 only, say) still gets X25519, P-256 and the hybrid groups added to this
+SDK's connections. Only a FIPS-mode provider without `X25519MLKEM768` is left as it is, and none is
+added to one that has it. The SDK never
 calls `CryptoProvider::install_default` (lapin's own rustls backend would have, on first connect;
 the SDK no longer uses that path) and never modifies a client, channel or connection you built.
 One provider is left as it is: a FIPS-mode provider that does not list the group, since adding

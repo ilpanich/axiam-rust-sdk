@@ -46,6 +46,8 @@ impl TokenManager {
     /// abandons the request and lets the next caller make its own. A caller that
     /// can be cancelled should run this in a task of its own (§9 rule 8), as
     /// [`AxiamClient::refresh`](crate::client::AxiamClient::refresh) does.
+    /// Refresh tokens are single use: a call abandoned after the server rotated
+    /// one loses the new token, and the next call presents the spent one.
     ///
     /// [`Self::set_tokens`] or [`Self::clear`] called meanwhile abandons the
     /// refresh: `do_refresh`'s future is dropped, nothing it returned is stored

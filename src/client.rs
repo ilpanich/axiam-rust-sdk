@@ -306,6 +306,9 @@ impl AxiamClientBuilder {
     /// costs a larger first flight, or one more round trip against a server
     /// that does not select the group. It is not a claim of FIPS compliance.
     /// An AMQP connection takes `AmqpTlsConfig::prefer_strongest_kex`.
+    ///
+    /// In the browser build (`wasm32`) this does nothing: the browser owns TLS
+    /// and chooses the groups itself.
     #[must_use]
     pub fn prefer_strongest_kex(mut self) -> Self {
         self.prefer_strongest_kex = true;
