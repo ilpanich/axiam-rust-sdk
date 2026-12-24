@@ -96,13 +96,24 @@ pub const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 /// them beyond the token's own expiry — which is why that expiry is short.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RptPermission {
-    /// The resource the engine allowed.
+    /// The resource the engine allowed, read only in the 8-4-4-4-12 form.
+    #[serde(deserialize_with = "hyphenated_uuid")]
     pub resource_id: uuid::Uuid,
     /// The scopes it allowed on that resource.
     pub resource_scopes: Vec<String>,
     /// Absolute expiry, seconds since the epoch.
     #[serde(deserialize_with = "expiry")]
     pub exp: i64,
+}
+
+/// A UUID written as 8-4-4-4-12, the one form every AXIAM SDK admits; braces,
+/// `urn:uuid:` and the form without hyphens are refused.
+fn hyphenated_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
+    let text = String::deserialize(d)?;
+    uuid::Uuid::try_parse(&text)
+        .ok()
+        .filter(|_| text.len() == 36)
+        .ok_or_else(|| serde::de::Error::custom("not a UUID"))
 }
 
 /// The latest time claim read: the last second of the year 9999.
@@ -952,7 +963,8 @@ impl JwksVerifier {
     /// The §2 `ValidationError` (an [`AxiamError::Network`] carrying it as its
     /// source) when neither an expected audience nor
     /// [`Self::accept_any_tenant_audience`] is configured, when both are, or
-    /// when the opt-out meets [`Self::with_resource_metadata_url`].
+    /// when the opt-out or more than one distinct audience meets
+    /// [`Self::with_resource_metadata_url`].
     pub fn into_guard(self) -> Result<GuardVerifier, AxiamError> {
         self.check_audience_config("into_guard")?;
         #[cfg(feature = "actix")]
@@ -961,6 +973,17 @@ impl JwksVerifier {
                 "into_guard",
                 "resource_metadata_url",
                 "configuration error: it requires expect_audience, not accept_any_tenant_audience",
+            ));
+        }
+        // §28.5 rule 3: the announced resource is the only audience. Checked
+        // here as well, since the audiences can change after the URL is set.
+        #[cfg(feature = "actix")]
+        if self.resource_metadata_url.is_some() && self.expected_audiences().len() != 1 {
+            return Err(crate::management::error::local_refusal(
+                "into_guard",
+                "expected_audience",
+                "configuration error: with resource_metadata_url, expect exactly one audience, \
+                 the resource the metadata document announces",
             ));
         }
         Ok(GuardVerifier(self))

@@ -59,6 +59,9 @@ Read these before upgrading; several calls that used to succeed now fail.
   also when the other one is good.
 - A logout token with a `nbf` more than the clock allowance (at most 60 s) in the future is refused,
   and a SET with a `nbf` more than 300 s ahead or unreadable is `invalid_request`.
+- A verifier with `resource_metadata_url` and more than one distinct audience no longer becomes a
+  guard (`into_guard` fails).
+- A permission entry's `resource_id` is read only in the 8-4-4-4-12 form.
 - An SSF SET's age is bounded on both sides (H-116).
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or

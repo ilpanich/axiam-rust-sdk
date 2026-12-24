@@ -287,3 +287,57 @@ mod actix {
         }
     }
 }
+
+/// §28.5 rule 3: a guard that announces a resource identifier expects exactly
+/// that one audience, so it does not start with several.
+#[cfg(feature = "actix")]
+#[tokio::test]
+async fn a_metadata_url_with_several_audiences_does_not_start() {
+    const URL: &str = "https://rs.example.com/.well-known/oauth-protected-resource";
+    let resource = "https://rs.example.com/mcp";
+    let (_server, _key, several) = configured(|v| {
+        v.expect_audiences([resource, "axiam:user"])
+            .with_resource_metadata_url(URL)
+            .unwrap()
+    })
+    .await;
+    assert!(refusal(several).contains("exactly one"));
+
+    // Added after the URL, too.
+    let (_server, _key, later) = configured(|v| {
+        v.expect_audiences([resource])
+            .with_resource_metadata_url(URL)
+            .unwrap()
+            .expect_audiences([resource, "axiam:user"])
+    })
+    .await;
+    refusal(later);
+
+    // One distinct audience, however often it is named.
+    let (_server, _key, repeated) = configured(|v| {
+        v.expect_audiences([resource, resource])
+            .with_resource_metadata_url(URL)
+            .unwrap()
+    })
+    .await;
+    assert!(repeated.into_guard().is_ok());
+}
+
+/// A permission entry names its resource as 8-4-4-4-12, and no other way.
+#[tokio::test]
+async fn a_permission_entry_takes_only_the_hyphenated_uuid_form() {
+    let (_server, key, verifier) =
+        configured(|v| v.expect_audience("axiam:user").accept_permission_tokens()).await;
+    let simple = RESOURCE.replace('-', "");
+    for (form, admitted) in [
+        (RESOURCE.to_string(), true),
+        (RESOURCE.to_uppercase(), true),
+        (simple.clone(), false),
+        (format!("{{{RESOURCE}}}"), false),
+        (format!("urn:uuid:{RESOURCE}"), false),
+    ] {
+        let entry = json!([{"resource_id": form, "resource_scopes": ["read"], "exp": now() + 300}]);
+        let token = key.sign(&with(claims(), "permissions", entry));
+        assert_eq!(verifier.verify(&token).await.is_ok(), admitted, "{form}");
+    }
+}
