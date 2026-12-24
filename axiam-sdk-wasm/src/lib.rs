@@ -1,5 +1,20 @@
 //! `axiam-sdk-wasm` — the AXIAM Rust SDK, in a browser.
 //!
+//! # Known issue: sign-in and session renewal do not work in a browser
+//!
+//! In this version the SDK looks for the session cookie, which browsers hide
+//! from page code. Use the TypeScript SDK (`axiam-sdk` on npm) for browser
+//! applications until this is fixed
+//! ([#180](https://github.com/ilpanich/axiam-rust-sdk/issues/180)).
+//!
+//! * `login`, `loginOpaque` and `verifyMfa` reject even when the server
+//!   accepted the sign-in; the browser then holds the session cookies. `login`
+//!   and `loginOpaque` still return the `mfaRequired` result.
+//! * `refresh` rejects without sending a request.
+//! * `logout` rejects without sending a request, so the session is not ended.
+//! * `checkAccess`, `can` and `batchCheck` send no `X-CSRF-Token` header, which
+//!   the AXIAM server requires on a request authenticated by cookie.
+//!
 //! # What this is
 //!
 //! A `wasm-bindgen` façade over [`axiam_sdk`]. It holds no protocol logic: every
