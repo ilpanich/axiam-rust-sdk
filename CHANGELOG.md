@@ -52,6 +52,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   counts as success.
 - **`check_access`, `can` and `batch_check` now refresh on a `401`** and are sent once more
   (contract section 9 rule 1).
+- **Management manifests refuse two resources of one name under one parent**, on the server (where
+  `plan` took the first) and in the manifest.
 
 ### Security
 

@@ -389,6 +389,19 @@ pub(crate) fn validate(manifest: &ManagementManifest) -> Result<(), AxiamError> 
     );
     // §27.6.1 item 4: two specs of one kind with one natural name describe one
     // object twice, and each would remove what the other lists.
+    // A resource's natural name is its name within its parent (§27.6 rule 2).
+    let mut placed: HashMap<(Option<&str>, &str), &str> = HashMap::new();
+    for resource in &manifest.resources {
+        let identity = (resource.parent.as_deref(), resource.name.as_str());
+        if let Some(first) = placed.insert(identity, &resource.key)
+            && first != resource.key
+        {
+            problems.push(format!(
+                "resource name {:?} is declared twice under one parent, by keys {first:?} and {:?}",
+                resource.name, resource.key
+            ));
+        }
+    }
     duplicate_names(
         "user username",
         manifest.users.iter().map(|u| (&u.username, &u.key)),

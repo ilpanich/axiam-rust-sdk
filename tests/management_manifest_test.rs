@@ -809,3 +809,67 @@ async fn an_existing_user_is_not_given_the_initial_password() {
         .count();
     assert_eq!(writes, 0);
 }
+
+/// §27.6 rule 2: the identity is the name within a parent. Two server
+/// resources of that identity cannot be told apart, so `plan` picks neither.
+#[tokio::test]
+async fn two_server_resources_of_one_name_under_one_parent_are_refused() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/resources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                resource_json("55555555-5555-4555-8555-555555555555", "docs", None),
+                resource_json("66666666-6666-4666-8666-666666666666", "docs", None),
+            ],
+            "total": 2, "offset": 0, "limit": 200,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "^/api/v1/resources/[^/]+/scopes$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    mount_empty_reads(&server).await;
+
+    let manifest =
+        ManagementManifest::new().with_resource(ResourceSpec::new("docs", "docs", "collection"));
+
+    let err = client
+        .manifest()
+        .plan(&manifest)
+        .await
+        .expect_err("plan cannot tell which resource is meant");
+    assert!(err.to_string().contains("2 resources"), "{err}");
+}
+
+#[tokio::test]
+async fn two_declarations_of_one_name_under_one_parent_are_refused() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    mount_empty_reads(&server).await;
+
+    let twice = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("x", "docs", "collection"))
+        .with_resource(ResourceSpec::new("y", "docs", "collection"));
+    let err = client
+        .manifest()
+        .plan(&twice)
+        .await
+        .expect_err("two statements about one resource");
+    assert!(err.to_string().contains("declared twice"), "{err}");
+
+    let apart = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("a", "a", "collection"))
+        .with_resource(ResourceSpec::new("x", "docs", "collection"))
+        .with_resource(ResourceSpec::new("y", "docs", "collection").under("a"));
+    client
+        .manifest()
+        .plan(&apart)
+        .await
+        .expect("one name under two parents is two resources");
+}

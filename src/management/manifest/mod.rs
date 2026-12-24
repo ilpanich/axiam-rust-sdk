@@ -531,14 +531,25 @@ impl<'c> Manifest<'c> {
             // matching it against a root of the same name would be wrong.
             let parent_pending = matches!(parent_id, Some(None));
             let parent_id = parent_id.flatten();
-            let existing = if parent_pending {
-                None
-            } else {
-                snapshot
-                    .resources
-                    .iter()
-                    .find(|r| r.name == spec.name && r.parent_id == parent_id)
-            };
+            let mut matches = snapshot
+                .resources
+                .iter()
+                .filter(|r| !parent_pending && r.name == spec.name && r.parent_id == parent_id);
+            let existing = matches.next();
+            // §27.6 rule 2: that identity must name one resource.
+            let others = matches.count();
+            if others > 0 {
+                return Err(AxiamError::network(format!(
+                    "manifest resource {:?} names {:?} {}, and the server holds {} resources of \
+                     that name there; plan cannot tell which one it declares",
+                    spec.key,
+                    spec.name,
+                    spec.parent
+                        .as_ref()
+                        .map_or_else(|| "with no parent".to_string(), |p| format!("under {p:?}")),
+                    others + 1
+                )));
+            }
             match existing {
                 Some(found) => {
                     resolved.resources.insert(spec.key.clone(), found.id);
