@@ -44,6 +44,11 @@ pub(crate) struct TokenState {
     pub(crate) gate: Arc<SessionGate>,
     /// How many times a session was ended by `logout`, `close` or `clear`.
     ends: u64,
+    /// Sign-ins started, and the start number of the last one adopted.
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    started: u64,
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    adopted: u64,
 }
 
 /// One session's refresh: who holds the wire, and how the last call ended.
@@ -65,11 +70,30 @@ struct Outcome {
 }
 
 impl TokenState {
-    /// See [`TokenManager::ends`].
+    /// How many times a session was ended: a sign-in that started before an end
+    /// must not sign anybody in after it (§9 rule 10).
     // Only the REST sign-in and logout paths use it.
     #[cfg_attr(not(feature = "rest"), allow(dead_code))]
     pub(crate) fn ends(&self) -> u64 {
         self.ends
+    }
+
+    /// The number of a sign-in that starts now.
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    pub(crate) fn start_sign_in(&mut self) -> u64 {
+        self.started += 1;
+        self.started
+    }
+
+    /// Mark sign-in number `start` as adopted, unless one started after it
+    /// already was (§9 rule 10).
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    pub(crate) fn adopt_sign_in(&mut self, start: u64) -> bool {
+        if start < self.adopted {
+            return false;
+        }
+        self.adopted = start;
+        true
     }
 }
 
@@ -181,14 +205,6 @@ impl TokenManager {
     /// A receiver that observes later session changes.
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.epoch.subscribe()
-    }
-
-    /// How many times a session was ended: a sign-in that started before an end
-    /// must not sign anybody in after it (§9 rule 10).
-    // Only the REST sign-in and logout paths use it.
-    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
-    pub(crate) fn ends(&self) -> u64 {
-        self.lock().ends
     }
 
     /// Replace the session held in `state` by an empty one, with its own gate.

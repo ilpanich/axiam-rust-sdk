@@ -1184,6 +1184,48 @@ async fn row_17_an_unusable_refresh_answer_is_not_a_refusal() {
 }
 
 // ---------------------------------------------------------------------------
+// Sign-ins are ordered by when they were started
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_earlier_sign_in_that_completes_last_is_not_adopted() {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+    let (a, b) = (Session::new("a"), Session::new("b"));
+
+    let first = sign_in(&client);
+    let first_held = server.next(LOGIN).await;
+    let second = sign_in(&client);
+    server.next(LOGIN).await.reply(b.login());
+    second.await.expect("join").expect("the later sign-in");
+
+    first_held.reply(a.login());
+    assert_auth(first.await.expect("join"), "the overtaken sign-in");
+
+    let reading = check(&client);
+    let request = server.next(CHECK).await;
+    assert!(request.cookie.contains(&b.access), "{}", request.cookie);
+    assert!(!request.cookie.contains(&a.access), "{}", request.cookie);
+    request.reply(allowed());
+    reading.await.expect("join").expect("check");
+}
+
+#[tokio::test]
+async fn a_later_sign_in_that_fails_does_not_stop_an_earlier_one() {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+
+    let first = sign_in(&client);
+    let first_held = server.next(LOGIN).await;
+    let second = sign_in(&client);
+    server.next(LOGIN).await.reply(Reply::new(401));
+    assert!(second.await.expect("join").is_err());
+
+    first_held.reply(Session::new("a").login());
+    first.await.expect("join").expect("the earlier sign-in");
+}
+
+// ---------------------------------------------------------------------------
 // 18: a waiting §16 retry
 // ---------------------------------------------------------------------------
 

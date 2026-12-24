@@ -985,6 +985,7 @@ pub(crate) struct AxiamClientInner {
 /// A sign-in on the wire.
 pub(crate) struct SignIn {
     ends: u64,
+    start: u64,
     pub(crate) jar: CookieJar,
 }
 
@@ -1356,18 +1357,27 @@ impl AxiamClient {
     /// Start a sign-in: its answer is kept apart until [`Self::adopt`].
     pub(crate) fn sign_in(&self) -> Result<SignIn, AxiamError> {
         self.ensure_open()?;
+        let mut state = self.inner.token_manager.lock();
         Ok(SignIn {
-            ends: self.inner.token_manager.ends(),
+            ends: state.ends(),
+            start: state.start_sign_in(),
             jar: CookieJar::new(),
         })
     }
 
     /// Make `session` this client's session, in one step (§9 rule 10). Refused
-    /// when `logout` or `close` ran since the sign-in started.
+    /// when `logout` or `close` ran since the sign-in started, or when a sign-in
+    /// started after it has been adopted.
     pub(crate) fn adopt(&self, sign_in: SignIn, session: NewSession) -> Result<(), AxiamError> {
         let manager = &self.inner.token_manager;
         let mut state = manager.lock();
         self.still_wanted(&state, &sign_in)?;
+        if !state.adopt_sign_in(sign_in.start) {
+            return Err(AxiamError::auth(
+                "a sign-in started after this one has already signed this client in; this one \
+                 was not adopted",
+            ));
+        }
         manager.replace(&mut state);
         state.access = Some(session.access);
         state.refresh = sign_in

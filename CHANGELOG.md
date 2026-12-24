@@ -41,7 +41,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   its refresh get `AxiamError::Auth` and their requests are not replayed; a request's late `401` or
   retry, an auto-paged listing, a manifest `plan` or `apply` and a `device_login` or `ciba_await`
   poll stop with the same error. A sign-in that fails changes nothing. A login that `logout` or
-  `close` overtook returns an error and signs nobody in. `TokenManager::set_tokens` and `clear`
+  `close` overtook returns an error and signs nobody in. A login that completes after a later-started
+  one has signed the client in returns an `AxiamError::Auth` too (before, the last to finish won). `TokenManager::set_tokens` and `clear`
   end a session in the same way, and `set_tokens` replaces the whole session: a refresh token not
   passed to it is gone.
 - **`TokenManager::clear` waits for a refresh on the wire**, at most 30 seconds, so that the

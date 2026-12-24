@@ -311,15 +311,18 @@ A request, retry, auto-paged listing, manifest operation or device or CIBA polli
 the session it started under. After a sign-in, `logout()` or `close()` it sends nothing more and
 returns `AxiamError::Auth` (a closed client may answer with its own error), and the answer of an
 earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
-returns an error and signs nobody in. A REST call answered `401`, `check_access` included, refreshes
+returns an error and signs nobody in. Sign-ins are ordered by when they were started: one that
+completes after a later-started one has signed the client in returns `AxiamError::Auth` and is not
+adopted, while a later one that fails does not stop an earlier one. A REST call answered `401`, `check_access` included, refreshes
 once and is sent again.
 
 **`logout()` ends the local session whatever the server answers** (§9 rule 9): tokens, cookies and
 CSRF token are dropped at once, and until the next sign-in an authenticated call fails without a
 request. It then waits for a REST refresh already on the wire (bounded by the request timeout) and
 signs out what that rotated. When the access token is gone or the server answers `401`, it refreshes
-once for itself and sends the logout; a refresh refused with `401` counts as logged out. Any other
-refusal or failure is returned as the error. In a browser the `httpOnly` cookies belong to the
+once for itself and sends the logout; a refresh refused with `401` counts as logged out. If a
+refresh already on the wire fails otherwise, the logout is still sent once with the access token
+held. Any other refusal or failure is returned as the error. In a browser the `httpOnly` cookies belong to the
 browser; only the server's answer expires them.
 
 ### Telemetry hooks (§19)
