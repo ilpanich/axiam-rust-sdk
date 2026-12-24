@@ -773,6 +773,9 @@ impl AxiamClient {
 
     /// `POST /api/v1/auth/logout` (CONTRACT.md §1).
     ///
+    /// With the credential of [`Self::authenticate_device`] there is no session
+    /// to end: it is discarded, nothing is sent and the call succeeds.
+    ///
     /// The session is this client's no longer from the moment this is called:
     /// its token state, cookies and CSRF value are taken away before anything
     /// is sent, and until the next sign-in an authenticated call fails with
@@ -810,11 +813,15 @@ impl AxiamClient {
             // A client that held no session keeps whatever else it
             // authenticates with.
             self.set_logged_out(true);
+            // §6.1 rule 11: a device token names no session, and the server
+            // refuses it here. Discarding it is all there is to do.
+            if bearer {
+                return Ok(());
+            }
             Ending {
                 access,
                 jar,
                 csrf,
-                bearer,
                 gate: detached.gate,
                 seen,
                 wires,
@@ -843,8 +850,7 @@ impl AxiamClient {
                 };
             }
         }
-        if !ending.bearer
-            && ending.jar.access_token(self.base_url()).is_none()
+        if ending.jar.access_token(self.base_url()).is_none()
             && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
             && let Some(ids) = ending.ids
         {
@@ -857,7 +863,6 @@ impl AxiamClient {
         let mut response = self.send_logout(&ending).await?;
         if response.status().as_u16() == 401
             && !refreshed
-            && !ending.bearer
             && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
             && let Some(ids) = ending.ids
         {
@@ -899,13 +904,6 @@ impl AxiamClient {
             .post(self.url(LOGOUT_PATH))
             .tenant_headers_of(self)
             .json(&LogoutRequestBody { session_id });
-        // CONTRACT 1.52 N4.3 (C-12): present the held device credential and
-        // withhold a stale cookie.
-        if ending.bearer {
-            request = request
-                .header(reqwest::header::COOKIE, "")
-                .bearer_auth(access.expose());
-        }
         if let Some(csrf) = ending
             .jar
             .csrf_token(self.base_url())
@@ -1085,7 +1083,6 @@ struct Ending {
     access: Sensitive<String>,
     jar: CookieJar,
     csrf: Option<String>,
-    bearer: bool,
     gate: std::sync::Arc<SessionGate>,
     /// Refresh calls settled before the logout.
     seen: u64,

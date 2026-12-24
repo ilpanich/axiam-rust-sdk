@@ -469,10 +469,10 @@ async fn webauthn_post_presents_the_device_credential_and_withholds_the_cookie()
     );
 }
 
-/// `logout()` itself must not leak the prior session's cookie once a device
-/// credential has been adopted.
+/// A device-certificate token names no session and `POST /auth/logout` refuses
+/// it: `logout()` discards the credential, sends nothing and succeeds.
 #[tokio::test]
-async fn logout_presents_the_device_credential_and_withholds_the_cookie() {
+async fn logout_with_a_device_credential_sends_nothing() {
     let server = MockServer::start().await;
     let _ = logged_in_client_as(
         &server,
@@ -481,7 +481,7 @@ async fn logout_presents_the_device_credential_and_withholds_the_cookie() {
     .await;
     let token = device_token();
     mount_device_login(&server, &token).await;
-    mount(&server, "POST", "/api/v1/auth/logout", 204, "").await;
+    mount(&server, "POST", "/api/v1/auth/logout", 401, "{}").await;
 
     let client = device_client(&server.uri());
     client
@@ -491,16 +491,8 @@ async fn logout_presents_the_device_credential_and_withholds_the_cookie() {
     client.authenticate_device().await.expect("device login");
     client.logout().await.expect("logout");
 
-    let sent = &requests_to(&server, "/api/v1/auth/logout").await[0];
-    let cookies = header(sent, "cookie").unwrap_or("");
-    assert!(
-        !cookies.contains("axiam_access"),
-        "the previous session's cookie must be withheld: {cookies:?}"
-    );
-    assert_eq!(
-        header(sent, "authorization"),
-        Some(format!("Bearer {token}").as_str())
-    );
+    assert!(requests_to(&server, "/api/v1/auth/logout").await.is_empty());
+    assert!(client.refresh().await.is_err(), "nothing is held");
 }
 
 // ---------------------------------------------------------------------------
@@ -577,7 +569,6 @@ async fn logout_after_a_device_login_releases_the_device_credential() {
     let server = MockServer::start().await;
     mount_jwks(&server).await;
     mount_device_login(&server, &device_token()).await;
-    mount(&server, "POST", "/api/v1/auth/logout", 204, "").await;
     mount(
         &server,
         "GET",
@@ -590,6 +581,7 @@ async fn logout_after_a_device_login_releases_the_device_credential() {
     let client = device_client(&server.uri());
     client.authenticate_device().await.expect("device login");
     client.logout().await.expect("logout");
+    assert!(requests_to(&server, "/api/v1/auth/logout").await.is_empty());
 
     // No credential of any kind survives `logout()`: neither the device
     // bearer nor a cookie session, so the management gate refuses

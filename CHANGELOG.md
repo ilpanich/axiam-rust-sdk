@@ -41,6 +41,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   returned as the error. A `GET` still follows one within the origin of the base URL.
 - **A request that carries `current_password` or a single-use proof is no longer refreshed and sent
   again after a `401`**: the `401` is returned, and the wrong password is counted once.
+- **`logout` with the `authenticate_device` credential sends nothing and succeeds**; before, the
+  server answered `401` and `logout` returned it.
 - **A sign-in, `logout` or `close` ends what the earlier session had under way.** Callers waiting on
   its refresh get `AxiamError::Auth` and their requests are not replayed; a request's late `401` or
   retry, an auto-paged listing, a manifest `plan` or `apply` and a `device_login` or `ciba_await`
