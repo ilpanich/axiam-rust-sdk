@@ -17,7 +17,7 @@
 //! did not fetch from the configured JWKS: no `jwk` or `x5c` header member is
 //! honoured (§32.9).
 
-use crate::time::Duration;
+use crate::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -32,7 +32,7 @@ use serde_json::{Map, Value};
 use crate::client::{AxiamClient, OmitBrowserCredentials};
 use crate::error::{AxiamError, SetFailureReason};
 use crate::sensitive::Sensitive;
-use crate::token::jwks::JwksVerifier;
+use crate::token::jwks::{JwksVerifier, time_claim};
 
 /// The replay window's floor and default: seven days, the transmitter's buffer
 /// retention (§32.6). A window shorter than that would forget a `jti` the
@@ -115,7 +115,7 @@ pub type ReplayStoreError = Box<dyn std::error::Error + Send + Sync>;
 /// unchanged, unless it is a SET refusal; any other error is wrapped in
 /// [`AxiamError::Network`] (§2, contract 1.60).
 pub trait ReplayStore: Send + Sync {
-    /// Record `jti` for `window` and return `Ok(true)`, or return `Ok(false)`
+    /// Record `jti` for `window` (the replay window plus ten minutes) and return `Ok(true)`, or return `Ok(false)`
     /// without recording when it is already held, or `Err` when the store
     /// cannot answer (nothing is recorded then). Must be atomic: two
     /// concurrent calls with one `jti` must not both see `Ok(true)`.
@@ -126,27 +126,64 @@ pub trait ReplayStore: Send + Sync {
     fn check_and_record(&self, jti: &str, window: Duration) -> Result<bool, ReplayStoreError>;
 }
 
-/// The in-memory [`ReplayStore`]: one process, lost on restart.
+/// How far ahead of the receiver's clock a SET's `iat` may be (§32.7 step 8).
+const MAX_IAT_AHEAD_SECS: i64 = 300;
+
+/// How much longer than the replay window a `jti` is remembered (§32.7 step 9):
+/// its record is still there when `iat` alone starts to refuse the SET.
+const RECORD_MARGIN: Duration = Duration::from_secs(2 * MAX_IAT_AHEAD_SECS as u64);
+
+/// A wall clock; [`SystemTime::now`] unless a test injects another.
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(Arc::new(SystemTime::now))
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
+}
+
+/// The in-memory [`ReplayStore`]: one process, lost on restart and shared with
+/// no other instance, so a captured SET can be accepted once more after a
+/// restart or by another instance. A receiver that acts on `session-revoked` or
+/// `credential-change` should supply a store that persists and is shared.
 ///
-/// Bounded in time, **unbounded in count**: every accepted `jti` is kept for
-/// the replay window (seven days by default) and dropped once it expires, with
-/// no cap on how many are held meanwhile (§34.2 P4 permits this). A receiver
-/// that expects a high event rate, or runs several instances, supplies its own
-/// store.
+/// Bounded in time, **unbounded in count**: every accepted `jti` is kept for as
+/// long as it is asked to (the replay window, seven days by default, plus ten
+/// minutes) and dropped once that expires, with no cap on how many are held
+/// meanwhile (§34.2 P4 permits this).
 #[derive(Debug, Default)]
 pub struct MemoryReplayStore {
-    seen: Mutex<HashMap<String, crate::time::Instant>>,
+    /// `jti` to expiry; `None` for one beyond the end of the clock.
+    seen: Mutex<HashMap<String, Option<SystemTime>>>,
+    clock: Clock,
+}
+
+impl MemoryReplayStore {
+    /// A store that reads the time from `clock` instead of [`SystemTime::now`].
+    pub fn with_clock(clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        Self {
+            seen: Mutex::default(),
+            clock: Clock(Arc::new(clock)),
+        }
+    }
 }
 
 impl ReplayStore for MemoryReplayStore {
     fn check_and_record(&self, jti: &str, window: Duration) -> Result<bool, ReplayStoreError> {
-        let now = crate::time::Instant::now();
+        let now = (self.clock.0)();
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.retain(|_, expires| *expires > now);
+        seen.retain(|_, expires| expires.is_none_or(|expires| expires > now));
         if seen.contains_key(jti) {
             return Ok(false);
         }
-        seen.insert(jti.to_string(), now + window);
+        seen.insert(jti.to_string(), now.checked_add(window));
         Ok(true)
     }
 }
@@ -163,7 +200,8 @@ pub struct SsfReceiverConfig {
     pub keys: SsfKeySource,
     /// The bearer for [`SsfReceiver::poll`]; `None` for a push-only receiver.
     pub access_token_provider: Option<AccessTokenProvider>,
-    /// How long a `jti` is remembered. At least [`MIN_REPLAY_WINDOW`].
+    /// How old a SET's `iat` may be, and so how long a `jti` is remembered
+    /// (plus ten minutes). At least [`MIN_REPLAY_WINDOW`].
     pub replay_window: Duration,
     /// Where accepted `jti`s are kept; `None` uses a [`MemoryReplayStore`].
     pub replay_store: Option<Arc<dyn ReplayStore>>,
@@ -304,7 +342,10 @@ pub struct SsfReceiver {
     verifier: tokio::sync::OnceCell<JwksVerifier>,
     token_provider: Option<AccessTokenProvider>,
     replay_window: Duration,
-    replay_store: Arc<dyn ReplayStore>,
+    /// `None` uses `memory`.
+    replay_store: Option<Arc<dyn ReplayStore>>,
+    memory: MemoryReplayStore,
+    clock: Clock,
     /// When the SSF configuration fetch last failed: like a failed JWKS fill,
     /// it counts toward the once-a-minute limit (§34.2 P6).
     discovery_failed_at: Mutex<Option<crate::time::Instant>>,
@@ -379,11 +420,21 @@ impl SsfReceiver {
             verifier: tokio::sync::OnceCell::new(),
             token_provider: config.access_token_provider,
             replay_window: config.replay_window,
-            replay_store: config
-                .replay_store
-                .unwrap_or_else(|| Arc::new(MemoryReplayStore::default())),
+            replay_store: config.replay_store,
+            memory: MemoryReplayStore::default(),
+            clock: Clock::default(),
             discovery_failed_at: Mutex::new(None),
         })
+    }
+
+    /// Read the wall clock from `clock` instead of [`SystemTime::now`], for
+    /// the `iat` bounds and the default [`MemoryReplayStore`]. For tests: a
+    /// receiver needs a synchronized clock.
+    pub fn with_clock(mut self, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        let clock = Clock(Arc::new(clock));
+        self.memory.clock = clock.clone();
+        self.clock = clock;
+        self
     }
 
     async fn verifier(&self) -> Result<&JwksVerifier, AxiamError> {
@@ -472,7 +523,9 @@ impl SsfReceiver {
     /// 7. `aud` equal to, or an array containing, the audience
     ///    \[`invalid_audience`\];
     /// 8. no `exp`, no `sub`; `jti`, `iat`, `sub_id` present; exactly one
-    ///    `events` member \[`invalid_request`\];
+    ///    `events` member; `iat` no older than the replay window and at most
+    ///    300 s ahead of this receiver's wall clock, which therefore has to be
+    ///    synchronized \[`invalid_request`\];
     /// 9. a `jti` not seen within the replay window \[`replayed`\] — recorded
     ///    only once steps 1–8 passed.
     ///
@@ -494,10 +547,12 @@ impl SsfReceiver {
     fn record(&self, event: SecurityEvent) -> Result<SecurityEvent, AxiamError> {
         // A store that cannot answer gives no verdict (§34.2 P4): the SET is
         // neither refused nor accepted, and the error is no `replayed`.
-        match self
-            .replay_store
-            .check_and_record(&event.jti, self.replay_window)
-        {
+        let store: &dyn ReplayStore = match &self.replay_store {
+            Some(store) => store.as_ref(),
+            None => &self.memory,
+        };
+        let keep = self.replay_window.saturating_add(RECORD_MARGIN);
+        match store.check_and_record(&event.jti, keep) {
             Ok(true) => Ok(event),
             Ok(false) => Err(refuse(SetFailureReason::Replayed, "jti already seen")),
             Err(cause) => Err(store_failure(cause)),
@@ -573,10 +628,26 @@ impl SsfReceiver {
             .and_then(Value::as_str)
             .filter(|j| !j.is_empty())
             .ok_or_else(|| refuse(InvalidRequest, "no jti"))?;
+        // Range first, so that nothing below can overflow; a fraction is
+        // rounded up, as everywhere (§10.1, "Time claims").
         let iat = claims
             .get("iat")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| refuse(InvalidRequest, "no numeric iat"))?;
+            .and_then(time_claim)
+            .ok_or_else(|| refuse(InvalidRequest, "iat is not a time"))?
+            .ceil() as i64;
+        // Wall-clock time; a clock before 1970 reads as 1970.
+        let now = (self.clock.0)()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        if now - iat > i64::try_from(self.replay_window.as_secs()).unwrap_or(i64::MAX) {
+            return Err(refuse(
+                InvalidRequest,
+                "iat is older than the replay window",
+            ));
+        }
+        if iat - now > MAX_IAT_AHEAD_SECS {
+            return Err(refuse(InvalidRequest, "iat is in the future"));
+        }
         let sub_id = claims
             .get("sub_id")
             .filter(|v| v.is_object())

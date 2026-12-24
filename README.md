@@ -2466,7 +2466,17 @@ not return.
 
 The replay store is pluggable (`SsfReceiverConfig::replay_store`). The default
 `MemoryReplayStore` is one process's memory, bounded in time — each `jti` is kept for the
-replay window — and **unbounded in count**: nothing caps how many it holds meanwhile.
+replay window plus ten minutes — and **unbounded in count**: nothing caps how many it holds
+meanwhile. It forgets everything when the process restarts and is not shared between
+instances, so a SET captured inside the window can be accepted once more after a restart, or
+by another instance. A receiver that acts on `session-revoked` or `credential-change` should
+use a store that persists and is shared.
+
+A SET's `iat` is bounded on both sides: no older than the replay window (seven days by
+default) and at most 300 seconds ahead. The receiver therefore **needs a synchronized
+clock**; with one more than 300 s slow it refuses every new event, and the transmitter drops
+what is refused. `SsfReceiver::with_clock` and `MemoryReplayStore::with_clock` inject a clock
+in tests.
 
 A store has three answers — seen, not seen, **cannot answer** — and
 `ReplayStore::check_and_record` returns `Result<bool, ReplayStoreError>` to give all three

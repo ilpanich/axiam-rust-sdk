@@ -77,9 +77,16 @@ impl Key {
     }
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
 fn claims() -> Value {
     json!({
-        "iss": ISSUER, "aud": AUDIENCE, "iat": 1_791_500_000,
+        "iss": ISSUER, "aud": AUDIENCE, "iat": now(),
         "jti": Uuid::new_v4().simple().to_string(), "txn": "t-1",
         "sub_id": {"format": "iss_sub", "iss": ISSUER, "sub": Uuid::new_v4()},
         "events": {event_types::SESSION_REVOKED: {"event_timestamp": 1_791_500_000}},
@@ -152,7 +159,7 @@ async fn a_set_signed_by_the_jwks_key_verifies_into_its_claims() {
         .await
         .expect("verifies");
     assert_eq!(event.jti, c["jti"]);
-    assert_eq!(event.iat, 1_791_500_000);
+    assert_eq!(Some(event.iat), c["iat"].as_i64());
     assert_eq!(event.iss, ISSUER);
     assert_eq!(event.aud, json!(AUDIENCE));
     assert_eq!(event.txn.as_deref(), Some("t-1"));
@@ -1073,4 +1080,63 @@ async fn the_jwks_and_discovery_fetches_carry_no_session_cookie() {
     for (route, had_cookie) in &seen[..seen.len() - 1] {
         assert!(!had_cookie, "{route}: no session cookie (§6.1 rule 11)");
     }
+}
+
+// Contract 1.75, CONTRACT.md §32.7 step 8: `iat` is bounded on both sides.
+#[tokio::test]
+async fn a_set_issued_outside_the_window_is_refused() {
+    let server = MockServer::start().await;
+    let key = Key::generate();
+    jwks(&server, vec![key.jwk()]).await;
+    let r = receiver(&server);
+    for iat in [now() - 30 * 86_400, now() + 3_600] {
+        let set = key.sign_set(&with(claims(), "iat", json!(iat)));
+        assert_eq!(reason(&r, &set).await, SetFailureReason::InvalidRequest);
+    }
+}
+
+#[tokio::test]
+async fn a_fractional_iat_is_a_time() {
+    let server = MockServer::start().await;
+    let key = Key::generate();
+    jwks(&server, vec![key.jwk()]).await;
+    let iat = now() - 10;
+    let set = key.sign_set(&with(claims(), "iat", json!(iat as f64 + 0.5)));
+    let event = receiver(&server).verify_set(&set).await.expect("valid");
+    assert_eq!(event.iat, iat + 1);
+}
+
+/// §32.7 steps 8 and 9 on an injected wall clock: the bounds on both sides, and
+/// a `jti` that is still recorded when `iat` alone starts to refuse the SET.
+#[tokio::test]
+async fn the_iat_bounds_follow_the_receivers_clock() {
+    let server = MockServer::start().await;
+    let key = Key::generate();
+    jwks(&server, vec![key.jwk()]).await;
+    let start = now();
+    let clock = Arc::new(Mutex::new(start));
+    let read = Arc::clone(&clock);
+    let r = receiver(&server).with_clock(move || {
+        std::time::UNIX_EPOCH + Duration::from_secs(*read.lock().unwrap() as u64)
+    });
+    let window = 7 * 86_400;
+    let sign = |iat: i64| key.sign_set(&with(claims(), "iat", json!(iat)));
+
+    let ahead = sign(start + 300);
+    r.verify_set(&ahead).await.expect("300 s ahead is allowed");
+    assert_eq!(
+        reason(&r, &sign(start + 301)).await,
+        SetFailureReason::InvalidRequest
+    );
+    r.verify_set(&sign(start - window))
+        .await
+        .expect("as old as the window");
+    assert_eq!(
+        reason(&r, &sign(start - window - 1)).await,
+        SetFailureReason::InvalidRequest
+    );
+
+    // The last second at which `iat` still admits the first SET.
+    *clock.lock().unwrap() = start + 300 + window;
+    assert_eq!(reason(&r, &ahead).await, SetFailureReason::Replayed);
 }

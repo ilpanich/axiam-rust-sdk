@@ -110,7 +110,7 @@ const MAX_TIME_CLAIM: i64 = 253_402_300_799;
 
 /// The seconds of a time claim: a finite number in `0..=MAX_TIME_CLAIM`,
 /// fractions included (RFC 7519 §2), `None` for anything else.
-fn time_claim(value: &serde_json::Value) -> Option<f64> {
+pub(crate) fn time_claim(value: &serde_json::Value) -> Option<f64> {
     value
         .as_f64()
         .filter(|seconds| (0.0..=MAX_TIME_CLAIM as f64).contains(seconds))
