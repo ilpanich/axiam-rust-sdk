@@ -42,7 +42,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   ID and logout tokens). `exp`, `nbf` and `iat` must be a finite number from 0 to 253402300799;
   fractions are accepted and rounded so that a token never lives longer. A huge `iat` in a logout
   token no longer panics.
-- Cancelling the caller that started a session refresh no longer cancels it for the others.
+- Cancelling the caller that started a session refresh no longer cancels it for the others. This now also
+  covers the gRPC `validate_token` and `introspect_token` calls.
 - An SSF SET's age is bounded on both sides (H-116).
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or

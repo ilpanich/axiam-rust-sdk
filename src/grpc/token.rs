@@ -44,7 +44,7 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
-use crate::grpc::client::{RefreshFn, status_to_axiam_error};
+use crate::grpc::client::{RefreshFn, refresh_and_retry, status_to_axiam_error};
 use crate::grpc::r#gen::token_service_client::TokenServiceClient;
 use crate::grpc::r#gen::{
     CnfClaim as WireCnfClaim, IntrospectTokenRequest,
@@ -424,26 +424,10 @@ impl TokenGrpcClient {
         match attempt().await {
             Ok(response) => Ok(response.into_inner()),
             Err(status) if status.code() == Code::Unauthenticated => {
-                // CONTRACT 1.52 N4.5 (C-12): see
-                // `AuthzGrpcClient::refresh_and_retry` — a credential with no
-                // refresh token is never refreshed, and surfaces the
-                // server's own message rather than the guard's.
-                if !self.token_manager.has_refresh_token().await {
-                    return Err(status_to_axiam_error(status));
-                }
-                let observed = self
-                    .token_manager
-                    .cached_access_token()
-                    .map(|t| t.expose().clone())
-                    .unwrap_or_default();
-                let refresh_fn = Arc::clone(&self.refresh_fn);
-                self.token_manager
-                    .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
-                    .await?;
-                attempt()
-                    .await
-                    .map(tonic::Response::into_inner)
-                    .map_err(status_to_axiam_error)
+                // The shared §9 path: the refresh runs in its own task, so a
+                // cancelled caller does not take the rotated token with it.
+                let retried = || async { attempt().await.map(tonic::Response::into_inner) };
+                refresh_and_retry(&self.token_manager, &self.refresh_fn, status, retried).await
             }
             Err(status) => Err(status_to_axiam_error(status)),
         }
