@@ -34,7 +34,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use oidc_support::{
     CLIENT_ID, ISSUER, REDIRECT_URI, build_client, build_mtls_client, discovery_document,
-    discovery_document_with_aliases, mtls_endpoint_aliases, token_response,
+    discovery_document_with_aliases, mount_exchange_keys, mtls_endpoint_aliases, token_response,
 };
 
 const CODE_VERIFIER: &str = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
@@ -53,8 +53,9 @@ async fn mount_discovery(server: &MockServer, body: serde_json::Value) {
 /// choosing the wrong one is a *recorded* call rather than a 404 — the
 /// assertion then names the host that was used.
 async fn mount_oauth2_endpoints(server: &MockServer) {
+    let tokens = mount_exchange_keys(server, "the-request-nonce").await;
     let bodies = [
-        ("/oauth2/token", token_response(json!({}))),
+        ("/oauth2/token", tokens),
         ("/oauth2/introspect", json!({ "active": true })),
         ("/oauth2/revoke", json!({})),
         (
@@ -919,6 +920,24 @@ async fn vector_a_with_a_certificate_every_aliased_call_uses_its_alias() {
     for server in [&conventional, &mtls] {
         mount_oauth2_endpoints(server).await;
         mount_bc_authorize(server).await;
+        // This vector names its own issuer.
+        let id_token = oidc_support::sign_id_token(
+            &oidc_support::generate_signing_key("exchange-key"),
+            oidc_support::IdTokenOptions {
+                issuer: Some("https://iam.example.test"),
+                nonce: Some(Some("the-request-nonce")),
+                ..Default::default()
+            },
+        );
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_response(json!({ "id_token": id_token }))),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
     }
     let client = build_mtls_client(&conventional.uri(), true);
 

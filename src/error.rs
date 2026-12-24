@@ -576,8 +576,9 @@ impl fmt::Display for OAuthProtocolError {
 
 impl StdError for OAuthProtocolError {}
 
-/// The seven stable reason codes CONTRACT.md §12.3 rule 3 defines for
-/// ID-token validation failures ([§12.4](crate) checklist), one per rule.
+/// The stable reason codes for ID-token validation failures
+/// ([§12.4](crate) checklist): one per rule of CONTRACT.md §12.3 rule 3, and
+/// one for an `id_token` that is not there at all.
 /// Surfaced via [`AxiamError::id_token_failure_reason`]. `Display` renders
 /// the exact wire spelling the contract fixes (e.g. `invalid_alg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -603,6 +604,9 @@ pub enum IdTokenFailureReason {
     /// The `nonce` claim was absent, non-string, or did not match the
     /// request nonce (§12.4 rule 6).
     NonceMismatch,
+    /// A code exchange, which expects a nonce, was answered without an
+    /// `id_token`.
+    IdTokenMissing,
 }
 
 impl IdTokenFailureReason {
@@ -617,6 +621,7 @@ impl IdTokenFailureReason {
             IdTokenFailureReason::InvalidAudience => "invalid_audience",
             IdTokenFailureReason::TokenExpired => "token_expired",
             IdTokenFailureReason::NonceMismatch => "nonce_mismatch",
+            IdTokenFailureReason::IdTokenMissing => "id_token_missing",
         }
     }
 }

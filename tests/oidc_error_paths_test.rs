@@ -462,16 +462,11 @@ async fn a_pre_fetched_configuration_skips_discovery_for_every_operation() {
         })
         .mount(&mock_server)
         .await;
-    let key = oidc_support::generate_signing_key("prefetched-key");
-    Mock::given(method("GET"))
-        .and(path("/oauth2/jwks"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(oidc_support::jwks_body(&[&key])))
-        .mount(&mock_server)
-        .await;
+    let tokens = oidc_support::mount_exchange_keys(&mock_server, "test-nonce").await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
         .respond_with(move |_req: &Request| {
-            ResponseTemplate::new(200).set_body_json(oidc_support::token_response(json!({})))
+            ResponseTemplate::new(200).set_body_json(tokens.clone())
         })
         .mount(&mock_server)
         .await;

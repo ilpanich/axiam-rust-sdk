@@ -62,6 +62,9 @@ Read these before upgrading; several calls that used to succeed now fail.
   refusal: `logout` reports it.
 - **`check_access`, `can` and `batch_check` now refresh on a `401`** and are sent once more
   (contract section 9 rule 1).
+- **`oidc_exchange` refuses a token response without an `id_token`** with `AxiamError::Auth`
+  (reason `id_token_missing`), and returns none of its other tokens. `IdTokenFailureReason` has the
+  new variant `IdTokenMissing`: an exhaustive `match` on it needs that arm.
 - **Management manifests refuse two resources of one name under one parent**, on the server (where
   `plan` took the first) and in the manifest.
 
@@ -77,6 +80,8 @@ Read these before upgrading; several calls that used to succeed now fail.
 - `logout` no longer returns `Ok` without a request when a concurrent refresh stopped before it was
   sent, and no longer gives up on the sign-out when a running refresh fails with a server or network
   error.
+- A code exchange answered without an `id_token` is refused. It used to succeed with no nonce,
+  signature or audience checked.
 - A route guard must state its audience, and refuses a UMA permission token unless opted in (H-059).
 - A JWK is used only if it is an Ed25519 key whose `alg` is absent or `EdDSA` (CA-07).
 - An empty AMQP signing key is refused. A token without a non-empty string `sub` is refused (access,

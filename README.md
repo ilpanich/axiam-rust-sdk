@@ -670,7 +670,7 @@ let request = client.oidc_begin(&configuration, OidcBeginParams::new("https://ap
 |-----------|--------------|
 | `oidc_discover` | `GET /.well-known/openid-configuration`, cached per origin (≥5 min TTL) with single-flight de-duplication |
 | `oidc_begin` | Pure, local PKCE (S256-only) + `state`/`nonce` generation and authorization-URL construction — **no network I/O** |
-| `oidc_exchange` | `grant_type=authorization_code` — exchanges a code for an [`oidc::OidcTokenSet`], validating any `id_token` against the full §12.4 checklist before returning it |
+| `oidc_exchange` | `grant_type=authorization_code` — exchanges a code for an [`oidc::OidcTokenSet`], validating the `id_token` against the full §12.4 checklist before returning it; an answer without one is refused (`id_token_missing`) |
 | `oidc_refresh` | `grant_type=refresh_token`, under a §9-conformant single-flight guard dedicated to the OAuth2 token namespace (§9 rule 5): a burst of N concurrent callers makes **exactly one** wire call and every caller receives *that* call's outcome (§9 rule 2). Distinct from and never merged with the §1 `refresh()` cookie-session path |
 | `login_client_credentials` | `grant_type=client_credentials` — service-account machine-to-machine login |
 | `introspect` | `POST /oauth2/introspect` (RFC 7662) — requires a confidential client |

@@ -826,6 +826,8 @@ impl AxiamClient {
     /// If **any** §12.4 rule fails, the whole token set is discarded and
     /// the matching `AxiamError` reason code is raised — the access and
     /// refresh tokens from the same response are never returned (rule 7).
+    /// An answer with no `id_token` at all is refused the same way
+    /// ([`IdTokenFailureReason::IdTokenMissing`](crate::IdTokenFailureReason::IdTokenMissing)).
     pub async fn oidc_exchange(
         &self,
         params: OidcExchangeParams,
@@ -850,6 +852,14 @@ impl AxiamClient {
         };
 
         let wire = self.post_token(&configuration, &form, tenant_id).await?;
+        // A nonce is expected here, so an answer without an `id_token` would
+        // skip every check that binds it to this request.
+        if wire.id_token.is_none() {
+            return Err(AxiamError::id_token_invalid(
+                crate::IdTokenFailureReason::IdTokenMissing,
+                "the token response has no id_token",
+            ));
+        }
         self.to_token_set(wire, &configuration, Some(&params.nonce))
             .await
     }
