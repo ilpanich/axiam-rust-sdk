@@ -694,11 +694,16 @@ async fn revoke_surfaces_a_transport_failure_as_network_error() {
 }
 
 #[tokio::test]
-async fn revoke_requires_a_client_secret() {
+async fn a_public_client_revokes_with_its_client_id_alone() {
     let mock_server = MockServer::start().await;
     mount_discovery(&mock_server).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock_server)
+        .await;
     let client = oidc_support::build_client(&mock_server.uri(), false);
-    let err = client
+    client
         .revoke(RevokeParams {
             token: Sensitive::new("t".into()),
             token_type_hint: None,
@@ -706,6 +711,15 @@ async fn revoke_requires_a_client_secret() {
             configuration: None,
         })
         .await
-        .expect_err("public client cannot revoke");
-    assert!(err.to_string().contains("confidential-client credentials"));
+        .expect("a public client can revoke");
+    let requests = mock_server.received_requests().await.unwrap_or_default();
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth2/revoke")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let body = String::from_utf8_lossy(&sent[0].body);
+    assert!(body.contains("client_id="), "{body}");
+    assert!(!body.contains("client_secret"), "{body}");
+    assert!(sent[0].headers.get("authorization").is_none());
 }

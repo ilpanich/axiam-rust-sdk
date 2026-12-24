@@ -49,7 +49,8 @@ struct TokenRequestForm<'a> {
 struct IntrospectOrRevokeForm<'a> {
     token: &'a str,
     client_id: &'a str,
-    client_secret: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     token_type_hint: Option<&'a str>,
 }
@@ -238,7 +239,8 @@ pub struct IntrospectParams {
     pub configuration: Option<OidcConfiguration>,
 }
 
-/// Arguments to `revoke` (RFC 7009). Requires confidential-client
+/// Arguments to `revoke` (RFC 7009). A public client may revoke; a configured
+/// secret is sent along. Unlike `introspect`, it needs no confidential-client
 /// credentials (§12.1 note 4).
 pub struct RevokeParams {
     /// The token to revoke.
@@ -740,14 +742,18 @@ impl AxiamClient {
         };
         let tenant_id = self.resolve_oidc_tenant_id(call.tenant_id).await?;
         let client_id = self.oidc_client_id_or_err()?.to_string();
-        let client_secret = self.oidc_client_secret_or_err(op)?;
+        // §12.1 rule 4: a public client may revoke, naming itself alone.
+        let client_secret = match op {
+            "revoke" => self.oidc_client_secret().map(|s| s.expose().clone()),
+            _ => Some(self.oidc_client_secret_or_err(op)?),
+        };
 
         let endpoint = self.mtls_preferred(&configuration, select, top_level(&configuration))?;
         let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
         let form = IntrospectOrRevokeForm {
             token: call.token.expose().as_str(),
             client_id: &client_id,
-            client_secret: &client_secret,
+            client_secret: client_secret.as_deref(),
             token_type_hint: call.token_type_hint,
         };
 
@@ -1067,9 +1073,11 @@ impl AxiamClient {
     /// `200` is success. Only a `401` (client authentication failed) is an
     /// error, surfaced as [`AxiamError::oauth_protocol_error`].
     ///
+    /// A public client (no `client_secret` configured) sends `client_id`
+    /// alone.
+    ///
     /// # Errors
-    /// A client-side [`AxiamError::Auth`] when no `client_secret` is
-    /// configured.
+    /// A client-side [`AxiamError::Auth`] when no `client_id` is configured.
     pub async fn revoke(&self, params: RevokeParams) -> Result<(), AxiamError> {
         self.post_introspect_or_revoke(
             "revoke",
