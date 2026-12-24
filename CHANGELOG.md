@@ -68,6 +68,15 @@ Read these before upgrading; several calls that used to succeed now fail.
 - **Management manifests refuse two resources of one name under one parent**, on the server (where
   `plan` took the first) and in the manifest.
 
+### Added
+
+- `AuthzGrpcClient::from_client`, `TokenGrpcClient::from_client` and
+  `UserInfoGrpcClient::from_client` (features `rest` and `grpc`): a gRPC client on the session of an
+  `AxiamClient`, with one token and one refresh for both transports, ended by the client's
+  `logout`. The documentation of `new` asked for the client's own `TokenManager`, which an
+  application cannot reach: a manager given to `new` is separate, `AxiamClient::logout` does not
+  clear it, and it must not be given the client's refresh token.
+
 ### Security
 
 - A session change no longer drops an application-supplied refresh after the server rotated the

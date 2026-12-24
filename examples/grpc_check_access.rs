@@ -1,16 +1,11 @@
 //! gRPC authorization checks: `check_access` / `batch_check` over the shared
 //! lazily-connected `tonic::Channel` (CONTRACT.md §1, §5, §9).
 //!
-//! `AuthzGrpcClient` is transport-decoupled from the REST `AxiamClient`
-//! (16-03 design): it owns its own [`TokenManager`] and takes a
-//! caller-supplied `RefreshFn` closure that performs the actual
-//! `POST /api/v1/auth/refresh` HTTP call. This example shows the
-//! `grpc`-only-friendly shape of that wiring: a minimal `reqwest`-based
-//! login (holding its own `Arc<reqwest::cookie::Jar>`, mirroring
-//! `src/client.rs`'s own pattern) populates the shared
-//! `TokenManager` once, then `AuthzGrpcClient` drives the same instance's
-//! single-flight refresh guard (§9) via the closure on any
-//! `UNAUTHENTICATED` response.
+//! `AuthzGrpcClient::from_client` puts the gRPC client on the session of an
+//! `AxiamClient`: one sign-in, one token, one single-flight refresh (§9) for
+//! both transports, and `logout` ends both. A `grpc`-only build, with no
+//! `AxiamClient`, uses `AuthzGrpcClient::new` with its own `TokenManager` and
+//! refresh closure instead.
 //!
 //! This example is illustrative/compilable — it reads connection details
 //! from environment variables and does not require a live AXIAM server to
@@ -22,33 +17,9 @@
 //!
 //! Run: `cargo run --example grpc_check_access --features "rest grpc"`
 
-use std::sync::Arc;
-
-use axiam_sdk::Sensitive;
-use axiam_sdk::grpc::{AuthzGrpcClient, CheckAccessRequest, GrpcChannelConfig, build_channel};
-use axiam_sdk::token::{Claims, JwksVerifier, TokenManager};
-use reqwest::cookie::CookieStore;
-use serde::Deserialize;
+use axiam_sdk::client::AxiamClient;
+use axiam_sdk::grpc::{AuthzGrpcClient, CheckAccessRequest, UserInfoGrpcClient, build_channel};
 use uuid::Uuid;
-
-#[derive(Deserialize)]
-struct LoginBody {
-    #[allow(dead_code)]
-    session_id: Uuid,
-}
-
-/// Extract a named cookie value directly out of `jar` for `base_url` —
-/// mirrors `src/token/manager.rs::extract_cookie_from_jar`
-/// (crate-private), reproduced here since a `grpc`-only consumer does not
-/// go through a `rest`-feature `AxiamClient`.
-fn extract_cookie(jar: &reqwest::cookie::Jar, base_url: &url::Url, name: &str) -> Option<String> {
-    let header = jar.cookies(base_url)?;
-    let raw = header.to_str().ok()?;
-    raw.split(';')
-        .map(str::trim)
-        .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
-        .map(|v| v.to_string())
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,107 +35,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let email = std::env::var("AXIAM_EMAIL").unwrap_or_else(|_| "user@example.com".to_string());
     let password = std::env::var("AXIAM_PASSWORD").map_err(|_| "AXIAM_PASSWORD must be set")?;
 
-    let base_url_parsed = url::Url::parse(&base_url)?;
-    let jar = Arc::new(reqwest::cookie::Jar::default());
-    let http = reqwest::Client::builder()
-        .cookie_provider(Arc::clone(&jar))
+    let client = AxiamClient::builder()
+        .base_url(&base_url)?
+        .tenant_id(tenant_id)
+        .org_slug(&org_slug)
         .build()?;
-    let jwks_verifier = Arc::new(
-        JwksVerifier::new(http.clone(), &base_url_parsed)?
-            .expect_tenant_id(tenant_id)
-            .expect_audience("axiam:user"),
-    );
-    let token_manager = Arc::new(TokenManager::new());
-
-    // A minimal login call populating the shared TokenManager — a
-    // grpc-only consumer performs an equivalent call against
-    // `POST /api/v1/auth/login` using their own minimal HTTP client; the
-    // token never needs to pass through a `rest`-enabled AxiamClient.
-    let response = http
-        .post(base_url_parsed.join("/api/v1/auth/login")?)
-        .json(&serde_json::json!({
-            "tenant_id": tenant_id,
-            "org_slug": org_slug,
-            "username_or_email": email,
-            "password": password,
-        }))
-        .send()
-        .await?;
-    if response.status().as_u16() == 202 {
+    let login = client.login(&email, &password).await?;
+    if login.mfa_required {
         eprintln!("MFA is required for this account — see examples/login_mfa.rs first.");
         return Ok(());
     }
-    let _login_body: LoginBody = response.json().await?;
-
-    let access_cookie = extract_cookie(&jar, &base_url_parsed, "axiam_access")
-        .ok_or("server response did not set the axiam_access cookie")?;
-    let claims: Claims = jwks_verifier.verify(&access_cookie).await?;
-    let org_id = claims.org_id.clone().ok_or("the token names no org_id")?;
-    // The refresh cookie is scoped to the refresh endpoint's path.
-    let refresh_url = base_url_parsed.join("/api/v1/auth/refresh")?;
-
-    token_manager
-        .set_tokens(
-            Sensitive::new(access_cookie.clone()),
-            extract_cookie(&jar, &refresh_url, "axiam_refresh").map(Sensitive::new),
-            Some(claims.exp),
-            Some(tenant_id),
-        )
-        .await;
 
     // §6: strict TLS is always on; `connect_lazy` performs no network I/O —
     // the actual TCP+TLS handshake happens on the first RPC.
-    let channel = build_channel(&grpc_url, &GrpcChannelConfig::default())?;
+    let channel = build_channel(&grpc_url, &client.grpc_channel_config())?;
 
-    // On UNAUTHENTICATED, AuthzGrpcClient drives the shared single-flight
-    // refresh (§9) through this closure, which performs the actual
-    // `POST /api/v1/auth/refresh` call (the refresh token itself travels
-    // via the httpOnly cookie already in `jar`).
-    let refresh_http = http.clone();
-    let refresh_jar = Arc::clone(&jar);
-    let refresh_base_url = base_url_parsed.clone();
-    let refresh_jwks = Arc::clone(&jwks_verifier);
-    let refresh_fn: axiam_sdk::grpc::RefreshFn = Arc::new(move |_refresh_token_unused| {
-        let http = refresh_http.clone();
-        let jar = Arc::clone(&refresh_jar);
-        let base_url = refresh_base_url.clone();
-        let jwks_verifier = Arc::clone(&refresh_jwks);
-        let org_id = org_id.clone();
-        let refresh_url = refresh_url.clone();
-        Box::pin(async move {
-            let csrf = extract_cookie(&jar, &base_url, "axiam_csrf").unwrap_or_default();
-            let response = http
-                .post(refresh_url.clone())
-                .header("X-CSRF-Token", csrf)
-                .json(&serde_json::json!({ "tenant_id": tenant_id, "org_id": org_id }))
-                .send()
-                .await
-                .map_err(|e| {
-                    axiam_sdk::AxiamError::network_with_source(
-                        format!("refresh request failed: {e}"),
-                        Box::new(e),
-                    )
-                })?;
-            if !response.status().is_success() {
-                return Err(axiam_sdk::AxiamError::from_http_status(
-                    response.status().as_u16(),
-                    "refresh failed".to_string(),
-                ));
-            }
-            let access = extract_cookie(&jar, &base_url, "axiam_access").ok_or_else(|| {
-                axiam_sdk::AxiamError::auth("refresh response did not set axiam_access")
-            })?;
-            let claims = jwks_verifier.verify(&access).await?;
-            Ok(axiam_sdk::token::refresh_guard::RefreshedTokens {
-                access: Sensitive::new(access),
-                refresh: extract_cookie(&jar, &refresh_url, "axiam_refresh").map(Sensitive::new),
-                exp: Some(claims.exp),
-                tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
-            })
-        })
-    });
-
-    let grpc_client = AuthzGrpcClient::new(channel, token_manager, tenant_id, refresh_fn);
+    // On UNAUTHENTICATED the client's own refresh runs, once for REST and
+    // gRPC together.
+    let grpc_client = AuthzGrpcClient::from_client(channel.clone(), &client, tenant_id);
 
     let resource_id = std::env::var("AXIAM_RESOURCE_ID")
         .ok()
@@ -174,7 +62,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // subject needs `authz:check_as`.
     let subject_id = match std::env::var("AXIAM_SUBJECT_ID") {
         Ok(id) => Uuid::parse_str(&id)?,
-        Err(_) => Uuid::parse_str(&claims.sub)?,
+        Err(_) => {
+            // The same session answers who is signed in.
+            let who = UserInfoGrpcClient::from_client(channel.clone(), &client, tenant_id);
+            Uuid::parse_str(&who.get_user_info().await?.sub)?
+        }
     };
 
     // CheckAccess (CONTRACT.md §1).

@@ -628,8 +628,25 @@ let channel = build_channel("https://axiam.example.com:9443", &GrpcChannelConfig
 # }
 ```
 
-See [`examples/grpc_check_access.rs`](examples/grpc_check_access.rs) for the full
-`AuthzGrpcClient` wiring, including the single-flight refresh guard (§9).
+With the `rest` feature, build the gRPC client from the `AxiamClient`, so that both
+transports are one session:
+
+```rust,ignore
+client.login("user@example.com", password).await?;
+let channel = build_channel(&grpc_url, &client.grpc_channel_config())?;
+let authz = AuthzGrpcClient::from_client(channel, &client, tenant_id);
+```
+
+The client's token is sent, an `UNAUTHENTICATED` answer is refreshed by the client's one
+refresh (§9), and its sign-in, `logout()` and `close()` apply to the gRPC calls too.
+`TokenGrpcClient::from_client` and `UserInfoGrpcClient::from_client` do the same.
+
+`new`, which takes a `TokenManager` and a refresh closure, is for an application that holds
+the tokens itself (a `grpc`-only build). That token manager is **not** the one of any
+`AxiamClient`: `AxiamClient::logout` does not clear it, so call `TokenManager::clear()`, and
+never give both the same refresh token.
+
+See [`examples/grpc_check_access.rs`](examples/grpc_check_access.rs).
 
 ### OIDC / SSO relying-party helpers (`rest`)
 

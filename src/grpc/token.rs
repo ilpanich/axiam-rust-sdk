@@ -44,7 +44,7 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
-use crate::grpc::client::{RefreshFn, refresh_and_retry, status_to_axiam_error};
+use crate::grpc::client::{RefreshFn, Refresher, refresh_and_retry, status_to_axiam_error};
 use crate::grpc::r#gen::token_service_client::TokenServiceClient;
 use crate::grpc::r#gen::{
     CnfClaim as WireCnfClaim, IntrospectTokenRequest,
@@ -308,7 +308,7 @@ pub struct TokenGrpcClient {
     inner: InnerClient,
     token_manager: Arc<TokenManager>,
     tenant_id: Uuid,
-    refresh_fn: RefreshFn,
+    refresher: Refresher,
 }
 
 impl std::fmt::Debug for TokenGrpcClient {
@@ -320,22 +320,48 @@ impl std::fmt::Debug for TokenGrpcClient {
 }
 
 impl TokenGrpcClient {
-    /// Wrap a shared [`Channel`] with the auth/tenant interceptor. Share the
-    /// same `TokenManager` as the rest of the client so the caller's token is
-    /// the one a `login()` produced; `refresh_fn` follows
-    /// [`crate::grpc::AuthzGrpcClient::new`].
+    /// Wrap a shared [`Channel`] with the auth/tenant interceptor. The
+    /// caller's token is the one in `token_manager`; `token_manager` and
+    /// `refresh_fn` follow [`crate::grpc::AuthzGrpcClient::new`].
     pub fn new(
         channel: Channel,
         token_manager: Arc<TokenManager>,
         tenant_id: Uuid,
         refresh_fn: RefreshFn,
     ) -> Self {
+        Self::build(
+            channel,
+            token_manager,
+            tenant_id,
+            Refresher::Supplied(refresh_fn),
+        )
+    }
+
+    /// A client on the session of an `AxiamClient`; see
+    /// [`crate::grpc::AuthzGrpcClient::from_client`].
+    #[cfg(feature = "rest")]
+    pub fn from_client(
+        channel: Channel,
+        client: &crate::client::AxiamClient,
+        tenant_id: Uuid,
+    ) -> Self {
+        let token_manager = Arc::new(client.token_manager().handle());
+        let refresher = Refresher::Shared(Box::new(client.clone()));
+        Self::build(channel, token_manager, tenant_id, refresher)
+    }
+
+    fn build(
+        channel: Channel,
+        token_manager: Arc<TokenManager>,
+        tenant_id: Uuid,
+        refresher: Refresher,
+    ) -> Self {
         let interceptor = AuthInterceptor::new(Arc::clone(&token_manager), tenant_id);
         Self {
             inner: TokenServiceClient::with_interceptor(channel, interceptor),
             token_manager,
             tenant_id,
-            refresh_fn,
+            refresher,
         }
     }
 
@@ -426,8 +452,7 @@ impl TokenGrpcClient {
             Ok(response) => Ok(response.into_inner()),
             Err(status) if status.code() == Code::Unauthenticated => {
                 let retried = || async { attempt().await.map(tonic::Response::into_inner) };
-                refresh_and_retry(&self.token_manager, &self.refresh_fn, sent, status, retried)
-                    .await
+                refresh_and_retry(&self.token_manager, &self.refresher, sent, status, retried).await
             }
             Err(status) => Err(status_to_axiam_error(status)),
         }
