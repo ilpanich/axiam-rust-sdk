@@ -1490,6 +1490,32 @@ impl AxiamClient {
         Self::exchange(request, jar.clone(), jar).await
     }
 
+    /// Send an account operation and, on a `401`, refresh once and send it
+    /// once more (§9 rule 1). Not for a request that carries a password or a
+    /// single-use proof.
+    pub(crate) async fn send_replayed(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, AxiamError> {
+        let network = |e: reqwest::Error| AxiamError::Network {
+            message: format!("request failed: {e}"),
+            source: Some(Box::new(e)),
+        };
+        let epoch = self.session_epoch();
+        let sent_with = self.token_manager().cached_access_token();
+        let jar = self.cookies_of(epoch)?;
+        let response = Self::send_on(&jar, build()).await.map_err(network)?;
+        if response.status().as_u16() != 401
+            || sent_with.is_none()
+            || self.holds_bearer_credential()
+        {
+            return Ok(response);
+        }
+        self.refresh_in(epoch, sent_with).await?;
+        let jar = self.cookies_of(epoch)?;
+        Self::send_on(&jar, build()).await.map_err(network)
+    }
+
     /// Send a request on the cookies of one session, and no other.
     pub(crate) async fn send_on(
         jar: &CookieJar,

@@ -247,7 +247,7 @@ impl AxiamClient {
         self.ensure_open()?;
         self.ensure_not_logged_out()?;
         let response = self
-            .account_post(MFA_ENROLL_PATH, &serde_json::json!({}))
+            .send_replayed(|| self.account_request(MFA_ENROLL_PATH, &serde_json::json!({})))
             .await?;
         Self::mfa_enrollment(response).await
     }
@@ -415,7 +415,9 @@ impl AxiamClient {
         self.ensure_open()?;
         self.ensure_not_logged_out()?;
         let response = self
-            .account_post(RESEND_OWN_VERIFICATION_PATH, &serde_json::json!({}))
+            .send_replayed(|| {
+                self.account_request(RESEND_OWN_VERIFICATION_PATH, &serde_json::json!({}))
+            })
             .await?;
         Self::expect_success(response).await
     }

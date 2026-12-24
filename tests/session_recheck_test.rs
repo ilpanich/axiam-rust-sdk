@@ -194,6 +194,129 @@ async fn a_user_update_without_a_password_is_still_refreshed_and_replayed() {
     assert_eq!(count(&server, "/auth/refresh").await, 1);
 }
 
+// ------------------------------------------- R7: account operations refresh
+
+/// `route` answers `401` once and `ok` from then on.
+async fn refreshed_and_replayed(
+    verb: &str,
+    route: &str,
+    ok: ResponseTemplate,
+    run: impl AsyncFn(&AxiamClient) -> Result<(), AxiamError>,
+) {
+    let (server, client, _a) = signed_in().await;
+    Mock::given(method(verb))
+        .and(path(route))
+        .respond_with(answer(401, json!({"error": "authentication_failed"})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount(&server, verb, route, ok).await;
+    run(&client).await.expect("replayed after a refresh");
+    assert_eq!(count(&server, route).await, 2, "{route}");
+    assert_eq!(count(&server, "/auth/refresh").await, 1, "{route}");
+    let last = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .rfind(|r| r.url.path() == route)
+        .expect("replay");
+    if verb != "GET" {
+        assert_eq!(
+            last.headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("a2-csrf"),
+            "{route}: the replay carries the rotated CSRF value"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mfa_enroll_is_refreshed_once() {
+    refreshed_and_replayed(
+        "POST",
+        "/api/v1/auth/mfa/enroll",
+        answer(
+            200,
+            json!({"secret_base32": "S", "totp_uri": "otpauth://totp/x"}),
+        ),
+        async |c| c.mfa_enroll().await.map(|_| ()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn resend_own_verification_is_refreshed_once() {
+    refreshed_and_replayed(
+        "POST",
+        "/api/v1/users/me/resend-verification",
+        answer(202, json!({})),
+        async |c| c.resend_own_verification().await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn webauthn_register_start_is_refreshed_once() {
+    refreshed_and_replayed(
+        "POST",
+        "/api/v1/auth/webauthn/register/start",
+        answer(200, json!({"challenge": {}, "state_token": "s"})),
+        async |c| c.webauthn_register_start().await.map(|_| ()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn listing_provider_links_is_refreshed_once() {
+    refreshed_and_replayed(
+        "GET",
+        "/api/v1/users/me/federation-links",
+        answer(200, json!({"links": [], "providers": []})),
+        async |c| c.list_my_provider_links().await.map(|_| ()),
+    )
+    .await;
+}
+
+/// The access cookie has run out: the call still reaches the server, which
+/// answers `401`, and is refreshed.
+#[tokio::test]
+async fn webauthn_register_start_works_with_an_expired_access_cookie() {
+    let (server, client, _a) = signed_in().await;
+    mount(
+        &server,
+        "GET",
+        "/api/v1/groups",
+        answer(
+            200,
+            json!({"items": [], "total": 0, "offset": 0, "limit": 50}),
+        )
+        .append_header("set-cookie", "axiam_access=; Max-Age=0; Path=/"),
+    )
+    .await;
+    client
+        .groups()
+        .list(PageRequest::first(50))
+        .await
+        .expect("list");
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/webauthn/register/start"))
+        .respond_with(answer(401, json!({"error": "authentication_failed"})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/auth/webauthn/register/start",
+        answer(200, json!({"challenge": {}, "state_token": "s"})),
+    )
+    .await;
+    client.webauthn_register_start().await.expect("refreshed");
+    assert_eq!(count(&server, "/auth/refresh").await, 1);
+}
+
 // ---------------------------------------------------- R3: no redirect of a write
 
 fn moved(status: u16) -> ResponseTemplate {

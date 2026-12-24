@@ -232,8 +232,9 @@ impl AxiamClient {
         Ok(())
     }
 
-    /// One request, exactly once (§38.1 rule 12): no §16 retry, no refresh, no
-    /// fallback credential. Statuses map per §38.2.
+    /// One request: no §16 retry, no fallback credential. The list is
+    /// refreshed once on a `401`; the four others are sent exactly once
+    /// (§38.1 rule 12). Statuses map per §38.2.
     async fn link_send<B: Serialize>(
         &self,
         operation: &'static str,
@@ -242,26 +243,30 @@ impl AxiamClient {
         body: Option<&B>,
     ) -> Result<reqwest::Response, AxiamError> {
         self.ensure_not_logged_out()?;
-        let http = if method == Method::GET {
-            self.http_read()
-        } else {
-            self.http()
+        // Only the list is a read; it is refreshed and replayed like one.
+        let read = method == Method::GET;
+        let http = if read { self.http_read() } else { self.http() };
+        let build = || {
+            let request = http
+                .request(method.clone(), self.url(&path))
+                .maybe_csrf_header(self)
+                .session_credential_of(self)
+                .tenant_headers_of(self);
+            match body {
+                Some(body) => request.json(body),
+                None => request,
+            }
         };
-        let mut request = http
-            .request(method, self.url(&path))
-            .maybe_csrf_header(self)
-            .session_credential_of(self)
-            .tenant_headers_of(self);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = self
-            .send_current(request)
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("{operation}: request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let response = if read {
+            self.send_replayed(build).await?
+        } else {
+            self.send_current(build())
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("{operation}: request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?
+        };
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(response);

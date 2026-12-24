@@ -196,6 +196,9 @@ Read these before upgrading; several calls that used to succeed now fail.
 
 ### Fixed
 
+- `mfa_enroll`, `resend_own_verification`, `webauthn_register_start` and
+  `list_my_provider_links` refresh once on a `401` and are sent again; `webauthn_register_start` no
+  longer refuses a session whose access cookie has run out.
 - Pin attestation verification to the release workflow and tag (SB-26 review, N11)
 
 - Resolve origin/main unambiguously in the tag-on-main gate (SB-23, N9)

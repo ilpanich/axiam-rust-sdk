@@ -289,8 +289,10 @@ impl AxiamClient {
     pub async fn webauthn_register_start(&self) -> Result<WebauthnChallenge, AxiamError> {
         self.ensure_open()?;
         self.require_webauthn_session("webauthn_register_start")?;
-        self.webauthn_start(REGISTER_START_PATH, &serde_json::json!({}))
-            .await
+        let response = self
+            .send_replayed(|| self.webauthn_request(REGISTER_START_PATH, &serde_json::json!({})))
+            .await?;
+        Self::read_challenge(response).await
     }
 
     /// `POST /api/v1/auth/webauthn/register/finish` (CONTRACT.md §24.1).
@@ -518,6 +520,10 @@ impl AxiamClient {
         body: &B,
     ) -> Result<WebauthnChallenge, AxiamError> {
         let response = self.webauthn_post(path, body).await?;
+        Self::read_challenge(response).await
+    }
+
+    async fn read_challenge(response: reqwest::Response) -> Result<WebauthnChallenge, AxiamError> {
         match response.status().as_u16() {
             200 => {
                 let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
@@ -662,7 +668,11 @@ impl AxiamClient {
     /// has never kept one, and a second source of truth for "am I signed in" is
     /// a second thing to get out of step with the jar.
     fn require_webauthn_session(&self, operation: &str) -> Result<(), AxiamError> {
-        if self.cookies().access_token(&self.inner.base_url).is_none() {
+        // A session whose access cookie has run out is still one: the server
+        // answers `401` and the call is refreshed.
+        let expired_session =
+            !self.holds_bearer_credential() && self.token_manager().cached_access_token().is_some();
+        if self.cookies().access_token(&self.inner.base_url).is_none() && !expired_session {
             return Err(AxiamError::Auth {
                 message: format!(
                     "{operation} requires an authenticated session: enrol a passkey while \
