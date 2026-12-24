@@ -12,6 +12,7 @@ use crate::AxiamError;
 use crate::Sensitive;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
 use crate::token::jwks::Claims;
+use crate::token::manager::SessionChange;
 use crate::token::refresh_guard::RefreshedTokens;
 
 const LOGIN_PATH: &str = "/api/v1/auth/login";
@@ -435,7 +436,10 @@ impl LoginResult {
 /// session the same way (addendum judgment call 16) and must run the identical
 /// sync rather than a partial copy of it — see
 /// [`AxiamClient::sso_complete`](crate::client::AxiamClient::sso_complete).
-pub(crate) async fn absorb_session_cookies(client: &AxiamClient) -> Result<Claims, AxiamError> {
+pub(crate) async fn absorb_session_cookies(
+    client: &AxiamClient,
+    change: &SessionChange,
+) -> Result<Claims, AxiamError> {
     let access = client
         .inner
         .jar
@@ -473,8 +477,9 @@ pub(crate) async fn absorb_session_cookies(client: &AxiamClient) -> Result<Claim
 
     client
         .token_manager()
-        .set_tokens(access, refresh, Some(claims.exp), tenant_id)
+        .write_tokens(change, access, refresh, Some(claims.exp), tenant_id)
         .await;
+    client.set_logged_out(false);
 
     if let Some(org_id) = org_id {
         client.set_resolved_org_id(org_id);
@@ -506,9 +511,10 @@ impl AxiamClient {
     async fn complete_login_success(
         &self,
         response: reqwest::Response,
+        change: &SessionChange,
     ) -> Result<LoginResult, AxiamError> {
         let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
-        absorb_session_cookies(self).await?;
+        absorb_session_cookies(self, change).await?;
         // §5.2.2: cache the principal tenant before building the
         // result, so a later `opaque_enrollment_for_self` seals
         // against the account's own tenant without a second round
@@ -543,6 +549,7 @@ impl AxiamClient {
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
         let body = self.build_login_body(email, password);
+        let change = self.begin_session_change().await?;
 
         let response = self
             .http()
@@ -562,7 +569,7 @@ impl AxiamClient {
             })?;
 
         match response.status().as_u16() {
-            200 => self.complete_login_success(response).await,
+            200 => self.complete_login_success(response, &change).await,
             202 => {
                 let wire: MfaRequiredResponseWire = response.json().await.map_err(deser_err)?;
                 self.set_pending_mfa_challenge(Sensitive::new(wire.challenge_token.clone()));
@@ -605,6 +612,7 @@ impl AxiamClient {
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
         let challenge = self
             .take_pending_mfa_challenge()
             .ok_or_else(|| AxiamError::Auth {
@@ -635,7 +643,7 @@ impl AxiamClient {
             })?;
 
         match response.status().as_u16() {
-            200 => self.complete_login_success(response).await,
+            200 => self.complete_login_success(response, &change).await,
             status => Err(map_error_response(status, response).await),
         }
     }
@@ -646,6 +654,13 @@ impl AxiamClient {
     /// ([`crate::token::TokenManager::refresh_if_needed`]) — this method
     /// contains no refresh HTTP logic of its own beyond driving that guard
     /// with the actual `reqwest` call as its closure.
+    ///
+    /// A `login` (any sign-in), `logout` or `close` made while this is in
+    /// flight abandons it (§9 rule 8): the request is dropped, nothing from it
+    /// is stored and every caller waiting on it gets [`AxiamError::Auth`].
+    /// That holds even if the newer sign-in then fails, and the earlier session
+    /// may then need signing in again, since the server may already have
+    /// rotated its refresh token.
     pub async fn refresh(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
@@ -653,6 +668,9 @@ impl AxiamClient {
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
+        // Read before the token: a sign-in or logout from here on overtakes
+        // this refresh.
+        let epoch = self.token_manager().epoch();
         let observed =
             self.token_manager()
                 .cached_access_token()
@@ -689,7 +707,7 @@ impl AxiamClient {
         let refresh = async move {
             shared
                 .token_manager()
-                .refresh_if_needed(&observed_value, move |_refresh_token_unused| {
+                .refresh_in_epoch(epoch, &observed_value, move |_refresh_token_unused| {
                     // The refresh token itself travels via the httpOnly
                     // `axiam_refresh` cookie (already in the shared jar), not
                     // the request body — mirroring
@@ -767,7 +785,10 @@ impl AxiamClient {
 
     /// `POST /api/v1/auth/logout` (CONTRACT.md §1).
     ///
-    /// Clears in-memory token state and the jar's session cookies.
+    /// Clears in-memory token state and empties the cookie jar. A refresh in
+    /// flight is abandoned, not waited for. Until the next sign-in, an
+    /// authenticated call then fails with [`AxiamError::Auth`] without a
+    /// request. If the server refuses the logout, the session is kept.
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
@@ -775,6 +796,10 @@ impl AxiamClient {
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
+        // An abandoned refresh whose response had arrived rotated the jar's
+        // cookies: echo the CSRF value that goes with them.
+        self.capture_csrf_from_jar();
         let session_id = {
             // The server keys logout off the session id embedded in the
             // caller's own JWT (`jti`), cross-validated server-side against
@@ -835,9 +860,8 @@ impl AxiamClient {
             return Err(map_error_response(response.status().as_u16(), response).await);
         }
 
-        self.token_manager().clear().await;
-        self.set_principal_scope(None);
-        self.set_bearer_credential(false);
+        self.forget_session(&change).await;
+        self.set_logged_out(true);
         Ok(())
     }
 
@@ -912,6 +936,7 @@ impl AxiamClient {
         }
         // §17.1 rule 9: a credential change drops every memoised decision.
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
 
         let response = self
             .http()
@@ -955,10 +980,19 @@ impl AxiamClient {
             self.set_resolved_org_id(org_id);
         }
         let manager = self.token_manager();
-        manager.clear().await;
+        manager.erase(&change).await;
         manager
-            .set_tokens(access.clone_inner(), None, Some(claims.exp), tenant_id)
+            .write_tokens(
+                &change,
+                access.clone_inner(),
+                None,
+                Some(claims.exp),
+                tenant_id,
+            )
             .await;
+        // An earlier cookie session must not stay behind in the jar.
+        self.forget_cookies();
+        self.set_logged_out(false);
         self.set_bearer_credential(true);
         // A device holds no login result: nothing gates `acting_tenant` now,
         // and the server's answer decides (§5.2 rule 1).

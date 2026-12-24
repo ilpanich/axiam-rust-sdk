@@ -290,6 +290,7 @@ impl AxiamClient {
             }
         };
 
+        let change = self.begin_session_change().await?;
         let response = self
             .http()
             .post(self.url(LOGIN_FINISH_PATH))
@@ -311,7 +312,7 @@ impl AxiamClient {
             200 => {
                 let wire: FinishSuccessResponse =
                     response.json().await.map_err(super::auth::deser_err)?;
-                absorb_session_cookies(self).await?;
+                absorb_session_cookies(self, &change).await?;
                 // CONTRACT 1.52 N5.5 (C-12): record the gate from the
                 // response's user object rather than leaving
                 // `absorb_session_cookies`'s blanket reset to unknown.

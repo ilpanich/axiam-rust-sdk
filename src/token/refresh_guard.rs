@@ -12,7 +12,7 @@
 
 use crate::AxiamError;
 use crate::Sensitive;
-use crate::token::manager::TokenManager;
+use crate::token::manager::{TokenManager, overtaken};
 
 /// The shape of a successful `POST /api/v1/auth/refresh` outcome, decoupled
 /// from any particular transport response type so this module has no
@@ -46,6 +46,10 @@ impl TokenManager {
     /// abandons the request and lets the next caller make its own. A caller that
     /// can be cancelled should run this in a task of its own (§9 rule 8), as
     /// [`AxiamClient::refresh`](crate::client::AxiamClient::refresh) does.
+    ///
+    /// [`Self::set_tokens`] or [`Self::clear`] called meanwhile abandons the
+    /// refresh: `do_refresh`'s future is dropped, nothing it returned is stored
+    /// and every waiting caller gets [`AxiamError::Auth`].
     pub async fn refresh_if_needed<F, Fut>(
         &self,
         observed_access_token: &str,
@@ -55,6 +59,29 @@ impl TokenManager {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = Result<RefreshedTokens, AxiamError>>,
     {
+        self.refresh_in_epoch(self.epoch(), observed_access_token, do_refresh)
+            .await
+    }
+
+    /// [`Self::refresh_if_needed`] for a caller that read the session's
+    /// `epoch` before it sent the request that failed: a session changed since
+    /// then is an error, not a token to replay that request with.
+    pub(crate) async fn refresh_in_epoch<F, Fut>(
+        &self,
+        epoch: u64,
+        observed_access_token: &str,
+        do_refresh: F,
+    ) -> Result<Sensitive<String>, AxiamError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<RefreshedTokens, AxiamError>>,
+    {
+        let mut changes = self.changes();
+        let gate = self.gate();
+        let _on_the_wire = gate.lock().await;
+        if self.epoch() != epoch {
+            return Err(overtaken());
+        }
         let state = self.state_handle();
         let fast_cache = self.fast_cache_handle();
         let mut guard = state.lock().await;
@@ -85,7 +112,19 @@ impl TokenManager {
 
         // §9.3: a 401 on the refresh call itself is AuthError with NO retry
         // loop — `do_refresh`'s `Result` is propagated as-is.
-        let new_tokens = do_refresh(refresh_token).await?;
+        // A session change drops the call, so that its response sets neither a
+        // cookie nor a token after the newer operation has.
+        let outcome = tokio::select! {
+            biased;
+            () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+                return Err(overtaken());
+            }
+            outcome = do_refresh(refresh_token) => outcome,
+        };
+        if self.epoch() != epoch {
+            return Err(overtaken());
+        }
+        let new_tokens = outcome?;
 
         guard.access = Some(new_tokens.access.clone_inner());
         if new_tokens.refresh.is_some() {

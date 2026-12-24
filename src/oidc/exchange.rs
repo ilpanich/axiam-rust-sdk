@@ -1176,6 +1176,7 @@ impl AxiamClient {
             code: &params.code,
         };
 
+        let change = self.begin_session_change().await?;
         let response = self
             .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body)
             .await?;
@@ -1192,7 +1193,7 @@ impl AxiamClient {
         // caller holds a live server-side session the client knows nothing
         // about, and a subsequent refresh() fails with "no access token to
         // refresh".
-        crate::rest::auth::absorb_session_cookies(self).await?;
+        crate::rest::auth::absorb_session_cookies(self, &change).await?;
 
         Ok(SsoCompleteResult {
             user_id: wire.user_id,

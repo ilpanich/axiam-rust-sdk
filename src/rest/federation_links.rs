@@ -241,6 +241,7 @@ impl AxiamClient {
         path: String,
         body: Option<&B>,
     ) -> Result<reqwest::Response, AxiamError> {
+        self.ensure_not_logged_out()?;
         let mut request = self
             .http()
             .request(method, self.url(&path))

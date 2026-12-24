@@ -52,7 +52,37 @@ use crate::token::manager::{COOKIE_ACCESS, COOKIE_CSRF, COOKIE_REFRESH};
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct CookieJar {
-    inner: Arc<reqwest::cookie::Jar>,
+    inner: Arc<Store>,
+}
+
+/// A [`reqwest::cookie::Jar`] that can be emptied: it has no method for that,
+/// so it is swapped for a new one (§18.1 rule 3).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Store(std::sync::RwLock<reqwest::cookie::Jar>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Store {
+    fn jar(&self) -> std::sync::RwLockReadGuard<'_, reqwest::cookie::Jar> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl reqwest::cookie::CookieStore for Store {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
+        self.jar().set_cookies(cookie_headers, url);
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        self.jar().cookies(url)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,8 +93,17 @@ impl CookieJar {
     }
 
     /// The jar as a `reqwest` cookie provider, for `ClientBuilder`.
-    pub(crate) fn provider(&self) -> Arc<reqwest::cookie::Jar> {
+    pub(crate) fn provider(&self) -> Arc<Store> {
         Arc::clone(&self.inner)
+    }
+
+    /// Remove every cookie.
+    pub(crate) fn clear(&self) {
+        *self
+            .inner
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reqwest::cookie::Jar::default();
     }
 
     /// The `axiam_access` cookie, wrapped in [`Sensitive`] the moment it is
@@ -120,6 +159,10 @@ impl CookieJar {
     pub(crate) fn new() -> Self {
         Self
     }
+
+    /// Nothing to do: the browser owns the store, and the server's sign-out
+    /// response expires the cookies in it.
+    pub(crate) fn clear(&self) {}
 
     /// Always `None`: `axiam_access` is `HttpOnly` and unreadable from page
     /// script. The browser still attaches it to every same-origin request.

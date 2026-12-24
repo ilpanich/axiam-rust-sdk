@@ -421,13 +421,19 @@ impl TokenGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     {
+        let epoch = self.token_manager.epoch();
         match attempt().await {
             Ok(response) => Ok(response.into_inner()),
             Err(status) if status.code() == Code::Unauthenticated => {
-                // The shared §9 path: the refresh runs in its own task, so a
-                // cancelled caller does not take the rotated token with it.
                 let retried = || async { attempt().await.map(tonic::Response::into_inner) };
-                refresh_and_retry(&self.token_manager, &self.refresh_fn, status, retried).await
+                refresh_and_retry(
+                    &self.token_manager,
+                    &self.refresh_fn,
+                    epoch,
+                    status,
+                    retried,
+                )
+                .await
             }
             Err(status) => Err(status_to_axiam_error(status)),
         }

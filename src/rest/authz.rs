@@ -189,6 +189,7 @@ impl AxiamClient {
         requests: Vec<AccessCheckRequest>,
     ) -> Result<Vec<AccessDecision>, AxiamError> {
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
         let body = BatchCheckRequestBody { checks: requests };
         let client = self.clone();
 
@@ -213,6 +214,7 @@ impl AxiamClient {
         request: &AccessCheckRequest,
     ) -> Result<AccessDecision, AxiamError> {
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
 
         // §17: consult the memo first. Disabled by default, in which case
         // `get_at` always misses and this costs one branch.

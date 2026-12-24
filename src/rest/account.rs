@@ -245,6 +245,7 @@ impl AxiamClient {
     /// check that follows (§25.2 rule 3).
     pub async fn mfa_enroll(&self) -> Result<MfaEnrollment, AxiamError> {
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
         let response = self
             .account_post(MFA_ENROLL_PATH, &serde_json::json!({}))
             .await?;
@@ -265,6 +266,7 @@ impl AxiamClient {
         current_password: Option<&Sensitive<String>>,
     ) -> Result<bool, AxiamError> {
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
         let body = MfaConfirmBody {
             totp_code: totp_code.to_string(),
             current_password: current_password.map(|p| p.expose().clone()),
@@ -310,6 +312,7 @@ impl AxiamClient {
     ) -> Result<LoginResult, AxiamError> {
         self.ensure_open()?;
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
 
         let body = SetupConfirmBody {
             setup_token: setup_token.expose().clone(),
@@ -319,7 +322,7 @@ impl AxiamClient {
         match response.status().as_u16() {
             200 => {
                 let wire: LoginSuccessWire = response.json().await.map_err(deser_err)?;
-                absorb_session_cookies(self).await?;
+                absorb_session_cookies(self, &change).await?;
                 // CONTRACT 1.52 N5.5 (C-12): this completes a login and the
                 // response carries a user object exactly as `login()`'s
                 // does — record the gate from it rather than leaving
@@ -408,6 +411,7 @@ impl AxiamClient {
     /// exists to fix, with an extra round-trip.
     pub async fn resend_own_verification(&self) -> Result<(), AxiamError> {
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
         let response = self
             .account_post(RESEND_OWN_VERIFICATION_PATH, &serde_json::json!({}))
             .await?;

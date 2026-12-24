@@ -52,6 +52,7 @@ impl OmitBrowserCredentials for reqwest::RequestBuilder {
 }
 use crate::token::TokenManager;
 use crate::token::jwks::JwksVerifier;
+use crate::token::manager::SessionChange;
 
 /// The header an organization-level principal names its acting tenant in —
 /// CONTRACT.md §5.2 rule 1. Distinct from `X-Tenant-ID` (§5 rule 2), which the
@@ -714,6 +715,7 @@ reason: None,
                     self.decision_memo_ttl.unwrap_or(Duration::ZERO),
                 ),
                 closed: std::sync::atomic::AtomicBool::new(false),
+                logged_out: std::sync::atomic::AtomicBool::new(false),
                 principal_scope: std::sync::RwLock::new(None),
                 bearer_credential: std::sync::atomic::AtomicBool::new(false),
                 kex,
@@ -874,6 +876,9 @@ pub(crate) struct AxiamClientInner {
     /// CONTRACT.md §18 shutdown flag. Set once by `close()`; read on every
     /// operation so use-after-close is an error rather than a reconnect.
     pub(crate) closed: std::sync::atomic::AtomicBool,
+    /// Set by `logout`, cleared by the next sign-in: until then an
+    /// authenticated call is refused without a request (§9 rule 8).
+    pub(crate) logged_out: std::sync::atomic::AtomicBool,
     /// Organization UUID resolved from the `org_id` claim of the verified
     /// access token after the first successful login/verify_mfa. See
     /// `OrgIdentifier` doc comment.
@@ -1267,19 +1272,67 @@ impl AxiamClient {
     /// ending the session is what you actually want.
     ///
     /// After this returns, any operation on the client fails with
-    /// [`AxiamError::Network`] rather than silently reconnecting.
+    /// [`AxiamError::Network`] rather than silently reconnecting, and the
+    /// client holds no token or cookie. A refresh in flight is abandoned, not
+    /// waited for; a sign-in or logout already on the wire is, up to its own
+    /// request timeout.
     pub async fn close(&self) {
         // `Release` pairs with the `Acquire` in `ensure_open`, so a thread that
         // observes `closed` also observes everything that happened before it.
         self.inner
             .closed
             .store(true, std::sync::atomic::Ordering::Release);
-        // Drop the cookie jar's contents: §18.1 rule 3 requires the jar cleared,
-        // and it is the one piece of session state this type owns outright.
-        // `reqwest`'s pool is released when the last `Arc` clone drops — there
+        // §18.1 rule 3 requires the cookie jar cleared. `reqwest`'s pool is released when the last `Arc` clone drops — there
         // is no eager shutdown hook — so the observable guarantee this method
         // makes is "no further requests", enforced by `ensure_open`.
-        self.inner.token_manager.clear().await;
+        let change = self.inner.token_manager.begin_change().await;
+        self.forget_session(&change).await;
+    }
+
+    /// Take over the session for a sign-in or sign-out (§9 rule 8): a refresh
+    /// in flight is abandoned, and none starts until the guard is dropped.
+    pub(crate) async fn begin_session_change(&self) -> Result<SessionChange, AxiamError> {
+        let change = self.inner.token_manager.begin_change().await;
+        // `close` may have run while this waited its turn.
+        self.ensure_open()?;
+        Ok(change)
+    }
+
+    /// Drop every trace of the session held locally.
+    pub(crate) async fn forget_session(&self, change: &SessionChange) {
+        self.inner.token_manager.erase(change).await;
+        self.forget_cookies();
+        self.set_principal_scope(None);
+        self.set_bearer_credential(false);
+    }
+
+    /// Empty the cookie jar and the CSRF token read from it.
+    pub(crate) fn forget_cookies(&self) {
+        self.inner.jar.clear();
+        if let Ok(mut csrf) = self.inner.csrf_token.write() {
+            *csrf = None;
+        }
+    }
+
+    /// Record that the user signed out, or signed in again.
+    pub(crate) fn set_logged_out(&self, logged_out: bool) {
+        self.inner
+            .logged_out
+            .store(logged_out, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Refuse an authenticated call after `logout`, before it reaches the wire.
+    pub(crate) fn ensure_not_logged_out(&self) -> Result<(), AxiamError> {
+        if self
+            .inner
+            .logged_out
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(AxiamError::auth(
+                "no active session: this client logged out — call login() again",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns an error if [`Self::close`] has been called (§18.1 rule 4).
@@ -1824,5 +1877,34 @@ W10C\n\
             .build()
             .expect("build() must succeed with a valid custom CA configured");
         assert_eq!(client.base_url().as_str(), "https://iam.example.com/");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod close_tests {
+    use reqwest::cookie::CookieStore;
+
+    use super::*;
+
+    /// §18.1 rule 3: `close` leaves no cookie behind.
+    #[tokio::test]
+    async fn close_empties_the_cookie_jar() {
+        let client = AxiamClient::builder()
+            .base_url("https://axiam.example.com")
+            .unwrap()
+            .tenant_slug("acme")
+            .build()
+            .unwrap();
+        let cookie = reqwest::header::HeaderValue::from_static("axiam_access=a; Path=/");
+        client
+            .inner
+            .jar
+            .provider()
+            .set_cookies(&mut std::iter::once(&cookie), client.base_url());
+        assert!(client.inner.jar.access_token(client.base_url()).is_some());
+
+        client.close().await;
+
+        assert!(client.inner.jar.access_token(client.base_url()).is_none());
     }
 }

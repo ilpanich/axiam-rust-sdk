@@ -562,6 +562,7 @@ impl AxiamClient {
         body: &B,
         operation: &str,
     ) -> Result<SsoCompleteResult, AxiamError> {
+        let change = self.begin_session_change().await?;
         let response = self.post_federation_json_url(url, operation, body).await?;
 
         let wire: SsoLoginSuccessResponseWire = response
@@ -569,7 +570,7 @@ impl AxiamClient {
             .await
             .map_err(|e| network_err(&format!("failed to parse {operation} response"), e))?;
 
-        crate::rest::auth::absorb_session_cookies(self).await?;
+        crate::rest::auth::absorb_session_cookies(self, &change).await?;
 
         Ok(SsoCompleteResult {
             user_id: wire.user_id,

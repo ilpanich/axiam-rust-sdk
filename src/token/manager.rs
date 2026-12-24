@@ -12,7 +12,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+
+use crate::AxiamError;
 
 use crate::Sensitive;
 
@@ -49,6 +51,24 @@ pub struct TokenManager {
     /// [`TokenManager::cached_access_token`] without ever touching the
     /// async mutex.
     fast_access_cache: Arc<RwLock<Option<Sensitive<String>>>>,
+    /// Held by whoever is changing the session: a refresh for as long as its
+    /// call is on the wire, a sign-in or sign-out from before its request
+    /// until its result is stored (§9 rule 8).
+    gate: Arc<Mutex<()>>,
+    /// Counts session changes. A refresh that sees it move is abandoned.
+    epoch: Arc<watch::Sender<u64>>,
+}
+
+/// Proof that its holder is changing the session and that no refresh is on the
+/// wire; see [`TokenManager::begin_change`].
+pub(crate) type SessionChange = OwnedMutexGuard<()>;
+
+/// What a caller waiting on an abandoned refresh is told.
+pub(crate) fn overtaken() -> AxiamError {
+    AxiamError::auth(
+        "the session was replaced or ended (login, logout or close) while the token was \
+         being refreshed; the request was not replayed",
+    )
 }
 
 impl Default for TokenManager {
@@ -68,6 +88,8 @@ impl TokenManager {
                 tenant_id: None,
             })),
             fast_access_cache: Arc::new(RwLock::new(None)),
+            gate: Arc::new(Mutex::new(())),
+            epoch: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -77,7 +99,33 @@ impl TokenManager {
         Self {
             state: Arc::clone(&self.state),
             fast_access_cache: Arc::clone(&self.fast_access_cache),
+            gate: Arc::clone(&self.gate),
+            epoch: Arc::clone(&self.epoch),
         }
+    }
+
+    /// Start replacing or ending the session: every refresh in flight or
+    /// waiting is abandoned (§9 rule 8), and the returned guard keeps new ones
+    /// off the wire until it is dropped. The wait is for another sign-in or
+    /// sign-out only, never for a refresh.
+    pub(crate) async fn begin_change(&self) -> SessionChange {
+        self.epoch.send_modify(|epoch| *epoch += 1);
+        Arc::clone(&self.gate).lock_owned().await
+    }
+
+    /// The number of session changes so far.
+    pub(crate) fn epoch(&self) -> u64 {
+        *self.epoch.borrow()
+    }
+
+    /// A receiver that observes later session changes.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.epoch.subscribe()
+    }
+
+    /// The gate a refresh holds while its call is on the wire.
+    pub(crate) fn gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.gate)
     }
 
     /// Fast, non-blocking read of the currently cached access token.
@@ -97,8 +145,25 @@ impl TokenManager {
     /// the async lock (callers already hold `state.lock().await`, or use
     /// [`TokenManager::set_tokens`] for a fresh top-level assignment such as
     /// after login/verify_mfa).
+    ///
+    /// This is a new session: a refresh in flight is abandoned, its waiters
+    /// fail with [`AxiamError::Auth`] and its result is never stored.
     pub async fn set_tokens(
         &self,
+        access: Sensitive<String>,
+        refresh: Option<Sensitive<String>>,
+        exp: Option<i64>,
+        tenant_id: Option<uuid::Uuid>,
+    ) {
+        let change = self.begin_change().await;
+        self.write_tokens(&change, access, refresh, exp, tenant_id)
+            .await;
+    }
+
+    /// [`Self::set_tokens`] for a caller that already holds the change.
+    pub(crate) async fn write_tokens(
+        &self,
+        _change: &SessionChange,
         access: Sensitive<String>,
         refresh: Option<Sensitive<String>>,
         exp: Option<i64>,
@@ -120,8 +185,15 @@ impl TokenManager {
         }
     }
 
-    /// Clear all token state (used by `logout`).
+    /// Clear all token state (used by `logout`). A refresh in flight is
+    /// abandoned, as for [`Self::set_tokens`].
     pub async fn clear(&self) {
+        let change = self.begin_change().await;
+        self.erase(&change).await;
+    }
+
+    /// [`Self::clear`] for a caller that already holds the change.
+    pub(crate) async fn erase(&self, _change: &SessionChange) {
         let mut guard = self.state.lock().await;
         guard.access = None;
         guard.refresh = None;

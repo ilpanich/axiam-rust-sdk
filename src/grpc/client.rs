@@ -39,6 +39,7 @@ use crate::grpc::r#gen::{
 };
 use crate::grpc::interceptor::AuthInterceptor;
 use crate::token::TokenManager;
+use crate::token::manager::overtaken;
 use crate::token::refresh_guard::RefreshedTokens;
 
 /// A single access check request (CONTRACT.md §1) — the gRPC-transport
@@ -223,10 +224,13 @@ impl AuthzGrpcClient {
     ) -> Result<AccessDecision, AxiamError> {
         let wire_request = WireCheckAccessRequest::from(&request);
 
+        let epoch = self.token_manager.epoch();
         match self.try_check_access(wire_request.clone()).await {
             Ok(resp) => Ok(resp.into()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(status, || self.try_check_access(wire_request.clone()))
+                .refresh_and_retry(epoch, status, || {
+                    self.try_check_access(wire_request.clone())
+                })
                 .await
                 .map(Into::into),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -247,10 +251,11 @@ impl AuthzGrpcClient {
             requests: wire_requests,
         };
 
+        let epoch = self.token_manager.epoch();
         match self.try_batch_check(wire_request.clone()).await {
             Ok(results) => Ok(results.into_iter().map(Into::into).collect()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(status, || self.try_batch_check(wire_request.clone()))
+                .refresh_and_retry(epoch, status, || self.try_batch_check(wire_request.clone()))
                 .await
                 .map(|results| results.into_iter().map(Into::into).collect()),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -283,6 +288,7 @@ impl AuthzGrpcClient {
     /// exactly once; see [`refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
+        epoch: u64,
         original: tonic::Status,
         attempt: F,
     ) -> Result<T, AxiamError>
@@ -290,7 +296,14 @@ impl AuthzGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        refresh_and_retry(&self.token_manager, &self.refresh_fn, original, attempt).await
+        refresh_and_retry(
+            &self.token_manager,
+            &self.refresh_fn,
+            epoch,
+            original,
+            attempt,
+        )
+        .await
     }
 }
 
@@ -298,9 +311,14 @@ impl AuthzGrpcClient {
 /// once. The interceptor itself never performs this — it is synchronous and
 /// must not touch the async refresh mutex (Pitfall 3). Shared by
 /// `AuthzGrpcClient` and [`crate::grpc::userinfo`].
+///
+/// `epoch` is [`TokenManager::epoch`] as read **before** the first attempt: a
+/// session replaced or ended since then fails the call rather than replaying it
+/// under the new one (§9 rule 8).
 pub(crate) async fn refresh_and_retry<T, F, Fut>(
     token_manager: &TokenManager,
     refresh_fn: &RefreshFn,
+    epoch: u64,
     original: tonic::Status,
     attempt: F,
 ) -> Result<T, AxiamError>
@@ -313,6 +331,9 @@ where
     // With nothing to spend, surface the server's own UNAUTHENTICATED
     // message rather than entering the guard, which would return its
     // own generic "no refresh token available" text instead.
+    if token_manager.epoch() != epoch {
+        return Err(overtaken());
+    }
     if !token_manager.has_refresh_token().await {
         return Err(status_to_axiam_error(original));
     }
@@ -326,11 +347,16 @@ where
     let manager = token_manager.handle();
     crate::detached::run_detached(async move {
         manager
-            .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
+            .refresh_in_epoch(epoch, &observed, move |refresh_token| {
+                refresh_fn(refresh_token)
+            })
             .await
     })
     .await?;
 
+    if token_manager.epoch() != epoch {
+        return Err(overtaken());
+    }
     attempt().await.map_err(status_to_axiam_error)
 }
 

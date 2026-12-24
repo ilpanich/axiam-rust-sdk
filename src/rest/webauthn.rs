@@ -482,6 +482,7 @@ impl AxiamClient {
         // §17.1 rule 9 / §24.3 rule 4 / §25.2 rule 2: this completes a login,
         // and the subject is about to change.
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
 
         let body = SetupRegisterFinishBody {
             setup_token: setup_token.expose().clone(),
@@ -498,7 +499,7 @@ impl AxiamClient {
                 let wire: SetupLoginSuccessWire = http_response.json().await.map_err(deser_err)?;
                 // Same triple, same call as `mfa_setup_confirm` and every
                 // other login completion (§24.3 rule 2).
-                absorb_session_cookies(self).await?;
+                absorb_session_cookies(self, &change).await?;
                 // CONTRACT 1.52 N5.5 (C-12): record the gate from the
                 // response's user object rather than leaving
                 // `absorb_session_cookies`'s blanket reset to unknown.
@@ -545,6 +546,7 @@ impl AxiamClient {
         // §17.1 rule 9 / §24.3 rule 4: memo entries are keyed by subject, and
         // this call changes the subject.
         self.decision_memo().clear();
+        let change = self.begin_session_change().await?;
 
         let body = FinishBody {
             state_token: state_token.expose().clone(),
@@ -558,7 +560,7 @@ impl AxiamClient {
                 // The server sets the same axiam_access/axiam_refresh/axiam_csrf
                 // triple here as it does on a password login, so adoption is
                 // the same call.
-                absorb_session_cookies(self).await?;
+                absorb_session_cookies(self, &change).await?;
                 Ok(WebauthnLoginResult {
                     access_token: Sensitive::new(wire.access_token),
                     refresh_token: Sensitive::new(wire.refresh_token),

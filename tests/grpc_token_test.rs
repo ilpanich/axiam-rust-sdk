@@ -540,3 +540,42 @@ async fn a_cancelled_caller_does_not_take_the_refresh_with_it() {
         assert_eq!(held.calls.load(Ordering::SeqCst), 1);
     }
 }
+
+/// `clear` or `set_tokens` overtaking a refresh: the refresh is discarded, the
+/// waiting call fails and is not replayed under the new token.
+#[tokio::test]
+async fn a_replaced_session_fails_the_waiting_call_without_a_replay() {
+    for new_login in [false, true] {
+        let (script, held) = (expired_once(), HeldRefresh::default());
+        let (manager, client) = held_client(&script, &held).await;
+        let waiting = client.clone();
+        let waiting = tokio::spawn(async move { waiting.validate_token(&inspected()).await });
+        held.arrived.notified().await;
+
+        let writer = manager.clone();
+        let mut write = tokio::spawn(async move {
+            if new_login {
+                writer
+                    .set_tokens(Sensitive::new("token-b".into()), None, None, None)
+                    .await;
+            } else {
+                writer.clear().await;
+            }
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_secs(5), &mut write).await;
+        held.release.notify_one();
+        assert!(
+            early.is_ok(),
+            "new_login={new_login}: waited for the refresh"
+        );
+
+        let result = waiting.await.expect("join");
+        assert!(
+            matches!(result, Err(AxiamError::Auth { .. })),
+            "new_login={new_login}: {result:?}"
+        );
+        assert_eq!(script.calls.load(Ordering::SeqCst), 1, "no replay");
+        let now = manager.cached_access_token().map(|t| t.expose().clone());
+        assert_eq!(now.as_deref(), new_login.then_some("token-b"));
+    }
+}

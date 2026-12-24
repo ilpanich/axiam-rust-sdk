@@ -33,6 +33,10 @@ Read these before upgrading; several calls that used to succeed now fail.
 - **SSF receivers need a synchronised clock.** A SET older than the replay window, or more than
   300 seconds ahead, is refused, and a custom `ReplayStore` is asked to remember a `jti` for the
   window plus 600 seconds.
+- **A sign-in, `logout` or `close` abandons a refresh in flight.** Callers waiting on it get
+  `AxiamError::Auth`, and their requests are not replayed. This also applies when the new sign-in
+  then fails. After `logout`, authenticated calls fail with `AxiamError::Auth` without a request
+  until the next sign-in. `TokenManager::set_tokens` and `clear` behave the same way.
 
 ### Security
 
@@ -44,6 +48,9 @@ Read these before upgrading; several calls that used to succeed now fail.
   token no longer panics.
 - Cancelling the caller that started a session refresh no longer cancels it for the others. This now also
   covers the gRPC `validate_token` and `introspect_token` calls.
+- A refresh still in flight can no longer restore an earlier session's tokens or cookies after a
+  sign-in, device login, `logout` or `close` (§9 rule 8). `logout` and `close` empty the cookie jar,
+  and so does a device login.
 - An SSF SET's age is bounded on both sides (H-116).
 - A refused AMQP broker URL is no longer echoed in the `ensure_amqps` error, and the `Debug` output of
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or
