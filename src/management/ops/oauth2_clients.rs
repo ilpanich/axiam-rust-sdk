@@ -74,7 +74,10 @@ impl<'c> Oauth2Clients<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::OAuth2ClientResponse>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/oauth2-clients`

@@ -80,7 +80,10 @@ impl<'c> CaCertificates<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::CaCertificate>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/organizations/{org_id}/ca-certificates`
@@ -250,7 +253,10 @@ impl<'c> CaCertificates<'c> {
         tenant_id: Uuid,
         start: PageRequest,
     ) -> Result<Vec<models::CaCertificate>, AxiamError> {
-        collect_pages(start, |p| self.list_signing_cas(tenant_id, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_signing_cas(tenant_id, p)).await
     }
 
     /// `POST /api/v1/organizations/{org_id}/tenants/{tenant_id}/signing-cas`

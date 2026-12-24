@@ -670,6 +670,8 @@ impl AxiamClient {
     where
         F: FnOnce(&DeviceAuthorization),
     {
+        // A login, logout or close ends the polling (§9 rule 10).
+        let polled_under = self.current_session();
         let configuration = match params.configuration {
             Some(c) => c,
             None => self.oidc_discover().await?,
@@ -716,6 +718,9 @@ impl AxiamClient {
             }
 
             sleeper.sleep(wait).await;
+            // §18.1 rule 4: nothing is sent for a client closed meanwhile.
+            self.ensure_open()?;
+            self.ensure_same_session(polled_under)?;
             if now() >= deadline {
                 return Err(device_expired());
             }

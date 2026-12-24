@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::Sensitive;
+use crate::client::SignIn;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
 use crate::rest::LoginResult;
 use crate::rest::auth::{
@@ -435,7 +436,7 @@ impl AxiamClient {
             setup_token: setup_token.expose().clone(),
         };
         let response = self
-            .webauthn_post_no_session(SETUP_REGISTER_START_PATH, &body)
+            .webauthn_post_no_session(SETUP_REGISTER_START_PATH, &body, None)
             .await?;
         match response.status().as_u16() {
             200 => {
@@ -482,7 +483,7 @@ impl AxiamClient {
         // §17.1 rule 9 / §24.3 rule 4 / §25.2 rule 2: this completes a login,
         // and the subject is about to change.
         self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
 
         let body = SetupRegisterFinishBody {
             setup_token: setup_token.expose().clone(),
@@ -491,7 +492,7 @@ impl AxiamClient {
             response,
         };
         let http_response = self
-            .webauthn_post_no_session(SETUP_REGISTER_FINISH_PATH, &body)
+            .webauthn_post_no_session(SETUP_REGISTER_FINISH_PATH, &body, Some(&sign_in))
             .await?;
 
         match http_response.status().as_u16() {
@@ -499,13 +500,7 @@ impl AxiamClient {
                 let wire: SetupLoginSuccessWire = http_response.json().await.map_err(deser_err)?;
                 // Same triple, same call as `mfa_setup_confirm` and every
                 // other login completion (§24.3 rule 2).
-                absorb_session_cookies(self, &change).await?;
-                // CONTRACT 1.52 N5.5 (C-12): record the gate from the
-                // response's user object rather than leaving
-                // `absorb_session_cookies`'s blanket reset to unknown.
-                if let Some(user) = &wire.user {
-                    self.set_principal_scope(Some(user.principal_scope()));
-                }
+                absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
                 Ok(LoginResult::success(wire.session_id, wire.expires_in))
             }
             status => Err(map_error_response(status, http_response).await),
@@ -546,13 +541,19 @@ impl AxiamClient {
         // §17.1 rule 9 / §24.3 rule 4: memo entries are keyed by subject, and
         // this call changes the subject.
         self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
 
         let body = FinishBody {
             state_token: state_token.expose().clone(),
             response,
         };
-        let http_response = self.webauthn_post(path, &body).await?;
+        let http_response = self
+            .send_sign_in(&sign_in, self.webauthn_request(path, &body))
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("webauthn request failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
 
         match http_response.status().as_u16() {
             200 => {
@@ -560,7 +561,7 @@ impl AxiamClient {
                 // The server sets the same axiam_access/axiam_refresh/axiam_csrf
                 // triple here as it does on a password login, so adoption is
                 // the same call.
-                absorb_session_cookies(self, &change).await?;
+                absorb_session_cookies(self, sign_in, None).await?;
                 Ok(WebauthnLoginResult {
                     access_token: Sensitive::new(wire.access_token),
                     refresh_token: Sensitive::new(wire.refresh_token),
@@ -584,6 +585,15 @@ impl AxiamClient {
         path: &str,
         body: &B,
     ) -> Result<reqwest::Response, AxiamError> {
+        self.send_current(self.webauthn_request(path, body))
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("webauthn request failed: {e}"),
+                source: Some(Box::new(e)),
+            })
+    }
+
+    fn webauthn_request<B: Serialize>(&self, path: &str, body: &B) -> reqwest::RequestBuilder {
         self.http()
             .post(self.url(path))
             .maybe_csrf_header(self)
@@ -597,12 +607,6 @@ impl AxiamClient {
             // normal", §5.2.2 rule 4).
             .tenant_headers_of(self)
             .json(body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("webauthn request failed: {e}"),
-                source: Some(Box::new(e)),
-            })
     }
 
     /// POST a JSON body for the two `setup/register/*` operations, which take
@@ -629,21 +633,25 @@ impl AxiamClient {
         &self,
         path: &str,
         body: &B,
+        sign_in: Option<&SignIn>,
     ) -> Result<reqwest::Response, AxiamError> {
-        self.http()
+        let request = self
+            .http()
             .post(self.url(path))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
             // outgoing request, even this sessionless pair — distinct from
             // the CSRF/cookie omission just above, which is deliberate.
             .header("X-Tenant-ID", self.tenant_header_value())
             .header(reqwest::header::COOKIE, "")
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("webauthn request failed: {e}"),
-                source: Some(Box::new(e)),
-            })
+            .json(body);
+        let sent = match sign_in {
+            Some(sign_in) => self.send_sign_in(sign_in, request).await,
+            None => self.send_current(request).await,
+        };
+        sent.map_err(|e| AxiamError::Network {
+            message: format!("webauthn request failed: {e}"),
+            source: Some(Box::new(e)),
+        })
     }
 
     /// §24.1: `register/*` needs a session, and the refusal is raised
@@ -654,7 +662,7 @@ impl AxiamClient {
     /// has never kept one, and a second source of truth for "am I signed in" is
     /// a second thing to get out of step with the jar.
     fn require_webauthn_session(&self, operation: &str) -> Result<(), AxiamError> {
-        if self.inner.jar.access_token(&self.inner.base_url).is_none() {
+        if self.cookies().access_token(&self.inner.base_url).is_none() {
             return Err(AxiamError::Auth {
                 message: format!(
                     "{operation} requires an authenticated session: enrol a passkey while \

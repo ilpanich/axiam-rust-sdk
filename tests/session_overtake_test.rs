@@ -362,15 +362,24 @@ async fn refresh_in_flight_then_login_leaves_only_the_new_session() {
     );
 }
 
+/// §9 rule 9: the logout waits for the refresh on the wire and signs out what it
+/// rotated; the refresh's own caller is told at once.
 #[tokio::test]
 async fn refresh_in_flight_then_logout_leaves_nobody() {
     let (script, client, refresh) = with_refresh_in_flight().await;
 
     let logout = client.clone();
-    let (early, result) = while_held(&script, async move { logout.logout().await }).await;
-    assert!(early, "logout waited for a hanging refresh");
-    result.expect("logout");
+    let leaving = tokio::spawn(async move { logout.logout().await });
     assert_auth(refresh.await.expect("join"), "the overtaken refresh");
+    assert!(
+        !leaving.is_finished(),
+        "logout did not wait for the refresh"
+    );
+    assert_eq!(script.requests("/api/v1/auth/logout"), 0);
+    script.release_refresh.notify_one();
+    leaving.await.expect("join").expect("logout");
+    let (cookie, _, _) = script.last("/api/v1/auth/logout");
+    assert!(cookie.contains(&script.a_rotated.access), "{cookie}");
 
     assert_auth(check(&client).await, "check after logout");
     assert_eq!(script.requests("/api/v1/authz/check"), 0, "no wire call");
@@ -423,11 +432,13 @@ async fn every_waiter_of_an_overtaken_refresh_fails() {
     }
 
     let logout = client.clone();
-    let (_, result) = while_held(&script, async move { logout.logout().await }).await;
-    result.expect("logout");
-
+    let leaving = tokio::spawn(async move { logout.logout().await });
+    // Both waiters are told at once, while the call is still on the wire.
     assert_auth(first.await.expect("join"), "leader");
     assert_auth(second.await.expect("join"), "waiter");
+    script.release_refresh.notify_one();
+    leaving.await.expect("join").expect("logout");
+
     assert_eq!(script.requests("/api/v1/auth/refresh"), 1);
 }
 

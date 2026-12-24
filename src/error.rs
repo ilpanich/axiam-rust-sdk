@@ -163,6 +163,45 @@ pub enum AxiamError {
 }
 
 impl AxiamError {
+    /// The same failure for a second caller. An underlying transport error
+    /// cannot be copied; its text is already in the message.
+    pub(crate) fn replicate(&self) -> Self {
+        match self {
+            Self::Auth {
+                message,
+                oauth,
+                reason,
+                set_reason,
+                retry_after,
+            } => Self::Auth {
+                message: message.clone(),
+                oauth: oauth.clone(),
+                reason: *reason,
+                set_reason: *set_reason,
+                retry_after: *retry_after,
+            },
+            Self::Authz {
+                kind,
+                message,
+                action,
+                resource_id,
+                reason_code,
+            } => Self::Authz {
+                kind: *kind,
+                message: message.clone(),
+                action: action.clone(),
+                resource_id: resource_id.clone(),
+                reason_code: reason_code.clone(),
+            },
+            Self::Network { message, .. } => Self::Network {
+                message: message.clone(),
+                source: None,
+            },
+        }
+    }
+}
+
+impl AxiamError {
     /// Build an [`AxiamError::Auth`] carrying just a message — the public
     /// constructor to use instead of a struct-variant literal, so that adding
     /// a field to the variant stays additive (see the type-level docs).

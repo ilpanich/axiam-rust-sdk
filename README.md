@@ -303,20 +303,24 @@ assert!(client.can("read", id, None).await.is_err());
 
 After `close()` the client holds no token and no cookie.
 
-### Refresh and a change of session (§9 rule 8)
+### A change of session (§9 rules 8 to 10)
 
-A sign-in of any kind, `logout()` or `close()` made while a `refresh()` is on the wire abandons it:
-the request is dropped, nothing from it is stored, the callers waiting on it get
-`AxiamError::Auth`, and their requests are not replayed under the new session. It is abandoned even
-if the new sign-in then fails, and the earlier session may then need signing in again. A request
-belongs to the session it was first sent under: after a change, a late `401` or a retry gives
-`AxiamError::Auth` and nothing is sent again.
+Each session has its own cookies, CSRF token and refresh. A sign-in replaces them in one step, and
+only once it has succeeded: a failed or MFA-challenged sign-in leaves the earlier session as it was.
+A request, retry, auto-paged listing, manifest operation or device or CIBA polling loop belongs to
+the session it started under. After a sign-in, `logout()` or `close()` it sends nothing more and
+returns `AxiamError::Auth` (a closed client may answer with its own error), and the answer of an
+earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
+returns an error and signs nobody in. A REST call answered `401`, `check_access` included, refreshes
+once and is sent again.
 
 **`logout()` ends the local session whatever the server answers** (§9 rule 9): tokens, cookies and
-CSRF token are dropped also when it returns an error, and until the next sign-in an authenticated
-call fails without a request. In a browser the `httpOnly` cookies belong to the browser; only the
-server's answer expires them. Sign-ins and `logout` take turns, so one can wait for another, never
-for a refresh.
+CSRF token are dropped at once, and until the next sign-in an authenticated call fails without a
+request. It then waits for a REST refresh already on the wire (bounded by the request timeout) and
+signs out what that rotated. When the access token is gone or the server answers `401`, it refreshes
+once for itself and sends the logout; a refresh refused with `401` counts as logged out. Any other
+refusal or failure is returned as the error. In a browser the `httpOnly` cookies belong to the
+browser; only the server's answer expires them.
 
 ### Telemetry hooks (§19)
 

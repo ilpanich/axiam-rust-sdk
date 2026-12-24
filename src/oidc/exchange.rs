@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::Sensitive;
+use crate::client::SignIn;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
 use crate::rest::auth::CsrfHeaderExt;
 
@@ -775,12 +776,13 @@ impl AxiamClient {
         path: &str,
         op: &str,
         body: &B,
+        sign_in: Option<&SignIn>,
     ) -> Result<reqwest::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)
             .expect("federation path is a well-formed relative URL literal");
-        self.post_federation_json_url(url, op, body).await
+        self.post_federation_json_url(url, op, body, sign_in).await
     }
 
     /// [`Self::post_federation_json`] for a caller that already holds the
@@ -790,16 +792,19 @@ impl AxiamClient {
         url: url::Url,
         op: &str,
         body: &B,
+        sign_in: Option<&SignIn>,
     ) -> Result<reqwest::Response, AxiamError> {
-        let response = self
+        let request = self
             .http()
             .post(url)
             .header("X-Tenant-ID", self.tenant_header_value())
             .maybe_csrf_header(self)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| network_err(&format!("{op} request failed"), e))?;
+            .json(body);
+        let response = match sign_in {
+            Some(sign_in) => self.send_sign_in(sign_in, request).await,
+            None => self.send_current(request).await,
+        }
+        .map_err(|e| network_err(&format!("{op} request failed"), e))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -1128,7 +1133,7 @@ impl AxiamClient {
         };
 
         let response = self
-            .post_federation_json(SSO_START_PATH, "sso_start", &body)
+            .post_federation_json(SSO_START_PATH, "sso_start", &body, None)
             .await?;
 
         let wire: OidcStartResponseWire = response
@@ -1176,9 +1181,9 @@ impl AxiamClient {
             code: &params.code,
         };
 
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
         let response = self
-            .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body)
+            .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body, Some(&sign_in))
             .await?;
 
         let wire: SsoLoginSuccessResponseWire = response
@@ -1188,12 +1193,11 @@ impl AxiamClient {
 
         // Addendum judgment call 16 / §4 + §3: mark the session authenticated
         // by running the *same* post-login sync login()/verify_mfa() run —
-        // seed the token manager from the jar, resolve tenant_id/org_id from
-        // the verified access token, and cache the CSRF token. Without this a
-        // caller holds a live server-side session the client knows nothing
-        // about, and a subsequent refresh() fails with "no access token to
-        // refresh".
-        crate::rest::auth::absorb_session_cookies(self, &change).await?;
+        // seed the token manager from the sign-in's cookies, resolve
+        // tenant_id/org_id from the verified access token, and cache the CSRF
+        // token. Without this a caller holds a live server-side session the
+        // client knows nothing about.
+        crate::rest::auth::absorb_session_cookies(self, sign_in, None).await?;
 
         Ok(SsoCompleteResult {
             user_id: wire.user_id,

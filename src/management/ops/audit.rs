@@ -128,7 +128,10 @@ impl<'c> Audit<'c> {
         filter: &AuditListFilter,
         start: PageRequest,
     ) -> Result<Vec<models::AuditLogEntry>, AxiamError> {
-        collect_pages(start, |p| self.list(filter, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(filter, p)).await
     }
 
     /// `GET /api/v1/audit-logs/system`
@@ -178,6 +181,9 @@ impl<'c> Audit<'c> {
         filter: &AuditListSystemFilter,
         start: PageRequest,
     ) -> Result<Vec<models::AuditLogEntry>, AxiamError> {
-        collect_pages(start, |p| self.list_system(filter, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_system(filter, p)).await
     }
 }

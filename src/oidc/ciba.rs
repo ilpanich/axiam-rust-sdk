@@ -767,6 +767,8 @@ impl AxiamClient {
             .clock
             .clone()
             .unwrap_or_else(|| Arc::new(SystemCibaClock));
+        // A login, logout or close ends the polling (§9 rule 10).
+        let polled_under = self.current_session();
         let configuration = match params.configuration {
             Some(c) => c,
             None => self.oidc_discover().await?,
@@ -783,6 +785,8 @@ impl AxiamClient {
                 return Err(expired_token());
             }
             clock.sleep(wait).await;
+            self.ensure_open()?;
+            self.ensure_same_session(polled_under)?;
             match self
                 .ciba_poll_step(
                     CibaPollParams {

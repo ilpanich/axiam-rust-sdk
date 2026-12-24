@@ -244,7 +244,7 @@ impl AxiamClient {
         let (state, ke1) = ClientLoginState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
 
-        let response = self
+        let request = self
             .http()
             .post(self.url(LOGIN_START_PATH))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
@@ -254,8 +254,9 @@ impl AxiamClient {
                 workspace: self.workspace_body(),
                 username_or_email: username_or_email.to_string(),
                 ke1,
-            })
-            .send()
+            });
+        let response = self
+            .send_current(request)
             .await
             .map_err(|e| AxiamError::Network {
                 message: format!("OPAQUE login/start request failed: {e}"),
@@ -290,8 +291,8 @@ impl AxiamClient {
             }
         };
 
-        let change = self.begin_session_change().await?;
-        let response = self
+        let sign_in = self.sign_in()?;
+        let request = self
             .http()
             .post(self.url(LOGIN_FINISH_PATH))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
@@ -300,31 +301,26 @@ impl AxiamClient {
             .json(&LoginFinishRequest {
                 opaque_session: started.opaque_session,
                 ke3: finished.ke3,
-            })
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("OPAQUE login/finish request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            });
+        let response =
+            self.send_sign_in(&sign_in, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("OPAQUE login/finish request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
 
         match response.status().as_u16() {
             200 => {
                 let wire: FinishSuccessResponse =
                     response.json().await.map_err(super::auth::deser_err)?;
-                absorb_session_cookies(self, &change).await?;
-                // CONTRACT 1.52 N5.5 (C-12): record the gate from the
-                // response's user object rather than leaving
-                // `absorb_session_cookies`'s blanket reset to unknown.
-                if let Some(user) = &wire.user {
-                    self.set_principal_scope(Some(user.principal_scope()));
-                }
+                absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
                 Ok(LoginResult::success(wire.session_id, wire.expires_in))
             }
             202 => {
                 let wire: FinishMfaRequiredResponse =
                     response.json().await.map_err(super::auth::deser_err)?;
-                self.set_pending_mfa_challenge(Sensitive::new(wire.challenge_token.clone()));
+                self.challenge(&sign_in, Sensitive::new(wire.challenge_token.clone()))?;
                 Ok(LoginResult::mfa_required(
                     wire.challenge_token,
                     wire.available_methods,
@@ -418,7 +414,7 @@ impl AxiamClient {
         let (state, request) = ClientRegistrationState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
 
-        let response = self
+        let request = self
             .http()
             .post(self.url(REGISTER_START_PATH))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
@@ -427,8 +423,9 @@ impl AxiamClient {
             .json(&RegisterStartRequest {
                 workspace,
                 registration_request: request,
-            })
-            .send()
+            });
+        let response = self
+            .send_current(request)
             .await
             .map_err(|e| AxiamError::Network {
                 message: format!("OPAQUE register/start request failed: {e}"),

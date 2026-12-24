@@ -597,3 +597,32 @@ async fn device_poll_sends_the_device_code_grant_type() {
         Some(DEVICE_CODE)
     );
 }
+
+/// §18.1 rule 4: a client closed while a device grant is being polled sends no
+/// further poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_client_stops_polling() {
+    let server = MockServer::start().await;
+    mount_discovery(&server).await;
+    mount_device_authorization(&server, device_authorization_body(json!({}))).await;
+    mount_token_script(&server, vec![success()]).await;
+
+    let client = build_client(&server.uri(), false);
+    let closing = client.clone();
+    let result = client
+        .device_login(DeviceLoginParams::default(), move |_| {
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::block_in_place(|| handle.block_on(closing.close()));
+        })
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    let polls = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/oauth2/token"))
+        .count();
+    assert_eq!(polls, 0, "a poll left a closed client");
+}

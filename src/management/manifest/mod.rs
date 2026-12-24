@@ -219,8 +219,11 @@ impl<'c> Manifest<'c> {
     /// What reconciling `manifest` would do. **Issues no writes.**
     pub async fn plan(&self, manifest: &ManagementManifest) -> Result<ManagementPlan, AxiamError> {
         validate(manifest)?;
-        let snapshot = self.read(manifest).await?;
-        let (plan, _, _) = self.compute(manifest, &snapshot)?;
+        // Every request belongs to the session this started in (§9 rule 10).
+        let client = self.client.pinned();
+        let this = Manifest { client: &client };
+        let snapshot = this.read(manifest).await?;
+        let (plan, _, _) = this.compute(manifest, &snapshot)?;
         Ok(plan)
     }
 
@@ -230,9 +233,12 @@ impl<'c> Manifest<'c> {
     /// applying twice converges (§27.6 rule 6).
     pub async fn apply(&self, manifest: &ManagementManifest) -> Result<ApplyReport, AxiamError> {
         validate(manifest)?;
-        let snapshot = self.read(manifest).await?;
-        let (plan, mut resolved, steps) = self.compute(manifest, &snapshot)?;
-        self.execute(plan, steps, &mut resolved).await
+        // Every request belongs to the session this started in (§9 rule 10).
+        let client = self.client.pinned();
+        let this = Manifest { client: &client };
+        let snapshot = this.read(manifest).await?;
+        let (plan, mut resolved, steps) = this.compute(manifest, &snapshot)?;
+        this.execute(plan, steps, &mut resolved).await
     }
 
     // -----------------------------------------------------------------

@@ -224,13 +224,11 @@ impl AuthzGrpcClient {
     ) -> Result<AccessDecision, AxiamError> {
         let wire_request = WireCheckAccessRequest::from(&request);
 
-        let epoch = self.token_manager.epoch();
+        let sent = sent(&self.token_manager);
         match self.try_check_access(wire_request.clone()).await {
             Ok(resp) => Ok(resp.into()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(epoch, status, || {
-                    self.try_check_access(wire_request.clone())
-                })
+                .refresh_and_retry(sent, status, || self.try_check_access(wire_request.clone()))
                 .await
                 .map(Into::into),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -251,11 +249,11 @@ impl AuthzGrpcClient {
             requests: wire_requests,
         };
 
-        let epoch = self.token_manager.epoch();
+        let sent = sent(&self.token_manager);
         match self.try_batch_check(wire_request.clone()).await {
             Ok(results) => Ok(results.into_iter().map(Into::into).collect()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(epoch, status, || self.try_batch_check(wire_request.clone()))
+                .refresh_and_retry(sent, status, || self.try_batch_check(wire_request.clone()))
                 .await
                 .map(|results| results.into_iter().map(Into::into).collect()),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -288,7 +286,7 @@ impl AuthzGrpcClient {
     /// exactly once; see [`refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
-        epoch: u64,
+        sent: Sent,
         original: tonic::Status,
         attempt: F,
     ) -> Result<T, AxiamError>
@@ -299,7 +297,7 @@ impl AuthzGrpcClient {
         refresh_and_retry(
             &self.token_manager,
             &self.refresh_fn,
-            epoch,
+            sent,
             original,
             attempt,
         )
@@ -307,18 +305,31 @@ impl AuthzGrpcClient {
     }
 }
 
+/// What a request was sent with: the session's number and its access token.
+pub(crate) type Sent = (u64, String);
+
+/// Read [`Sent`] for a request about to be made.
+pub(crate) fn sent(token_manager: &TokenManager) -> Sent {
+    let epoch = token_manager.epoch();
+    let observed = token_manager
+        .cached_access_token()
+        .map(|t| t.expose().clone())
+        .unwrap_or_default();
+    (epoch, observed)
+}
+
 /// Drive the shared single-flight refresh (§9) then retry `attempt` exactly
 /// once. The interceptor itself never performs this — it is synchronous and
 /// must not touch the async refresh mutex (Pitfall 3). Shared by
 /// `AuthzGrpcClient` and [`crate::grpc::userinfo`].
 ///
-/// `epoch` is [`TokenManager::epoch`] as read **before** the first attempt: a
-/// session replaced or ended since then fails the call rather than replaying it
-/// under the new one (§9 rule 8).
+/// [`Sent`] is read **before** the first attempt: a session replaced or ended
+/// since then fails the call rather than replaying it under the new one (§9
+/// rule 8), and a token refreshed since then is not refreshed again.
 pub(crate) async fn refresh_and_retry<T, F, Fut>(
     token_manager: &TokenManager,
     refresh_fn: &RefreshFn,
-    epoch: u64,
+    (epoch, observed): Sent,
     original: tonic::Status,
     attempt: F,
 ) -> Result<T, AxiamError>
@@ -334,24 +345,17 @@ where
     if token_manager.epoch() != epoch {
         return Err(overtaken());
     }
-    if !token_manager.has_refresh_token().await {
+    if !token_manager.has_refresh_token() {
         return Err(status_to_axiam_error(original));
     }
 
-    let observed = token_manager
-        .cached_access_token()
-        .map(|t| t.expose().clone())
-        .unwrap_or_default();
-
     let refresh_fn = Arc::clone(refresh_fn);
-    let manager = token_manager.handle();
-    crate::detached::run_detached(async move {
-        manager
-            .refresh_in_epoch(epoch, &observed, move |refresh_token| {
-                refresh_fn(refresh_token)
-            })
-            .await
-    })
+    let call = token_manager.enter(epoch);
+    crate::detached::run_detached(call.run(
+        observed,
+        move |refresh_token| refresh_fn(refresh_token),
+        true,
+    ))
     .await?;
 
     if token_manager.epoch() != epoch {

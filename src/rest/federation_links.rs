@@ -251,10 +251,13 @@ impl AxiamClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.map_err(|e| AxiamError::Network {
-            message: format!("{operation}: request failed: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        let response = self
+            .send_current(request)
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("{operation}: request failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(response);

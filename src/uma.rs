@@ -481,10 +481,12 @@ impl AxiamClient {
             request = request.json(body);
         }
 
-        request.send().await.map_err(|e| AxiamError::Network {
-            message: format!("UMA protection API request failed: {e}"),
-            source: Some(Box::new(e)),
-        })
+        self.send_current(request)
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("UMA protection API request failed: {e}"),
+                source: Some(Box::new(e)),
+            })
     }
 
     async fn uma_protection_json<R, B>(

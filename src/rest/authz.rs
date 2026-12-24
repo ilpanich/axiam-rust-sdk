@@ -191,22 +191,10 @@ impl AxiamClient {
         self.ensure_open()?;
         self.ensure_not_logged_out()?;
         let body = BatchCheckRequestBody { checks: requests };
-        let client = self.clone();
-
-        let epoch = self.token_manager().epoch();
         let wire: BatchCheckResponseWire = self
-            .runner("batch_check")
-            .run(|attempt| {
-                let client = client.clone();
-                let body_ref = &body;
-                async move {
-                    client.ensure_same_session(epoch)?;
-                    client
-                        .send_authz_post("batch_check", BATCH_CHECK_PATH, body_ref, attempt)
-                        .await
-                }
-            })
-            .await?;
+            .send_authz("batch_check", BATCH_CHECK_PATH, &body)
+            .await?
+            .1;
 
         Ok(wire.results)
     }
@@ -235,27 +223,62 @@ impl AxiamClient {
             return Ok(hit);
         }
 
-        let client = self.clone();
-        // §9 rule 8: a §16 retry is a replay too.
-        let epoch = self.token_manager().epoch();
-        let decision = self
-            .runner("check_access")
-            .run(|attempt| {
-                let client = client.clone();
-                async move {
-                    client.ensure_same_session(epoch)?;
-                    client
-                        .send_authz_post("check_access", CHECK_PATH, request, attempt)
-                        .await
-                }
-            })
-            .await?;
+        let (epoch, decision): (u64, AccessDecision) =
+            self.send_authz("check_access", CHECK_PATH, request).await?;
 
         // Only a decision the server actually returned is memoized: reaching
         // here means `Ok`, so §17.1 rule 7's ban on negative-caching a failure
-        // is structural rather than a check that could be forgotten.
-        memo.put_at(key, &decision, crate::time::Instant::now());
+        // is structural rather than a check that could be forgotten. And only
+        // the session that asked keeps it (§17.1 rule 9).
+        self.if_current(epoch, || {
+            memo.put_at(key, &decision, crate::time::Instant::now());
+        });
         Ok(decision)
+    }
+
+    /// An authz POST of the current session: §16 retries, and on a `401` one
+    /// §9 refresh and one replay. Returns the session's number with the answer.
+    async fn send_authz<B, R>(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        body: &B,
+    ) -> Result<(u64, R), AxiamError>
+    where
+        B: Serialize + ?Sized,
+        R: for<'de> Deserialize<'de>,
+    {
+        // Read before the token: a sign-in or logout from here on overtakes
+        // this call, its retries and its replay.
+        let epoch = self.session_epoch();
+        let sent_with = self.token_manager().cached_access_token();
+        let client = self.clone();
+        let first = self
+            .runner(operation)
+            .run(|attempt| {
+                let client = client.clone();
+                async move {
+                    client
+                        .send_authz_post::<B, R>(operation, path, body, epoch, attempt)
+                        .await
+                }
+            })
+            .await;
+
+        match first {
+            // A device token has nothing to refresh, and a client with no
+            // session has nothing to refresh it with.
+            Err(AxiamError::Auth { .. })
+                if sent_with.is_some() && !self.holds_bearer_credential() =>
+            {
+                self.refresh_in(epoch, sent_with).await?;
+                self.send_authz_post::<B, R>(operation, path, body, epoch, 2)
+                    .await
+                    .map(|answer| (epoch, answer))
+                    .map_err(|attempt| attempt.err)
+            }
+            other => other.map(|answer| (epoch, answer)),
+        }
     }
 
     /// A §16 runner bound to this client's telemetry sink and retry switch.
@@ -281,6 +304,7 @@ impl AxiamClient {
         operation: &'static str,
         path: &'static str,
         body: &B,
+        epoch: u64,
         attempt: u32,
     ) -> Result<R, Attempt>
     where
@@ -309,7 +333,7 @@ impl AxiamClient {
             });
         };
 
-        let response = match self
+        let request = self
             .http()
             .post(self.authz_url(path))
             // §5 rule 2 and, when this handle acts on a tenant, §5.2 rule 1.
@@ -320,10 +344,11 @@ impl AxiamClient {
             // same way `refresh`/`logout` do (§3) — the server's CSRF
             // protection covers state-changing verbs including authz POSTs.
             .maybe_csrf_header(self)
-            .json(body)
-            .send()
-            .await
-        {
+            .json(body);
+        // The last step before the request leaves: its session, or nothing
+        // (§9 rules 8 and 10).
+        let jar = self.cookies_of(epoch).map_err(Attempt::bare)?;
+        let response = match AxiamClient::send_on(&jar, request).await {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);

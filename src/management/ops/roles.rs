@@ -64,7 +64,10 @@ impl<'c> Roles<'c> {
     /// if `total` disagrees, so a misreporting server costs one wasted request
     /// rather than an unbounded loop.
     pub async fn list_all(&self, start: PageRequest) -> Result<Vec<models::Role>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/roles`

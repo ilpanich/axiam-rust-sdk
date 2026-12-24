@@ -1548,7 +1548,11 @@ def emit_list_all(method: str, args: list[str], canonical: str, public_ty: str) 
         "wasted request rather than an unbounded loop.", "    ")
     out.append(sig)
     call_args = ", ".join(forward + ["p"]) if forward else "p"
-    out.append(f"        collect_pages(start, |p| self.{method}({call_args})).await")
+    # Every page belongs to the session the walk started in (§9 rule 10).
+    out.append("        let client = self.client.pinned();")
+    out.append("        let mut pinned = *self;")
+    out.append("        pinned.client = &client;")
+    out.append(f"        collect_pages(start, |p| pinned.{method}({call_args})).await")
     out.append("    }")
     out.append("")
     return out

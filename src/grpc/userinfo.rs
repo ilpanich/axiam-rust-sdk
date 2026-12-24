@@ -100,11 +100,11 @@ impl UserInfoGrpcClient {
     /// before any wire call). On `UNAUTHENTICATED`, drives the shared
     /// single-flight refresh (§9) and retries exactly once.
     pub async fn get_user_info(&self) -> Result<UserInfo, AxiamError> {
-        let epoch = self.token_manager.epoch();
+        let sent = crate::grpc::client::sent(&self.token_manager);
         match self.try_get_user_info().await {
             Ok(resp) => Ok(resp.into()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(epoch, status, || self.try_get_user_info())
+                .refresh_and_retry(sent, status, || self.try_get_user_info())
                 .await
                 .map(Into::into),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -123,7 +123,7 @@ impl UserInfoGrpcClient {
     /// once; see [`crate::grpc::client::refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
-        epoch: u64,
+        sent: crate::grpc::client::Sent,
         original: tonic::Status,
         attempt: F,
     ) -> Result<T, AxiamError>
@@ -134,7 +134,7 @@ impl UserInfoGrpcClient {
         refresh_and_retry(
             &self.token_manager,
             &self.refresh_fn,
-            epoch,
+            sent,
             original,
             attempt,
         )

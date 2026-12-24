@@ -37,17 +37,29 @@ Read these before upgrading; several calls that used to succeed now fail.
   DPoP `leeway_secs` or SSF `replay_window` above 365 days (`MAX_TOLERANCE`) is an error. Before,
   some were replaced by the default without a word and others switched the freshness check off.
   `WebhookVerifyError` has a new variant, `ToleranceTooLarge`.
-- **A sign-in, `logout` or `close` abandons a refresh in flight.** Callers waiting on it get
-  `AxiamError::Auth`, and their requests are not replayed. This also applies when the new sign-in
-  then fails. A request whose `401` or retry comes after such a change fails with
-  `AxiamError::Auth` instead of being sent again. `TokenManager::set_tokens` and `clear` behave the
-  same way.
+- **A sign-in, `logout` or `close` ends what the earlier session had under way.** Callers waiting on
+  its refresh get `AxiamError::Auth` and their requests are not replayed; a request's late `401` or
+  retry, an auto-paged listing, a manifest `plan` or `apply` and a `device_login` or `ciba_await`
+  poll stop with the same error. A sign-in that fails changes nothing. A login that `logout` or
+  `close` overtook returns an error and signs nobody in. `TokenManager::set_tokens` and `clear`
+  end a session in the same way, and `set_tokens` replaces the whole session: a refresh token not
+  passed to it is gone.
 - **`logout` ends the local session whatever the server answers**, also on a refusal or a timeout,
   which it still returns as the error. Before, the client stayed signed in. Authenticated calls then
   fail with `AxiamError::Auth` without a request until the next sign-in.
+- **`logout` may wait and may send a refresh.** It waits for a REST refresh on the wire, and with an
+  expired access token or a `401` it refreshes once before logging out; a refresh refused with `401`
+  counts as success.
+- **`check_access`, `can` and `batch_check` now refresh on a `401`** and are sent once more
+  (contract section 9 rule 1).
 
 ### Security
 
+- One cookie store per session: a late answer of an earlier session can no longer set cookies or a
+  CSRF token in the current one, and its decisions are never memoised. A late `logout` answer leaves
+  a newer sign-in alone. The federation browser-binding cookie is carried across; any other cookie
+  the server or a proxy set (a load balancer's affinity cookie, say) now starts empty with each
+  sign-in and `logout`.
 - A route guard must state its audience, and refuses a UMA permission token unless opted in (H-059).
 - A JWK is used only if it is an Ed25519 key whose `alg` is absent or `EdDSA` (CA-07).
 - An empty AMQP signing key is refused. A token without a non-empty string `sub` is refused (access,

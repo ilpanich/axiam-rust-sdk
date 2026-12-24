@@ -28,7 +28,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::AxiamError;
-use crate::retry::Attempt;
 
 /// Keeps the browser from attaching its same-origin credentials (the HttpOnly
 /// `axiam_*` session cookie) to a request that must not carry them: `/oauth2/*`,
@@ -51,9 +50,10 @@ impl OmitBrowserCredentials for reqwest::RequestBuilder {
         }
     }
 }
+use crate::cookies::CookieJar;
 use crate::token::TokenManager;
 use crate::token::jwks::JwksVerifier;
-use crate::token::manager::SessionChange;
+use crate::token::manager::{Detached, TokenState};
 
 /// The header an organization-level principal names its acting tenant in —
 /// CONTRACT.md §5.2 rule 1. Distinct from `X-Tenant-ID` (§5 rule 2), which the
@@ -541,7 +541,7 @@ reason: None,
             });
         }
 
-        let jar = crate::cookies::CookieJar::new();
+        let jar = std::sync::RwLock::new(CookieJar::new());
         // CONTRACT.md §6.2 rule 5: the group this client's REST handshakes
         // negotiated. Stays empty in the browser, which owns TLS.
         let kex = crate::pq::KexDiagnostics::default();
@@ -594,7 +594,6 @@ reason: None,
             let connect_timeout = self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
             let request_timeout = self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
             let mut client_builder = reqwest::Client::builder()
-                .cookie_provider(jar.provider())
                 .redirect(redirect_policy)
                 .connect_timeout(connect_timeout)
                 .timeout(request_timeout);
@@ -726,6 +725,7 @@ reason: None,
                 rest_pq,
             }),
             acting_tenant: self.acting_tenant,
+            pinned: None,
         })
     }
 }
@@ -862,7 +862,7 @@ pub(crate) struct AxiamClientInner {
     /// of their own and MUST NOT carry the session (CONTRACT.md §28.12.2
     /// rules 2-3).
     pub(crate) http_bare: reqwest::Client,
-    pub(crate) jar: crate::cookies::CookieJar,
+    pub(crate) jar: std::sync::RwLock<CookieJar>,
     pub(crate) base_url: url::Url,
     pub(crate) tenant: TenantIdentifier,
     pub(crate) org: Option<OrgIdentifier>,
@@ -982,6 +982,23 @@ pub(crate) struct AxiamClientInner {
     pub(crate) oidc_refresh_inflight: crate::oidc::single_flight::OidcRefreshInflight,
 }
 
+/// A sign-in on the wire.
+pub(crate) struct SignIn {
+    ends: u64,
+    pub(crate) jar: CookieJar,
+}
+
+/// What a sign-in's answer says about the session it opened.
+pub(crate) struct NewSession {
+    pub(crate) access: crate::Sensitive<String>,
+    pub(crate) exp: i64,
+    pub(crate) tenant_id: Option<Uuid>,
+    pub(crate) org_id: Option<Uuid>,
+    pub(crate) principal_tenant_id: Option<Uuid>,
+    pub(crate) principal_scope: Option<PrincipalScope>,
+    pub(crate) bearer: bool,
+}
+
 /// The AXIAM SDK's REST/gRPC/AMQP client entry point.
 ///
 /// Cheaply cloneable (`Arc`-backed); every clone shares the same cookie
@@ -997,6 +1014,8 @@ pub struct AxiamClient {
     /// the moment it decides and the moment it sends. See
     /// [`AxiamClient::acting_tenant`].
     pub(crate) acting_tenant: Option<Uuid>,
+    /// Set on a handle that stands for one session; see [`Self::pinned`].
+    pub(crate) pinned: Option<u64>,
 }
 
 /// What a completed login reported about the principal's reach —
@@ -1125,6 +1144,7 @@ impl AxiamClient {
         Ok(AxiamClient {
             inner: Arc::clone(&self.inner),
             acting_tenant: Some(tenant_id),
+            pinned: self.pinned,
         })
     }
 
@@ -1137,6 +1157,7 @@ impl AxiamClient {
         AxiamClient {
             inner: Arc::clone(&self.inner),
             acting_tenant: None,
+            pinned: self.pinned,
         }
     }
 
@@ -1289,33 +1310,177 @@ impl AxiamClient {
         // §18.1 rule 3 requires the cookie jar cleared. `reqwest`'s pool is released when the last `Arc` clone drops — there
         // is no eager shutdown hook — so the observable guarantee this method
         // makes is "no further requests", enforced by `ensure_open`.
-        let change = self.inner.token_manager.begin_change().await;
-        self.forget_session(&change).await;
+        let mut state = self.inner.token_manager.lock();
+        self.end_session(&mut state);
     }
 
-    /// Take over the session for a sign-in or sign-out (§9 rule 8): a refresh
-    /// in flight is abandoned, and none starts until the guard is dropped.
-    pub(crate) async fn begin_session_change(&self) -> Result<SessionChange, AxiamError> {
-        let change = self.inner.token_manager.begin_change().await;
-        // `close` may have run while this waited its turn.
-        self.ensure_open()?;
-        Ok(change)
+    /// Take the session out of service (§9 rules 8 and 9): its tokens, cookies
+    /// and CSRF value are no longer this client's, what is still in flight for
+    /// it touches nothing, and a sign-in started before now signs nobody in.
+    /// `state` is the token state lock, held across the whole step.
+    pub(crate) fn end_session(&self, state: &mut TokenState) -> (Detached, CookieJar) {
+        let detached = self.inner.token_manager.detach(state);
+        (detached, self.forget_around(CookieJar::new()))
     }
 
-    /// Drop every trace of the session held locally.
-    pub(crate) async fn forget_session(&self, change: &SessionChange) {
-        self.inner.token_manager.erase(change).await;
-        self.forget_cookies();
-        self.set_principal_scope(None);
-        self.set_bearer_credential(false);
-    }
-
-    /// Empty the cookie jar and the CSRF token read from it.
-    pub(crate) fn forget_cookies(&self) {
-        self.inner.jar.clear();
+    /// Everything the client holds beside the tokens, replaced along with them.
+    fn forget_around(&self, jar: CookieJar) -> CookieJar {
+        jar.carry_binding(&self.cookies(), &self.inner.base_url);
+        let previous = std::mem::replace(
+            &mut *self
+                .inner
+                .jar
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            jar,
+        );
         if let Ok(mut csrf) = self.inner.csrf_token.write() {
             *csrf = None;
         }
+        self.take_pending_mfa_challenge();
+        self.set_principal_scope(None);
+        self.set_bearer_credential(false);
+        self.decision_memo().clear();
+        previous
+    }
+
+    /// The cookie store of the current session.
+    pub(crate) fn cookies(&self) -> CookieJar {
+        self.inner
+            .jar
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Start a sign-in: its answer is kept apart until [`Self::adopt`].
+    pub(crate) fn sign_in(&self) -> Result<SignIn, AxiamError> {
+        self.ensure_open()?;
+        Ok(SignIn {
+            ends: self.inner.token_manager.ends(),
+            jar: CookieJar::new(),
+        })
+    }
+
+    /// Make `session` this client's session, in one step (§9 rule 10). Refused
+    /// when `logout` or `close` ran since the sign-in started.
+    pub(crate) fn adopt(&self, sign_in: SignIn, session: NewSession) -> Result<(), AxiamError> {
+        let manager = &self.inner.token_manager;
+        let mut state = manager.lock();
+        self.still_wanted(&state, &sign_in)?;
+        manager.replace(&mut state);
+        state.access = Some(session.access);
+        state.refresh = sign_in
+            .jar
+            .refresh_token(&self.url(crate::rest::auth::REFRESH_PATH));
+        state.exp = Some(session.exp);
+        state.tenant_id = session.tenant_id;
+        let csrf = sign_in.jar.csrf_token(&self.inner.base_url);
+        self.forget_around(sign_in.jar);
+        if let Some(csrf) = csrf {
+            self.set_csrf_token(csrf);
+        }
+        if let Ok(mut org) = self.inner.resolved_org_id.write() {
+            *org = session.org_id;
+        }
+        if let Ok(mut principal) = self.inner.resolved_principal_tenant_id.write() {
+            *principal = session.principal_tenant_id;
+        }
+        self.set_principal_scope(session.principal_scope);
+        self.set_bearer_credential(session.bearer);
+        self.set_logged_out(false);
+        Ok(())
+    }
+
+    /// Hold the MFA challenge of a sign-in, unless the session was ended since
+    /// it started.
+    pub(crate) fn challenge(
+        &self,
+        sign_in: &SignIn,
+        challenge: crate::Sensitive<String>,
+    ) -> Result<(), AxiamError> {
+        let state = self.inner.token_manager.lock();
+        self.still_wanted(&state, sign_in)?;
+        self.set_pending_mfa_challenge(challenge);
+        Ok(())
+    }
+
+    /// Refuse the answer of a sign-in that `logout` or `close` overtook.
+    fn still_wanted(&self, state: &TokenState, sign_in: &SignIn) -> Result<(), AxiamError> {
+        if state.ends() == sign_in.ends {
+            return Ok(());
+        }
+        Err(AxiamError::auth(
+            "this client logged out or was closed while the sign-in was in flight; \
+             nobody was signed in",
+        ))
+    }
+
+    /// Send with the cookies of `from`, keeping what the answer sets in `into`.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn exchange(
+        request: reqwest::RequestBuilder,
+        from: CookieJar,
+        into: CookieJar,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let (http, request) = request.build_split();
+        let mut request = request?;
+        if !request.headers().contains_key(reqwest::header::COOKIE)
+            && let Some(cookies) = from.header(request.url())
+        {
+            request
+                .headers_mut()
+                .insert(reqwest::header::COOKIE, cookies);
+        }
+        let response = http.execute(request).await?;
+        into.store(response.headers(), response.url());
+        Ok(response)
+    }
+
+    /// The browser keeps the cookies and attaches them itself.
+    #[cfg(target_arch = "wasm32")]
+    async fn exchange(
+        request: reqwest::RequestBuilder,
+        _from: CookieJar,
+        _into: CookieJar,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        request.send().await
+    }
+
+    /// Send a request on the current session's cookies.
+    pub(crate) async fn send_current(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let jar = self.cookies();
+        Self::exchange(request, jar.clone(), jar).await
+    }
+
+    /// Send a request on the cookies of one session, and no other.
+    pub(crate) async fn send_on(
+        jar: &CookieJar,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        Self::exchange(request, jar.clone(), jar.clone()).await
+    }
+
+    /// Send a sign-in: what it sets stays apart until [`Self::adopt`].
+    pub(crate) async fn send_sign_in(
+        &self,
+        sign_in: &SignIn,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        Self::exchange(request, self.cookies(), sign_in.jar.clone()).await
+    }
+
+    /// The cookies of the session numbered `epoch`, unless it was replaced or
+    /// ended: the last step before a request of that session leaves.
+    pub(crate) fn cookies_of(&self, epoch: u64) -> Result<CookieJar, AxiamError> {
+        let _state = self.inner.token_manager.lock();
+        if self.inner.token_manager.epoch() != epoch {
+            return Err(crate::token::manager::overtaken());
+        }
+        Ok(self.cookies())
     }
 
     /// Record that the user signed out, or signed in again.
@@ -1339,16 +1504,45 @@ impl AxiamClient {
         Ok(())
     }
 
-    /// Refuse to send again a request of the session numbered `epoch` once
-    /// that session was replaced or ended (§9 rule 8).
-    pub(crate) fn ensure_same_session(&self, epoch: u64) -> Result<(), Attempt> {
-        if self.inner.token_manager.epoch() == epoch {
+    /// The session a call made on this handle belongs to: the current one, or
+    /// the one the handle is pinned to.
+    pub(crate) fn session_epoch(&self) -> u64 {
+        self.pinned
+            .unwrap_or_else(|| self.inner.token_manager.epoch())
+    }
+
+    /// The session this client holds now, for a polling loop to compare with.
+    pub(crate) fn current_session(&self) -> u64 {
+        self.inner.token_manager.epoch()
+    }
+
+    /// Stop a polling loop whose session was replaced or ended.
+    pub(crate) fn ensure_same_session(&self, session: u64) -> Result<(), AxiamError> {
+        if self.current_session() == session {
             return Ok(());
         }
-        Err(Attempt {
-            err: crate::token::manager::overtaken(),
-            retry_after: None,
-        })
+        Err(AxiamError::auth(
+            "the session was replaced or ended (login, logout or close) while a grant was being \
+             polled; the polling stopped",
+        ))
+    }
+
+    /// A handle whose calls all belong to the current session, for an operation
+    /// that makes several requests: once the session is replaced or ended, the
+    /// next one is refused (§9 rule 10).
+    pub(crate) fn pinned(&self) -> AxiamClient {
+        let mut handle = self.clone();
+        handle.pinned = Some(self.session_epoch());
+        handle
+    }
+
+    /// Run `write` if the session numbered `epoch` is still the current one,
+    /// as one step with that check.
+    pub(crate) fn if_current(&self, epoch: u64, write: impl FnOnce()) {
+        let _state = self.inner.token_manager.lock();
+        if self.inner.token_manager.epoch() == epoch {
+            write();
+        }
     }
 
     /// Returns an error if [`Self::close`] has been called (§18.1 rule 4).
@@ -1476,7 +1670,7 @@ impl AxiamClient {
     /// (used right after login/verify_mfa/refresh, mirroring how the
     /// `axiam_access` cookie is read — RESEARCH.md Pattern 1).
     pub(crate) fn capture_csrf_from_jar(&self) {
-        if let Some(csrf) = self.inner.jar.csrf_token(&self.inner.base_url) {
+        if let Some(csrf) = self.cookies().csrf_token(&self.inner.base_url) {
             self.set_csrf_token(csrf);
         }
     }
@@ -1493,14 +1687,6 @@ impl AxiamClient {
         self.inner.resolved_org_id.read().ok().and_then(|g| *g)
     }
 
-    /// Cache the resolved organization UUID (called after decoding the
-    /// access token post-login/verify_mfa/refresh).
-    pub(crate) fn set_resolved_org_id(&self, org_id: Uuid) {
-        if let Ok(mut guard) = self.inner.resolved_org_id.write() {
-            *guard = Some(org_id);
-        }
-    }
-
     /// The tenant the signed-in principal's record lives in — CONTRACT.md
     /// §5.2.2. `None` until a login has reported one.
     ///
@@ -1512,13 +1698,6 @@ impl AxiamClient {
             .read()
             .ok()
             .and_then(|g| *g)
-    }
-
-    /// Cache the principal tenant reported by a completed login.
-    pub(crate) fn set_resolved_principal_tenant_id(&self, tenant_id: Uuid) {
-        if let Ok(mut guard) = self.inner.resolved_principal_tenant_id.write() {
-            *guard = Some(tenant_id);
-        }
     }
 
     /// Build a [`GrpcChannelConfig`](crate::grpc::GrpcChannelConfig) that
@@ -1898,8 +2077,6 @@ W10C\n\
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod close_tests {
-    use reqwest::cookie::CookieStore;
-
     use super::*;
 
     /// §18.1 rule 3: `close` leaves no cookie behind.
@@ -1912,15 +2089,12 @@ mod close_tests {
             .build()
             .unwrap();
         let cookie = reqwest::header::HeaderValue::from_static("axiam_access=a; Path=/");
-        client
-            .inner
-            .jar
-            .provider()
-            .set_cookies(&mut std::iter::once(&cookie), client.base_url());
-        assert!(client.inner.jar.access_token(client.base_url()).is_some());
+        let headers = std::iter::once((reqwest::header::SET_COOKIE, cookie)).collect();
+        client.cookies().store(&headers, client.base_url());
+        assert!(client.cookies().access_token(client.base_url()).is_some());
 
         client.close().await;
 
-        assert!(client.inner.jar.access_token(client.base_url()).is_none());
+        assert!(client.cookies().access_token(client.base_url()).is_none());
     }
 }

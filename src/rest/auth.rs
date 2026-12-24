@@ -10,14 +10,15 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::Sensitive;
-use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
+use crate::client::{AxiamClient, NewSession, OrgIdentifier, SignIn, TenantIdentifier};
+use crate::cookies::CookieJar;
 use crate::token::jwks::Claims;
-use crate::token::manager::SessionChange;
+use crate::token::manager::SessionGate;
 use crate::token::refresh_guard::RefreshedTokens;
 
 const LOGIN_PATH: &str = "/api/v1/auth/login";
 const MFA_VERIFY_PATH: &str = "/api/v1/auth/mfa/verify";
-const REFRESH_PATH: &str = "/api/v1/auth/refresh";
+pub(crate) const REFRESH_PATH: &str = "/api/v1/auth/refresh";
 const LOGOUT_PATH: &str = "/api/v1/auth/logout";
 const DEVICE_PATH: &str = "/api/v1/auth/device";
 
@@ -82,7 +83,7 @@ struct MfaSetupRequiredResponseWire {
     setup_token: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 struct RefreshRequestBody {
     tenant_id: Uuid,
     org_id: Uuid,
@@ -438,12 +439,12 @@ impl LoginResult {
 /// [`AxiamClient::sso_complete`](crate::client::AxiamClient::sso_complete).
 pub(crate) async fn absorb_session_cookies(
     client: &AxiamClient,
-    change: &SessionChange,
+    sign_in: SignIn,
+    user: Option<&LoginUserInfoWire>,
 ) -> Result<Claims, AxiamError> {
-    let access = client
-        .inner
+    let access = sign_in
         .jar
-        .access_token(&client.inner.base_url)
+        .access_token(client.base_url())
         .ok_or_else(|| AxiamError::Auth {
             message: "server response did not set the axiam_access cookie".into(),
             oauth: None,
@@ -451,18 +452,6 @@ pub(crate) async fn absorb_session_cookies(
             set_reason: None,
             retry_after: None,
         })?;
-    // H8 fix (SDK bench harness validation): `axiam_refresh` is
-    // `Path=/api/v1/auth/refresh`-scoped (crates/axiam-api-rest/src/
-    // middleware/csrf.rs `refresh_cookie()`), so a jar lookup keyed on
-    // `base_url` (path "/") never matches it per RFC 6265 path-matching (a
-    // cookie's Path must be a prefix of the *request* path, not the other
-    // way around) — every login()/verify_mfa()/sso_complete() therefore
-    // absorbed a `refresh: None`, and the very first refresh() call failed
-    // with "no refresh token available; re-authentication required"
-    // (token/refresh_guard.rs) despite the server having issued one. Look it
-    // up at the REFRESH_PATH-scoped URL instead, matching the URL the cookie
-    // was actually set against.
-    let refresh = client.inner.jar.refresh_token(&client.url(REFRESH_PATH));
 
     let claims = client
         .jwks_verifier()
@@ -475,27 +464,18 @@ pub(crate) async fn absorb_session_cookies(
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
 
-    client
-        .token_manager()
-        .write_tokens(change, access, refresh, Some(claims.exp), tenant_id)
-        .await;
-    client.set_logged_out(false);
-
-    if let Some(org_id) = org_id {
-        client.set_resolved_org_id(org_id);
-    }
-
-    client.capture_csrf_from_jar();
-
-    // A new session is a new principal until its login says otherwise. The two
-    // callers that read a user object (`login`, `verify_mfa`) record its reach
-    // straight after this; every other path that lands here (OPAQUE, SSO, the
-    // forced MFA setup, WebAuthn) completes a session without one, and must
-    // not inherit the previous principal's reach as a gate on
-    // `acting_tenant` (CONTRACT.md §5.2 rule 1).
-    client.set_principal_scope(None);
-    // A cookie session again: requests carry the jar, not a bearer header.
-    client.set_bearer_credential(false);
+    client.adopt(
+        sign_in,
+        NewSession {
+            access,
+            exp: claims.exp,
+            tenant_id,
+            org_id,
+            principal_tenant_id: user.and_then(|u| u.principal_tenant_id.or(u.tenant_id)),
+            principal_scope: user.map(LoginUserInfoWire::principal_scope),
+            bearer: false,
+        },
+    )?;
 
     Ok(claims)
 }
@@ -511,20 +491,10 @@ impl AxiamClient {
     async fn complete_login_success(
         &self,
         response: reqwest::Response,
-        change: &SessionChange,
+        sign_in: SignIn,
     ) -> Result<LoginResult, AxiamError> {
         let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
-        absorb_session_cookies(self, change).await?;
-        // §5.2.2: cache the principal tenant before building the
-        // result, so a later `opaque_enrollment_for_self` seals
-        // against the account's own tenant without a second round
-        // trip.
-        if let Some(pt) = wire.user.principal_tenant_id.or(wire.user.tenant_id) {
-            self.set_resolved_principal_tenant_id(pt);
-        }
-        // §5.2 rule 1: this client now holds a login result, so the
-        // acting-tenant helper gates on what it reported.
-        self.set_principal_scope(Some(wire.user.principal_scope()));
+        absorb_session_cookies(self, sign_in, Some(&wire.user)).await?;
         Ok(LoginResult::success_with_user(
             wire.session_id,
             wire.expires_in,
@@ -549,9 +519,9 @@ impl AxiamClient {
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
         let body = self.build_login_body(email, password);
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
 
-        let response = self
+        let request = self
             .http()
             .post(self.url(LOGIN_PATH))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
@@ -560,19 +530,20 @@ impl AxiamClient {
             // optional and harmless, but `tenant_headers_of` sends both
             // together and matches every other request builder in the crate.
             .tenant_headers_of(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("login request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            .json(&body);
+        let response =
+            self.send_sign_in(&sign_in, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("login request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
 
         match response.status().as_u16() {
-            200 => self.complete_login_success(response, &change).await,
+            200 => self.complete_login_success(response, sign_in).await,
             202 => {
                 let wire: MfaRequiredResponseWire = response.json().await.map_err(deser_err)?;
-                self.set_pending_mfa_challenge(Sensitive::new(wire.challenge_token.clone()));
+                self.challenge(&sign_in, Sensitive::new(wire.challenge_token.clone()))?;
                 Ok(LoginResult::mfa_required(
                     wire.challenge_token,
                     wire.available_methods,
@@ -612,7 +583,7 @@ impl AxiamClient {
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
         let challenge = self
             .take_pending_mfa_challenge()
             .ok_or_else(|| AxiamError::Auth {
@@ -629,21 +600,22 @@ impl AxiamClient {
             totp_code: code.to_string(),
         };
 
-        let response = self
+        let request = self
             .http()
             .post(self.url(MFA_VERIFY_PATH))
             // CONTRACT 1.52 N-§5-rule-2 (C-12): see `login()`.
             .tenant_headers_of(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("verify_mfa request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            .json(&body);
+        let response =
+            self.send_sign_in(&sign_in, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("verify_mfa request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
 
         match response.status().as_u16() {
-            200 => self.complete_login_success(response, &change).await,
+            200 => self.complete_login_success(response, sign_in).await,
             status => Err(map_error_response(status, response).await),
         }
     }
@@ -655,40 +627,79 @@ impl AxiamClient {
     /// contains no refresh HTTP logic of its own beyond driving that guard
     /// with the actual `reqwest` call as its closure.
     ///
-    /// A `login` (any sign-in), `logout` or `close` made while this is in
-    /// flight abandons it (§9 rule 8): the request is dropped, nothing from it
-    /// is stored and every caller waiting on it gets [`AxiamError::Auth`].
-    /// That holds even if the newer sign-in then fails, and the earlier session
-    /// may then need signing in again, since the server may already have
-    /// rotated its refresh token.
+    /// A sign-in that succeeds, `logout` or `close` made while this is in
+    /// flight discards it (§9 rule 8): nothing of its result reaches the client
+    /// and every caller waiting on it gets [`AxiamError::Auth`] at once. The
+    /// request itself runs to its end, apart from the new session, so that a
+    /// `logout` can present what it rotated.
     pub async fn refresh(&self) -> Result<(), AxiamError> {
-        // Read before the token: a sign-in or logout from here on overtakes
-        // this refresh.
-        let epoch = self.token_manager().epoch();
-        self.refresh_in(epoch).await
+        let manager = self.token_manager();
+        let epoch = manager.epoch();
+        let observed = manager.cached_access_token();
+        self.refresh_in(epoch, observed).await
     }
 
-    /// [`Self::refresh`] for the session numbered `epoch`; if that session has
-    /// been replaced or ended, nothing is sent.
-    pub(crate) async fn refresh_in(&self, epoch: u64) -> Result<(), AxiamError> {
-        // §18.1 rule 4: use-after-close is an error, not a reconnect.
+    /// Refresh the session numbered `epoch`, whose token `observed` was found
+    /// spent: a session changed since then is an error, and a token changed
+    /// since then needs no second call (§9 rules 6(d) and 8).
+    pub(crate) async fn refresh_in(
+        &self,
+        epoch: u64,
+        observed: Option<Sensitive<String>>,
+    ) -> Result<(), AxiamError> {
+        // Overtaken first: a call of an ended session is told so (§9 rule 8).
+        let jar = self.cookies_of(epoch)?;
         self.ensure_open()?;
-        // §17.1 rule 9: entries are keyed by subject, not session, so any
-        // credential change must drop them — otherwise a re-authentication as
-        // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
-        let observed =
-            self.token_manager()
-                .cached_access_token()
-                .ok_or_else(|| AxiamError::Auth {
-                    message: "no access token to refresh — call login() first".into(),
-                    oauth: None,
-                    reason: None,
-                    set_reason: None,
-                    retry_after: None,
-                })?;
+        let observed = observed.ok_or_else(|| AxiamError::Auth {
+            message: "no access token to refresh — call login() first".into(),
+            oauth: None,
+            reason: None,
+            set_reason: None,
+            retry_after: None,
+        })?;
         let observed_value = observed.expose().clone();
+        let ids = self.refresh_ids().await?;
 
+        let call = self.token_manager().enter(epoch);
+        let mut changes = self.token_manager().changes();
+        let client = self.clone();
+        let refresh = call.run(
+            observed_value,
+            move |_refresh_token_unused| async move {
+                // The last step before the request leaves (§9 rule 10).
+                client.cookies_of(epoch)?;
+                client.refresh_wire(&jar, ids).await
+            },
+            // The call runs to its end: a logout waiting for it needs what
+            // it rotated.
+            false,
+        );
+        let manager = self.token_manager().handle();
+        let client = self.clone();
+        let refresh = async move {
+            refresh.await?;
+            // Under the lock, so that nothing of an ended session is stored.
+            let _state = manager.lock();
+            if manager.epoch() == epoch {
+                client.capture_csrf_from_jar();
+                client.decision_memo().clear();
+            }
+            Ok(())
+        };
+        let refresh = crate::detached::run_detached(refresh);
+        // A caller whose session changed is told at once.
+        tokio::select! {
+            biased;
+            () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+                Err(crate::token::manager::overtaken())
+            }
+            outcome = refresh => outcome,
+        }
+    }
+
+    /// The ids a refresh names.
+    async fn refresh_ids(&self) -> Result<RefreshRequestBody, AxiamError> {
         let tenant_id = self
             .resolved_tenant_id()
             .await
@@ -707,186 +718,195 @@ impl AxiamClient {
             set_reason: None,
             retry_after: None,
         })?;
-
-        let client = self.clone();
-        let shared = self.clone();
-        let refresh = async move {
-            shared
-                .token_manager()
-                .refresh_in_epoch(epoch, &observed_value, move |_refresh_token_unused| {
-                    // The refresh token itself travels via the httpOnly
-                    // `axiam_refresh` cookie (already in the shared jar), not
-                    // the request body — mirroring
-                    // crates/axiam-api-rest/src/handlers/auth.rs::refresh.
-                    let client = client.clone();
-                    async move {
-                        let body = RefreshRequestBody { tenant_id, org_id };
-                        let response = client
-                            .http()
-                            .post(client.url(REFRESH_PATH))
-                            .tenant_headers_of(&client)
-                            .maybe_csrf_header(&client)
-                            .json(&body)
-                            .send()
-                            .await
-                            .map_err(|e| AxiamError::Network {
-                                message: format!("refresh request failed: {e}"),
-                                source: Some(Box::new(e)),
-                            })?;
-
-                        match response.status().as_u16() {
-                            200 => {
-                                let wire: RefreshSuccessResponseWire =
-                                    response.json().await.map_err(deser_err)?;
-                                // §9.3 requires the refresh call to not retry on
-                                // failure, but on SUCCESS we still must read the
-                                // rotated cookies before reporting the new token.
-                                let access = client
-                                    .inner
-                                    .jar
-                                    .access_token(&client.inner.base_url)
-                                    .ok_or_else(|| AxiamError::Auth {
-                                        message: "refresh response did not set axiam_access".into(),
-                                        oauth: None,
-                                        reason: None,
-                                        set_reason: None,
-                                        retry_after: None,
-                                    })?;
-                                // Same REFRESH_PATH-scoped lookup as
-                                // absorb_session_cookies above, and just as
-                                // load-bearing here: on a `base_url` lookup this
-                                // always returned None, so `RefreshedTokens.
-                                // refresh` was always None and `refresh_if_needed`
-                                // kept the OLD, already-consumed (single-use)
-                                // refresh token in its state forever — meaning
-                                // even a fixed first refresh() call would still
-                                // make every subsequent refresh() fail.
-                                let refresh_token =
-                                    client.inner.jar.refresh_token(&client.url(REFRESH_PATH));
-                                let claims = client
-                                    .jwks_verifier()
-                                    .verify_session_token(access.expose())
-                                    .await?;
-                                client.capture_csrf_from_jar();
-                                let _ = wire.expires_in; // exp is authoritative from claims, not this field
-                                Ok(RefreshedTokens {
-                                    access,
-                                    refresh: refresh_token,
-                                    exp: Some(claims.exp),
-                                    tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
-                                })
-                            }
-                            // §9.3: 401 on the refresh call itself is AuthError,
-                            // no retry loop.
-                            status => Err(map_error_response(status, response).await),
-                        }
-                    }
-                })
-                .await
-        };
-        crate::detached::run_detached(refresh).await?;
-
-        Ok(())
+        Ok(RefreshRequestBody { tenant_id, org_id })
     }
 
-    /// `POST /api/v1/auth/logout` (CONTRACT.md §1).
-    ///
-    /// **Whatever the server answers**, this client's session is gone
-    /// afterwards: its token state, its cookie jar and its CSRF token are
-    /// emptied, and until the next sign-in an authenticated call fails with
-    /// [`AxiamError::Auth`] without a request (§9 rule 9). A refusal, a
-    /// timeout or a transport failure is still returned as the error: the
-    /// server may then still hold the session. A refresh in flight is
-    /// abandoned, not waited for. A caller that stops waiting (a timeout, a
-    /// dropped future) does not stop the sign-out.
-    pub async fn logout(&self) -> Result<(), AxiamError> {
-        // §18.1 rule 4: use-after-close is an error, not a reconnect.
-        self.ensure_open()?;
-        // §17.1 rule 9: entries are keyed by subject, not session, so any
-        // credential change must drop them — otherwise a re-authentication as
-        // a different principal inherits the previous one's decisions.
-        self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
-        // A client that held no session keeps whatever else it authenticates
-        // with.
-        if self.token_manager().cached_access_token().is_some() {
-            self.set_logged_out(true);
+    /// The one refresh request, on the cookies of one session.
+    async fn refresh_wire(
+        &self,
+        jar: &CookieJar,
+        body: RefreshRequestBody,
+    ) -> Result<RefreshedTokens, AxiamError> {
+        let mut request = self
+            .http()
+            .post(self.url(REFRESH_PATH))
+            .tenant_headers_of(self)
+            .json(&body);
+        if let Some(csrf) = jar.csrf_token(self.base_url()) {
+            request = request.header("X-CSRF-Token", csrf);
+        } else {
+            request = request.maybe_csrf_header(self);
         }
-        let client = self.clone();
-        crate::detached::run_detached(async move {
-            let result = client.send_logout().await;
-            client.forget_session(&change).await;
-            result
-        })
-        .await
-    }
+        let response =
+            AxiamClient::send_on(jar, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("refresh request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
 
-    /// The wire half of [`Self::logout`].
-    async fn send_logout(&self) -> Result<(), AxiamError> {
-        // An abandoned refresh whose response had arrived rotated the jar's
-        // cookies: echo the CSRF value that goes with them.
-        self.capture_csrf_from_jar();
-        let session_id = {
-            // The server keys logout off the session id embedded in the
-            // caller's own JWT (`jti`), cross-validated server-side against
-            // the authenticated user — the SDK must supply the same id it
-            // received at login.
-            let manager = self.token_manager();
-            let access = manager.cached_access_token();
-            match access {
-                Some(token) => {
-                    let claims = self
-                        .jwks_verifier()
-                        .verify_session_token(token.expose())
-                        .await?;
-                    claims
-                        .jti
-                        .as_deref()
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .ok_or_else(|| AxiamError::Auth {
-                            message: "access token has no session id (jti) to log out".into(),
-                            oauth: None,
-                            reason: None,
-                            set_reason: None,
-                            retry_after: None,
-                        })?
-                }
-                None => {
-                    return Err(AxiamError::Auth {
-                        message: "no active session to log out".into(),
+        match response.status().as_u16() {
+            200 => {
+                let wire: RefreshSuccessResponseWire = response.json().await.map_err(deser_err)?;
+                let access = jar
+                    .access_token(self.base_url())
+                    .ok_or_else(|| AxiamError::Auth {
+                        message: "refresh response did not set axiam_access".into(),
                         oauth: None,
                         reason: None,
                         set_reason: None,
                         retry_after: None,
-                    });
-                }
+                    })?;
+                let claims = self
+                    .jwks_verifier()
+                    .verify_session_token(access.expose())
+                    .await?;
+                let _ = wire.expires_in; // exp is authoritative from claims, not this field
+                Ok(RefreshedTokens {
+                    access,
+                    refresh: jar.refresh_token(&self.url(REFRESH_PATH)),
+                    exp: Some(claims.exp),
+                    tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
+                })
+            }
+            status => Err(map_error_response(status, response).await),
+        }
+    }
+
+    /// `POST /api/v1/auth/logout` (CONTRACT.md §1).
+    ///
+    /// The session is this client's no longer from the moment this is called:
+    /// its token state, cookies and CSRF value are taken away before anything
+    /// is sent, and until the next sign-in an authenticated call fails with
+    /// [`AxiamError::Auth`] without a request (§9 rule 9). A refresh already on
+    /// the wire is waited for, so that the sign-out presents what it rotated.
+    /// With the access token expired, or the sign-out answered `401`, the
+    /// session is refreshed once, for the sign-out alone; a refresh the server
+    /// refuses means the session is already over, and that is success. Any
+    /// other refusal, a timeout or a transport failure is returned: the server
+    /// may then still hold the session. A caller that stops waiting (a timeout,
+    /// a dropped future) does not stop the sign-out.
+    pub async fn logout(&self) -> Result<(), AxiamError> {
+        // §18.1 rule 4: use-after-close is an error, not a reconnect.
+        self.ensure_open()?;
+        let ids = self.refresh_ids().await.ok();
+        let ending = {
+            let manager = self.token_manager();
+            let mut state = manager.lock();
+            let bearer = self.holds_bearer_credential();
+            let seen = state.gate.settled();
+            let csrf = self.csrf_token();
+            let (detached, jar) = self.end_session(&mut state);
+            let Some(access) = detached.access else {
+                return Err(AxiamError::Auth {
+                    message: "no active session to log out".into(),
+                    oauth: None,
+                    reason: None,
+                    set_reason: None,
+                    retry_after: None,
+                });
+            };
+            // A client that held no session keeps whatever else it
+            // authenticates with.
+            self.set_logged_out(true);
+            Ending {
+                access,
+                jar,
+                csrf,
+                bearer,
+                gate: detached.gate,
+                seen,
+                ids,
             }
         };
+        let client = self.clone();
+        crate::detached::run_detached(async move { client.end_server_session(ending).await }).await
+    }
 
-        let body = LogoutRequestBody { session_id };
-        let response = self
-            .http()
-            .post(self.url(LOGOUT_PATH))
-            .tenant_headers_of(self)
-            // CONTRACT 1.52 N4.3 (C-12): present the held device credential
-            // and withhold a stale cookie — logout must identify the session
-            // it is closing by the credential actually held, not by whatever
-            // cookie happens to still be in the jar.
-            .session_credential_of(self)
-            .maybe_csrf_header(self)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("logout request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+    /// The wire half of [`Self::logout`], on what it took away.
+    async fn end_server_session(&self, ending: Ending) -> Result<(), AxiamError> {
+        // A refresh of this session on the wire rotates its cookies.
+        let _wire = ending.gate.wire.lock().await;
+        let mut refreshed = ending.gate.settled() > ending.seen;
+        if let Some(failure) = ending.gate.failure_since(ending.seen) {
+            return session_over_if_refused(failure);
+        }
+        if !ending.bearer
+            && ending.jar.access_token(self.base_url()).is_none()
+            && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
+            && let Some(ids) = ending.ids
+        {
+            refreshed = true;
+            if let Err(failure) = self.refresh_wire(&ending.jar, ids).await {
+                return session_over_if_refused(failure);
+            }
+        }
+
+        let mut response = self.send_logout(&ending).await?;
+        if response.status().as_u16() == 401
+            && !refreshed
+            && !ending.bearer
+            && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
+            && let Some(ids) = ending.ids
+        {
+            if let Err(failure) = self.refresh_wire(&ending.jar, ids).await {
+                return session_over_if_refused(failure);
+            }
+            response = self.send_logout(&ending).await?;
+        }
 
         if !response.status().is_success() {
             return Err(map_error_response(response.status().as_u16(), response).await);
         }
-
         Ok(())
+    }
+
+    async fn send_logout(&self, ending: &Ending) -> Result<reqwest::Response, AxiamError> {
+        // The server keys logout off the session id embedded in the caller's
+        // own JWT (`jti`), cross-validated server-side against the
+        // authenticated user. Read without verifying it: it is this client's
+        // own token going back, and it may have expired.
+        let access = ending
+            .jar
+            .access_token(self.base_url())
+            .unwrap_or_else(|| ending.access.clone_inner());
+        let session_id = jsonwebtoken::dangerous::insecure_decode::<Claims>(access.expose())
+            .ok()
+            .and_then(|token| token.claims.jti)
+            .and_then(|jti| Uuid::parse_str(&jti).ok())
+            .ok_or_else(|| AxiamError::Auth {
+                message: "access token has no session id (jti) to log out".into(),
+                oauth: None,
+                reason: None,
+                set_reason: None,
+                retry_after: None,
+            })?;
+
+        let mut request = self
+            .http()
+            .post(self.url(LOGOUT_PATH))
+            .tenant_headers_of(self)
+            .json(&LogoutRequestBody { session_id });
+        // CONTRACT 1.52 N4.3 (C-12): present the held device credential and
+        // withhold a stale cookie.
+        if ending.bearer {
+            request = request
+                .header(reqwest::header::COOKIE, "")
+                .bearer_auth(access.expose());
+        }
+        if let Some(csrf) = ending
+            .jar
+            .csrf_token(self.base_url())
+            .or_else(|| ending.csrf.clone())
+        {
+            request = request.header("X-CSRF-Token", csrf);
+        }
+        AxiamClient::send_on(&ending.jar, request)
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("logout request failed: {e}"),
+                source: Some(Box::new(e)),
+            })
     }
 
     /// `POST /api/v1/auth/device` — log in as the service account bound to
@@ -960,21 +980,22 @@ impl AxiamClient {
         }
         // §17.1 rule 9: a credential change drops every memoised decision.
         self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
 
-        let response = self
+        let request = self
             .http()
             .post(self.url(DEVICE_PATH))
             .header("X-Tenant-ID", self.tenant_header_value())
             // The certificate is the credential. Withhold the jar so a cookie
             // session this client may still hold does not ride along with it.
-            .header(reqwest::header::COOKIE, "")
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("authenticate_device request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            .header(reqwest::header::COOKIE, "");
+        let response =
+            self.send_sign_in(&sign_in, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("authenticate_device request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
 
         let status = response.status().as_u16();
         if status != 200 {
@@ -987,40 +1008,29 @@ impl AxiamClient {
 
         // Adopt it (§6.1 rule 6), as `absorb_session_cookies` adopts a login:
         // decode the claims for `exp` and the tenant, then replace whatever
-        // credential this client held. `clear` first, because `set_tokens`
-        // keeps an existing refresh token when handed none, and a previous
-        // cookie session's refresh token must not survive into a device
-        // credential that has no refresh at all.
+        // credential this client held. The sign-in's own jar holds no session
+        // cookie, so an earlier cookie session is gone with its refresh token.
         let claims = self
             .jwks_verifier()
             .verify_session_token(access.expose())
             .await?;
-        let tenant_id = Uuid::parse_str(&claims.tenant_id).ok();
-        if let Some(org_id) = claims
-            .org_id
-            .as_deref()
-            .and_then(|s| Uuid::parse_str(s).ok())
-        {
-            self.set_resolved_org_id(org_id);
-        }
-        let manager = self.token_manager();
-        manager.erase(&change).await;
-        manager
-            .write_tokens(
-                &change,
-                access.clone_inner(),
-                None,
-                Some(claims.exp),
-                tenant_id,
-            )
-            .await;
-        // An earlier cookie session must not stay behind in the jar.
-        self.forget_cookies();
-        self.set_logged_out(false);
-        self.set_bearer_credential(true);
-        // A device holds no login result: nothing gates `acting_tenant` now,
-        // and the server's answer decides (§5.2 rule 1).
-        self.set_principal_scope(None);
+        self.adopt(
+            sign_in,
+            NewSession {
+                access: access.clone_inner(),
+                exp: claims.exp,
+                tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
+                org_id: claims
+                    .org_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+                principal_tenant_id: None,
+                // A device holds no login result: nothing gates `acting_tenant`
+                // now, and the server's answer decides (§5.2 rule 1).
+                principal_scope: None,
+                bearer: true,
+            },
+        )?;
 
         Ok(DeviceToken {
             access_token: access,
@@ -1054,6 +1064,27 @@ impl AxiamClient {
             .base_url
             .join(path)
             .expect("path is a well-formed relative URL literal")
+    }
+}
+
+/// What [`AxiamClient::logout`] took away from the client, to end it at the
+/// server.
+struct Ending {
+    access: Sensitive<String>,
+    jar: CookieJar,
+    csrf: Option<String>,
+    bearer: bool,
+    gate: std::sync::Arc<SessionGate>,
+    /// Refresh calls settled before the logout.
+    seen: u64,
+    ids: Option<RefreshRequestBody>,
+}
+
+/// A refused refresh means the server already ended the session.
+fn session_over_if_refused(failure: AxiamError) -> Result<(), AxiamError> {
+    match failure {
+        AxiamError::Auth { .. } => Ok(()),
+        other => Err(other),
     }
 }
 

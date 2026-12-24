@@ -312,24 +312,26 @@ impl AxiamClient {
     ) -> Result<LoginResult, AxiamError> {
         self.ensure_open()?;
         self.decision_memo().clear();
-        let change = self.begin_session_change().await?;
+        let sign_in = self.sign_in()?;
 
         let body = SetupConfirmBody {
             setup_token: setup_token.expose().clone(),
             totp_code: totp_code.to_string(),
         };
-        let response = self.account_post(MFA_SETUP_CONFIRM_PATH, &body).await?;
+        let response = self
+            .send_sign_in(
+                &sign_in,
+                self.account_request(MFA_SETUP_CONFIRM_PATH, &body),
+            )
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("request failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
         match response.status().as_u16() {
             200 => {
                 let wire: LoginSuccessWire = response.json().await.map_err(deser_err)?;
-                absorb_session_cookies(self, &change).await?;
-                // CONTRACT 1.52 N5.5 (C-12): this completes a login and the
-                // response carries a user object exactly as `login()`'s
-                // does — record the gate from it rather than leaving
-                // `absorb_session_cookies`'s blanket reset to unknown.
-                if let Some(user) = &wire.user {
-                    self.set_principal_scope(Some(user.principal_scope()));
-                }
+                absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
                 Ok(LoginResult::success(wire.session_id, wire.expires_in))
             }
             status => Err(map_error_response(status, response).await),
@@ -521,6 +523,15 @@ impl AxiamClient {
         path: &str,
         body: &B,
     ) -> Result<reqwest::Response, AxiamError> {
+        self.send_current(self.account_request(path, body))
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("request failed: {e}"),
+                source: Some(Box::new(e)),
+            })
+    }
+
+    fn account_request<B: Serialize>(&self, path: &str, body: &B) -> reqwest::RequestBuilder {
         self.http()
             .post(self.url(path))
             .maybe_csrf_header(self)
@@ -536,12 +547,6 @@ impl AxiamClient {
             // together matches every other request builder in the crate.
             .tenant_headers_of(self)
             .json(body)
-            .send()
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("request failed: {e}"),
-                source: Some(Box::new(e)),
-            })
     }
 
     async fn mfa_enrollment(response: reqwest::Response) -> Result<MfaEnrollment, AxiamError> {

@@ -137,17 +137,15 @@ impl AxiamClient {
         self.ensure_not_logged_out()?;
         // §9 rule 8: the request belongs to the session it is first sent
         // under. Read before the token and the cookies are.
-        let epoch = self.token_manager().epoch();
-
-        // §27.4 rule 1: no session, no wire call. Letting the request go out
-        // trades a clear local error for a 401 that then enters the §9 guard
-        // and fails there, two indirections from the actual mistake.
-        if self.token_manager().cached_access_token().is_none() {
+        // Read before the token: a sign-in or logout from here on overtakes
+        // this call, its retries and its replay.
+        let epoch = self.session_epoch();
+        let Some(sent_with) = self.token_manager().cached_access_token() else {
             return Err(AxiamError::auth(format!(
                 "{}: no active session — call login() before using the management API",
                 call.operation
             )));
-        }
+        };
 
         let url = self.management_url(&call.path, call.query)?;
         // Borrowed once, here: the retry runner's closure is `FnMut`, so it may
@@ -167,13 +165,10 @@ impl AxiamClient {
                 sleeper: &TokioSleeper,
             };
             runner
-                .run(|attempt| async move {
-                    self.ensure_same_session(epoch)?;
-                    self.management_attempt(call, url, body, attempt).await
-                })
+                .run(|attempt| self.management_attempt(call, url, body, epoch, attempt))
                 .await
         } else {
-            self.management_attempt(call, url, body, 0)
+            self.management_attempt(call, url, body, epoch, 0)
                 .await
                 .map_err(|a| a.err)
         };
@@ -189,14 +184,8 @@ impl AxiamClient {
             // `authenticate_device` again is the recovery.
             Err(err @ AxiamError::Auth { .. }) if self.holds_bearer_credential() => Err(err),
             Err(AxiamError::Auth { .. }) => {
-                self.ensure_same_session(epoch)
-                    .map_err(|refused| refused.err)?;
-                self.refresh_in(epoch).await?;
-                // Again, after the wait: nothing is replayed under another
-                // account.
-                self.ensure_same_session(epoch)
-                    .map_err(|refused| refused.err)?;
-                self.management_attempt(call, url, body, 1)
+                self.refresh_in(epoch, Some(sent_with)).await?;
+                self.management_attempt(call, url, body, epoch, 1)
                     .await
                     .map_err(|a| a.err)
             }
@@ -213,6 +202,7 @@ impl AxiamClient {
         call: &Call<'_>,
         url: &url::Url,
         body: Option<&B>,
+        epoch: u64,
         attempt: u32,
     ) -> Result<Vec<u8>, Attempt>
     where
@@ -253,7 +243,10 @@ impl AxiamClient {
             request = request.json(b);
         }
 
-        let response = match request.send().await {
+        // The last step before the request leaves: its session, or nothing
+        // (§9 rules 8 and 10).
+        let jar = self.cookies_of(epoch).map_err(Attempt::bare)?;
+        let response = match AxiamClient::send_on(&jar, request).await {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);
