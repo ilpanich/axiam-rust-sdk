@@ -86,6 +86,21 @@ pub(crate) struct Call<'a> {
     pub query: &'a [(&'static str, String)],
 }
 
+/// Whether the call carries something that must not be presented twice: the
+/// caller's password, a second-factor or ceremony proof, or a one-time token.
+fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bool {
+    matches!(
+        operation,
+        "federation.oidc_callback" | "privacy.cancel_delete" | "privacy.download_export"
+    ) || body
+        .and_then(|body| serde_json::to_value(body).ok())
+        .is_some_and(|body| {
+            ["current_password", "totp_code", "state_token"]
+                .iter()
+                .any(|field| body.get(field).is_some_and(|v| !v.is_null()))
+        })
+}
+
 impl AxiamClient {
     /// Send a management request and deserialize its body.
     pub(crate) async fn management_send<B, R>(
@@ -148,6 +163,9 @@ impl AxiamClient {
         };
 
         let url = self.management_url(&call.path, call.query)?;
+        // CONTRACT.md §5.2 rule 4: a password or a single-use proof is sent
+        // once, and its `401` starts no refresh.
+        let single_use = is_single_use(call.operation, body);
         // Borrowed once, here: the retry runner's closure is `FnMut`, so it may
         // capture references but can never move the call or the URL into itself.
         let call = &call;
@@ -182,7 +200,9 @@ impl AxiamClient {
             // §6.1 rule 6: a device credential has no refresh token, so there
             // is nothing for the guard to spend; the `401` is the answer, and
             // `authenticate_device` again is the recovery.
-            Err(err @ AxiamError::Auth { .. }) if self.holds_bearer_credential() => Err(err),
+            Err(err @ AxiamError::Auth { .. }) if single_use || self.holds_bearer_credential() => {
+                Err(err)
+            }
             Err(AxiamError::Auth { .. }) => {
                 self.refresh_in(epoch, Some(sent_with)).await?;
                 self.management_attempt(call, url, body, epoch, 1)

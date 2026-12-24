@@ -39,6 +39,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   `WebhookVerifyError` has a new variant, `ToleranceTooLarge`.
 - **No redirect is followed for a write, a sign-in or a refresh**, whatever the host; the `3xx` is
   returned as the error. A `GET` still follows one within the origin of the base URL.
+- **A request that carries `current_password` or a single-use proof is no longer refreshed and sent
+  again after a `401`**: the `401` is returned, and the wrong password is counted once.
 - **A sign-in, `logout` or `close` ends what the earlier session had under way.** Callers waiting on
   its refresh get `AxiamError::Auth` and their requests are not replayed; a request's late `401` or
   retry, an auto-paged listing, a manifest `plan` or `apply` and a `device_login` or `ciba_await`
@@ -81,6 +83,7 @@ Read these before upgrading; several calls that used to succeed now fail.
 
 ### Security
 
+- A wrong current password is presented once, not twice (CONTRACT.md §5.2 rule 4).
 - A `307`/`308` no longer sends a sign-in, a refresh or a write again, with its body.
 - A session change no longer drops an application-supplied refresh after the server rotated the
   single-use refresh token, which left the application unable to end the session the server held.

@@ -98,6 +98,102 @@ fn assert_auth<T: std::fmt::Debug>(outcome: Result<T, AxiamError>) {
     );
 }
 
+// ------------------------------------------------ R1: sent once, no refresh
+
+async fn sent_once(route: &str, run: impl AsyncFn(&AxiamClient) -> Result<(), AxiamError>) {
+    let (server, client, _a) = signed_in().await;
+    refuse_everything_under(&server, "/api/v1/(users|federation|account|auth/account)").await;
+    assert_auth(run(&client).await);
+    assert_eq!(count(&server, route).await, 1, "{route}: sent once");
+    assert_eq!(
+        count(&server, "/auth/refresh").await,
+        0,
+        "{route}: no refresh"
+    );
+}
+
+fn password() -> Sensitive<String> {
+    Sensitive::new("wrong".to_string())
+}
+
+#[tokio::test]
+async fn a_user_update_with_a_password_is_sent_once() {
+    sent_once("/users/", async |c| {
+        let body = UpdateUserRequest {
+            current_password: Some(password()),
+            ..Default::default()
+        };
+        c.users().update(Uuid::new_v4(), &body).await.map(|_| ())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_an_mfa_method_with_a_password_is_sent_once() {
+    sent_once("/mfa-methods/", async |c| {
+        c.users()
+            .delete_mfa_method(Uuid::new_v4(), "m", Some(&password()))
+            .await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resetting_mfa_with_a_password_is_sent_once() {
+    sent_once("/reset-mfa", async |c| {
+        c.users().reset_mfa(Uuid::new_v4(), Some(&password())).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_federation_authorize_with_a_password_is_sent_once() {
+    sent_once("/oidc/authorize", async |c| {
+        let body = OidcAuthorizeRequest {
+            config_id: Uuid::new_v4(),
+            current_password: Some(password()),
+            nonce: "n".into(),
+            redirect_uri: "https://app.example.test/cb".into(),
+            state: None,
+        };
+        c.federation().oidc_authorize(&body).await.map(|_| ())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_federation_callback_with_its_state_is_sent_once() {
+    sent_once("/oidc/callback", async |c| {
+        let body = OidcCallbackRequest {
+            code: "c".into(),
+            config_id: Uuid::new_v4(),
+            nonce: "n".into(),
+            redirect_uri: "https://app.example.test/cb".into(),
+            state: "s".into(),
+        };
+        c.federation().oidc_callback(&body).await.map(|_| ())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancellation_token_is_sent_once() {
+    sent_once("/account/delete/cancel", async |c| {
+        c.privacy().cancel_delete("tok").await.map(|_| ())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_user_update_without_a_password_is_still_refreshed_and_replayed() {
+    let (server, client, _a) = signed_in().await;
+    refuse_everything_under(&server, "/api/v1/users").await;
+    let body = UpdateUserRequest::default();
+    assert_auth(client.users().update(Uuid::new_v4(), &body).await);
+    assert_eq!(count(&server, "/users/").await, 2);
+    assert_eq!(count(&server, "/auth/refresh").await, 1);
+}
+
 // ---------------------------------------------------- R3: no redirect of a write
 
 fn moved(status: u16) -> ResponseTemplate {
