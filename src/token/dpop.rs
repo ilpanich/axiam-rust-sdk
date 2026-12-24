@@ -471,7 +471,10 @@ pub fn verify_dpop_proof(
     }
     let expires_at = u64::try_from(iat)
         .unwrap_or(0)
-        .saturating_add(request.leeway_secs);
+        .saturating_add(request.leeway_secs)
+        // The proof is still accepted at `iat + leeway`, and a store drops an
+        // entry once its expiry is reached.
+        .saturating_add(1);
     if !jti_store.claim(jti, expires_at) {
         return Err(auth("DPoP proof jti has already been used (replay)"));
     }

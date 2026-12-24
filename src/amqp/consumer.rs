@@ -217,13 +217,16 @@ impl ReplayGuard {
     /// if it was already recorded and hasn't expired yet (a replay).
     /// Expired entries are pruned on every call.
     pub(crate) fn check_and_record_nonce(&self, nonce: &str) -> bool {
+        self.check_and_record_at(nonce, Instant::now())
+    }
+
+    fn check_and_record_at(&self, nonce: &str, now: Instant) -> bool {
         let ttl = self.ttl();
-        let now = Instant::now();
         let mut seen = match self.seen.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        seen.retain(|_, expiry| *expiry > now);
+        seen.retain(|_, expiry| *expiry >= now);
         if seen.contains_key(nonce) {
             return false;
         }
@@ -1942,5 +1945,21 @@ mod tests {
             let (event, _) = one_discard_event();
             assert_eq!(event_field(&event, "reason"), reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_edge_tests {
+    use super::*;
+
+    /// A message issued `skew` ahead is still fresh `2 × skew` later, so its
+    /// nonce must still be known then.
+    #[test]
+    fn a_nonce_is_kept_through_the_last_instant_of_the_window() {
+        let guard = ReplayGuard::new(chrono::Duration::seconds(5));
+        let seen = Instant::now();
+        assert!(guard.check_and_record_at("n", seen));
+        assert!(!guard.check_and_record_at("n", seen + StdDuration::from_secs(10)));
+        assert!(guard.check_and_record_at("n", seen + StdDuration::from_secs(11)));
     }
 }

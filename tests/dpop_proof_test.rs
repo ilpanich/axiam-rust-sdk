@@ -530,3 +530,30 @@ fn an_integral_float_iat_counts_as_an_integer() {
     );
     verify_dpop_proof(&proof, &request(), &InMemoryJtiStore::new()).expect("an integral iat");
 }
+
+/// A `jti` is remembered through the last second its proof is still accepted:
+/// a store that drops an entry at its expiry must not drop it in that second.
+#[test]
+fn a_jti_outlives_the_last_second_its_proof_is_accepted() {
+    struct Recording(std::sync::Mutex<u64>);
+    impl JtiStore for Recording {
+        fn claim(&self, _jti: &str, expires_at_unix: u64) -> bool {
+            *self.0.lock().unwrap() = expires_at_unix;
+            true
+        }
+    }
+
+    let key = ed25519_key(1);
+    let iat = now();
+    let proof = sign_proof(
+        &key.signing,
+        &json!({"typ": "dpop+jwt", "alg": "EdDSA", "jwk": key.jwk}),
+        &claims_with(json!({ "iat": iat })),
+    );
+    let last_second = iat + DPOP_IAT_LEEWAY_SECS;
+    let mut at_the_edge = request();
+    at_the_edge.now_unix = Some(last_second);
+    let store = Recording(Default::default());
+    verify_dpop_proof(&proof, &at_the_edge, &store).expect("still accepted");
+    assert!(*store.0.lock().unwrap() > last_second);
+}
