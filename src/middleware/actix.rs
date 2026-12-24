@@ -24,7 +24,7 @@
 //!    the `/oauth2/jwks` trust anchor is organization-wide, so without it
 //!    every token — including one minted for a sibling tenant — is rejected
 //!    (fail closed, §10.1 rule 4). It must also state an audience: the extractor
-//!    reads only the [`GuardVerifier`](crate::token::GuardVerifier) that
+//!    reads only the [`GuardVerifier`] that
 //!    [`JwksVerifier::into_guard`](crate::token::JwksVerifier::into_guard)
 //!    builds, and a UMA permission token is refused unless
 //!    [`accept_permission_tokens`](crate::token::JwksVerifier::accept_permission_tokens)
