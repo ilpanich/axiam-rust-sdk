@@ -362,3 +362,41 @@ async fn a_cancelled_refresh_caller_does_not_abort_the_shared_call() {
     waiter.await.unwrap().expect("the shared refresh succeeds");
     mock_server.verify().await;
 }
+
+/// §9 rule 8, the other half: cancelling a **waiter** changes nothing for the
+/// leader, and a refresh asked for afterwards makes its own call.
+#[tokio::test]
+async fn a_cancelled_waiter_leaves_the_guard_free_for_the_next_refresh() {
+    let mock_server = MockServer::start().await;
+    let (client, tenant_id, org_id) = logged_in_client(&mock_server).await;
+    let access = issue_test_access_token(tenant_id, org_id, Uuid::new_v4(), Uuid::new_v4());
+    let mut response = ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "expires_in": 900 }))
+        .set_delay(std::time::Duration::from_millis(500));
+    for cookie in session_cookies_header(&access, "rotated-refresh", "rotated-csrf") {
+        response = response.append_header("Set-Cookie", cookie.as_str());
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/refresh"))
+        .respond_with(response)
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let start = || {
+        let client = client.clone();
+        tokio::spawn(async move { client.refresh().await })
+    };
+    let leader = start();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waiter = start();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    waiter.abort();
+
+    leader
+        .await
+        .unwrap()
+        .expect("the leader's refresh succeeds");
+    client.refresh().await.expect("a later refresh completes");
+    mock_server.verify().await;
+}

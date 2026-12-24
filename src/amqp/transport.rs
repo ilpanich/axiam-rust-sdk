@@ -109,6 +109,7 @@ impl std::fmt::Debug for AmqpTlsConfig {
                 "client_key_pem",
                 &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("prefer_strongest_kex", &self.prefer_strongest_kex)
             .finish()
     }
 }
@@ -485,5 +486,13 @@ mod tests {
             !format!("{err}").contains("key-pem"),
             "no key material: {err}"
         );
+    }
+}
+#[cfg(test)]
+mod debug_tests {
+    #[test]
+    fn debug_names_prefer_strongest_kex() {
+        let shown = format!("{:?}", super::AmqpTlsConfig::default());
+        assert!(shown.contains("prefer_strongest_kex: false"), "{shown}");
     }
 }
