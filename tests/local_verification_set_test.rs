@@ -122,7 +122,7 @@ fn assert_auth_error_containing(err: AxiamError, needle: &str) {
 #[tokio::test]
 async fn accepts_a_token_that_satisfies_every_rule() {
     let server = jwks_server().await;
-    let verifier = guard_verifier(&server.uri())
+    let verifier = base_verifier(&server.uri())
         .expect_issuer(ISSUER)
         .expect_audience("axiam:user");
     let token = sign_eddsa(&good_claims());
@@ -322,7 +322,9 @@ async fn rule4_fails_closed_when_no_expected_tenant_is_configured() {
     let server = jwks_server().await;
     let url = url::Url::parse(&server.uri()).expect("valid base url");
     // Deliberately NOT calling `expect_tenant_id`.
-    let verifier = JwksVerifier::new(reqwest::Client::new(), &url).expect("verifier constructs");
+    let verifier = JwksVerifier::new(reqwest::Client::new(), &url)
+        .expect("verifier constructs")
+        .accept_any_tenant_audience();
 
     // "There was nothing to compare against, so there was nothing to check"
     // is the SEC-080 defect — it must reject, not pass.

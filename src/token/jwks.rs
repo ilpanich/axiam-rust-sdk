@@ -1873,13 +1873,16 @@ async fn fetch_once(
         ));
     }
     // Entries are parsed one by one: a well-formed JWK this SDK cannot use
-    // (e.g. RSA without `alg`) still counts as a key held by the document
-    // and is skipped, instead of refusing the whole set.
+    // (e.g. RSA) still counts as a key held by the document and is skipped,
+    // instead of refusing the whole set.
     let jwks = JwkSet {
         keys: document["keys"]
             .as_array()
             .into_iter()
             .flatten()
+            // Judged on the raw entry: the parsed `Jwk` reads `"alg": null`
+            // as absent.
+            .filter(|k| is_eddsa_key(k))
             .filter_map(|k| serde_json::from_value(k.clone()).ok())
             .collect(),
     };
@@ -1971,6 +1974,19 @@ fn decode_claims(
 enum AccessTokenRules {
     Strict,
     Lenient,
+}
+
+/// CONTRACT.md §12.4 rule 1: a key is usable only when the SDK's compile-time
+/// algorithm list (EdDSA alone) holds its algorithm. That is its `alg` member,
+/// or, only when the member is absent, what `kty` `OKP` with `crv` `Ed25519`
+/// implies. An `alg` that is anything else, `null` and `""` included, or a
+/// `kty`/`crv` contradicting it, makes the entry unusable.
+#[cfg(any(feature = "rest", feature = "actix"))]
+fn is_eddsa_key(jwk: &serde_json::Value) -> bool {
+    let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
+    member("kty") == Some("OKP")
+        && member("crv") == Some("Ed25519")
+        && (jwk.get("alg").is_none() || member("alg") == Some("EdDSA"))
 }
 
 /// Seconds since the epoch.
