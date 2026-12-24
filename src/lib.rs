@@ -48,6 +48,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(any(feature = "rest", feature = "grpc"))]
+mod detached;
 mod error;
 mod sensitive;
 // X-2: shared TLS-scheme guard for transport URLs (REST/gRPC/AMQP). Always

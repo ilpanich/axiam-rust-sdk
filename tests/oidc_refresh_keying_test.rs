@@ -330,3 +330,36 @@ async fn an_unresolvable_tenant_fails_before_any_slot_or_wire_call() {
             .collect::<Vec<_>>()
     );
 }
+
+/// §9 rule 8: cancelling the caller that started a refresh, or one waiting on
+/// it, leaves the one wire call running for the others.
+#[tokio::test]
+async fn a_cancelled_caller_does_not_abort_the_shared_refresh() {
+    for cancel_the_leader in [true, false] {
+        let server = MockServer::start().await;
+        let calls = mount(&server, Duration::from_millis(500)).await;
+        let client = build_client(&server.uri(), false);
+        let cfg = cfg(&server.uri());
+        let start = || {
+            let (client, cfg) = (client.clone(), cfg.clone());
+            tokio::spawn(async move { refresh(&client, &cfg, "token-a", None, None).await })
+        };
+
+        let leader = start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waiter = start();
+        let other = start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (cancelled, kept) = if cancel_the_leader {
+            (leader, waiter)
+        } else {
+            (waiter, leader)
+        };
+        cancelled.abort();
+
+        let expected = format!("access-for-token-a@{DEFAULT_TENANT}");
+        assert_eq!(access(&kept.await.unwrap()), expected);
+        assert_eq!(access(&other.await.unwrap()), expected);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+}

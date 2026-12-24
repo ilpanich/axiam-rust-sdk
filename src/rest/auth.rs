@@ -685,77 +685,82 @@ impl AxiamClient {
         })?;
 
         let client = self.clone();
-        self.token_manager()
-            .refresh_if_needed(&observed_value, move |_refresh_token_unused| {
-                // The refresh token itself travels via the httpOnly
-                // `axiam_refresh` cookie (already in the shared jar), not
-                // the request body — mirroring
-                // crates/axiam-api-rest/src/handlers/auth.rs::refresh.
-                let client = client.clone();
-                async move {
-                    let body = RefreshRequestBody { tenant_id, org_id };
-                    let response = client
-                        .http()
-                        .post(client.url(REFRESH_PATH))
-                        .tenant_headers_of(&client)
-                        .maybe_csrf_header(&client)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| AxiamError::Network {
-                            message: format!("refresh request failed: {e}"),
-                            source: Some(Box::new(e)),
-                        })?;
+        let shared = self.clone();
+        let refresh = async move {
+            shared
+                .token_manager()
+                .refresh_if_needed(&observed_value, move |_refresh_token_unused| {
+                    // The refresh token itself travels via the httpOnly
+                    // `axiam_refresh` cookie (already in the shared jar), not
+                    // the request body — mirroring
+                    // crates/axiam-api-rest/src/handlers/auth.rs::refresh.
+                    let client = client.clone();
+                    async move {
+                        let body = RefreshRequestBody { tenant_id, org_id };
+                        let response = client
+                            .http()
+                            .post(client.url(REFRESH_PATH))
+                            .tenant_headers_of(&client)
+                            .maybe_csrf_header(&client)
+                            .json(&body)
+                            .send()
+                            .await
+                            .map_err(|e| AxiamError::Network {
+                                message: format!("refresh request failed: {e}"),
+                                source: Some(Box::new(e)),
+                            })?;
 
-                    match response.status().as_u16() {
-                        200 => {
-                            let wire: RefreshSuccessResponseWire =
-                                response.json().await.map_err(deser_err)?;
-                            // §9.3 requires the refresh call to not retry on
-                            // failure, but on SUCCESS we still must read the
-                            // rotated cookies before reporting the new token.
-                            let access = client
-                                .inner
-                                .jar
-                                .access_token(&client.inner.base_url)
-                                .ok_or_else(|| AxiamError::Auth {
-                                    message: "refresh response did not set axiam_access".into(),
-                                    oauth: None,
-                                    reason: None,
-                                    set_reason: None,
-                                    retry_after: None,
-                                })?;
-                            // Same REFRESH_PATH-scoped lookup as
-                            // absorb_session_cookies above, and just as
-                            // load-bearing here: on a `base_url` lookup this
-                            // always returned None, so `RefreshedTokens.
-                            // refresh` was always None and `refresh_if_needed`
-                            // kept the OLD, already-consumed (single-use)
-                            // refresh token in its state forever — meaning
-                            // even a fixed first refresh() call would still
-                            // make every subsequent refresh() fail.
-                            let refresh_token =
-                                client.inner.jar.refresh_token(&client.url(REFRESH_PATH));
-                            let claims = client
-                                .jwks_verifier()
-                                .verify_session_token(access.expose())
-                                .await?;
-                            client.capture_csrf_from_jar();
-                            let _ = wire.expires_in; // exp is authoritative from claims, not this field
-                            Ok(RefreshedTokens {
-                                access,
-                                refresh: refresh_token,
-                                exp: Some(claims.exp),
-                                tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
-                            })
+                        match response.status().as_u16() {
+                            200 => {
+                                let wire: RefreshSuccessResponseWire =
+                                    response.json().await.map_err(deser_err)?;
+                                // §9.3 requires the refresh call to not retry on
+                                // failure, but on SUCCESS we still must read the
+                                // rotated cookies before reporting the new token.
+                                let access = client
+                                    .inner
+                                    .jar
+                                    .access_token(&client.inner.base_url)
+                                    .ok_or_else(|| AxiamError::Auth {
+                                        message: "refresh response did not set axiam_access".into(),
+                                        oauth: None,
+                                        reason: None,
+                                        set_reason: None,
+                                        retry_after: None,
+                                    })?;
+                                // Same REFRESH_PATH-scoped lookup as
+                                // absorb_session_cookies above, and just as
+                                // load-bearing here: on a `base_url` lookup this
+                                // always returned None, so `RefreshedTokens.
+                                // refresh` was always None and `refresh_if_needed`
+                                // kept the OLD, already-consumed (single-use)
+                                // refresh token in its state forever — meaning
+                                // even a fixed first refresh() call would still
+                                // make every subsequent refresh() fail.
+                                let refresh_token =
+                                    client.inner.jar.refresh_token(&client.url(REFRESH_PATH));
+                                let claims = client
+                                    .jwks_verifier()
+                                    .verify_session_token(access.expose())
+                                    .await?;
+                                client.capture_csrf_from_jar();
+                                let _ = wire.expires_in; // exp is authoritative from claims, not this field
+                                Ok(RefreshedTokens {
+                                    access,
+                                    refresh: refresh_token,
+                                    exp: Some(claims.exp),
+                                    tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
+                                })
+                            }
+                            // §9.3: 401 on the refresh call itself is AuthError,
+                            // no retry loop.
+                            status => Err(map_error_response(status, response).await),
                         }
-                        // §9.3: 401 on the refresh call itself is AuthError,
-                        // no retry loop.
-                        status => Err(map_error_response(status, response).await),
                     }
-                }
-            })
-            .await?;
+                })
+                .await
+        };
+        crate::detached::run_detached(refresh).await?;
 
         Ok(())
     }

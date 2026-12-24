@@ -323,9 +323,13 @@ where
         .unwrap_or_default();
 
     let refresh_fn = Arc::clone(refresh_fn);
-    token_manager
-        .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
-        .await?;
+    let manager = token_manager.handle();
+    crate::detached::run_detached(async move {
+        manager
+            .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
+            .await
+    })
+    .await?;
 
     attempt().await.map_err(status_to_axiam_error)
 }

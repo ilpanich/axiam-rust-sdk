@@ -41,6 +41,11 @@ impl TokenManager {
     /// `do_refresh` receives the current refresh token (already unwrapped
     /// from `Sensitive`, since it must be sent as the request body/cookie)
     /// and must return the new token triple on success.
+    ///
+    /// The call runs inside the caller's future: dropping it releases the lock,
+    /// abandons the request and lets the next caller make its own. A caller that
+    /// can be cancelled should run this in a task of its own (§9 rule 8), as
+    /// [`AxiamClient::refresh`](crate::client::AxiamClient::refresh) does.
     pub async fn refresh_if_needed<F, Fut>(
         &self,
         observed_access_token: &str,

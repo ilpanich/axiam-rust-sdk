@@ -71,6 +71,15 @@ impl TokenManager {
         }
     }
 
+    /// A second handle on the same state, for a task that outlives its caller.
+    #[cfg(feature = "grpc")]
+    pub(crate) fn handle(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            fast_access_cache: Arc::clone(&self.fast_access_cache),
+        }
+    }
+
     /// Fast, non-blocking read of the currently cached access token.
     ///
     /// Safe to call from a synchronous context (e.g. a `tonic` interceptor);

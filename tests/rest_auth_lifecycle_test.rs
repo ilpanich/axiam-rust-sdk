@@ -328,3 +328,37 @@ async fn login_against_an_unreachable_server_maps_to_network_error() {
         .expect_err("a request against a closed loopback port must fail");
     assert!(matches!(err, AxiamError::Network { .. }));
 }
+
+/// §9 rule 8: cancelling the caller that started a refresh leaves the one wire
+/// call running for the others, and the rotated tokens are kept.
+#[tokio::test]
+async fn a_cancelled_refresh_caller_does_not_abort_the_shared_call() {
+    let mock_server = MockServer::start().await;
+    let (client, tenant_id, org_id) = logged_in_client(&mock_server).await;
+    let access = issue_test_access_token(tenant_id, org_id, Uuid::new_v4(), Uuid::new_v4());
+    let mut response = ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "expires_in": 900 }))
+        .set_delay(std::time::Duration::from_millis(500));
+    for cookie in session_cookies_header(&access, "rotated-refresh", "rotated-csrf") {
+        response = response.append_header("Set-Cookie", cookie.as_str());
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/refresh"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let start = || {
+        let client = client.clone();
+        tokio::spawn(async move { client.refresh().await })
+    };
+    let leader = start();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waiter = start();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    leader.abort();
+
+    waiter.await.unwrap().expect("the shared refresh succeeds");
+    mock_server.verify().await;
+}

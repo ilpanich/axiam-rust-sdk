@@ -881,8 +881,6 @@ impl AxiamClient {
         &self,
         params: OidcRefreshParams,
     ) -> Result<OidcTokenSet, AxiamError> {
-        use super::single_flight::{OidcRefreshCancelled, OidcRefreshElection};
-
         // Resolve the tenant ONCE, before the guard (§12.3 rule 4): the same
         // value keys the burst and goes on the wire, so a login or tenant
         // switch in between cannot give the key one tenant and the request
@@ -893,6 +891,25 @@ impl AxiamClient {
             tenant_id,
             params.refresh_token.expose().as_str(),
         );
+
+        // §9 rule 8: the flight runs to its end even if this caller stops
+        // waiting for it.
+        let client = self.clone();
+        crate::detached::run_detached(async move {
+            client
+                .oidc_refresh_single_flight(params, tenant_id, key)
+                .await
+        })
+        .await
+    }
+
+    async fn oidc_refresh_single_flight(
+        &self,
+        params: OidcRefreshParams,
+        tenant_id: Uuid,
+        key: super::single_flight::OidcRefreshKey,
+    ) -> Result<OidcTokenSet, AxiamError> {
+        use super::single_flight::{OidcRefreshCancelled, OidcRefreshElection};
 
         // §9 rules 1 + 2, per refresh token: elect one leader per key (token +
         // tenant); a caller with the same key waits for the leader's outcome
