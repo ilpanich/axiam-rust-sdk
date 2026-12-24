@@ -242,8 +242,11 @@ async fn row_02_refresh_created_but_not_sent_then_login() {
 async fn row_03_refresh_in_flight_then_logout() {
     let mut rig = rig().await;
     let (task, refresh) = held(&mut rig).await;
-    rig.tokens.clear().await;
+    let tokens = rig.tokens.clone();
+    let signing_out = tokio::spawn(async move { tokens.clear().await });
+    settle().await;
     let _ = refresh.answer.send(Ok("a2"));
+    signing_out.await.unwrap();
     assert_auth(task.await.unwrap(), "the waiter");
     assert_eq!(rig.token(), None);
     rig.assert_quiet();

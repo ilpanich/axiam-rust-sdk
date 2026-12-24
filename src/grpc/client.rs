@@ -41,6 +41,7 @@ use crate::grpc::interceptor::AuthInterceptor;
 use crate::token::TokenManager;
 use crate::token::manager::overtaken;
 use crate::token::refresh_guard::RefreshedTokens;
+use crate::token::refresh_guard::within_deadline;
 
 /// A single access check request (CONTRACT.md §1) — the gRPC-transport
 /// equivalent of `crate::rest::authz::AccessCheckRequest`, matching the
@@ -351,12 +352,18 @@ where
 
     let refresh_fn = Arc::clone(refresh_fn);
     let call = token_manager.enter(epoch);
-    crate::detached::run_detached(call.run(
-        observed,
-        move |refresh_token| refresh_fn(refresh_token),
-        true,
-    ))
-    .await?;
+    let mut changes = token_manager.changes();
+    let refresh = crate::detached::run_detached(call.run(observed, move |refresh_token| {
+        within_deadline(refresh_fn(refresh_token))
+    }));
+    // A caller whose session changed is told at once; the call runs on.
+    tokio::select! {
+        biased;
+        () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+            return Err(overtaken());
+        }
+        outcome = refresh => outcome?,
+    };
 
     if token_manager.epoch() != epoch {
         return Err(overtaken());

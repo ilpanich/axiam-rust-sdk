@@ -44,6 +44,13 @@ Read these before upgrading; several calls that used to succeed now fail.
   `close` overtook returns an error and signs nobody in. `TokenManager::set_tokens` and `clear`
   end a session in the same way, and `set_tokens` replaces the whole session: a refresh token not
   passed to it is gone.
+- **`TokenManager::clear` waits for a refresh on the wire**, at most 30 seconds, so that the
+  application's sign-out presents what that refresh rotated. A refresh supplied to
+  `refresh_if_needed` or to a gRPC client (`RefreshFn`) is no longer dropped when the session
+  changes: it runs to its end, nothing from it is stored, and it now fails after 30 seconds. A
+  `refresh_if_needed` caller of an ended session gets its `AxiamError::Auth` when that call ends;
+  a gRPC call gets it at once. A `refresh_if_needed` future you drop yourself still abandons the
+  request.
 - **`logout` ends the local session whatever the server answers**, also on a refusal or a timeout,
   which it still returns as the error. Before, the client stayed signed in. Authenticated calls then
   fail with `AxiamError::Auth` without a request until the next sign-in.
@@ -57,6 +64,8 @@ Read these before upgrading; several calls that used to succeed now fail.
 
 ### Security
 
+- A session change no longer drops an application-supplied refresh after the server rotated the
+  single-use refresh token, which left the application unable to end the session the server held.
 - One cookie store per session: a late answer of an earlier session can no longer set cookies or a
   CSRF token in the current one, and its decisions are never memoised. A late `logout` answer leaves
   a newer sign-in alone. The federation browser-binding cookie is carried across; any other cookie

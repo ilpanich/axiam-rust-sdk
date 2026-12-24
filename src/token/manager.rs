@@ -10,6 +10,7 @@
 //! is synchronous and must never `.lock().await` the async single-flight
 //! refresh mutex owned by [`crate::token::refresh_guard`].
 
+use crate::token::refresh_guard::{inside_refresh, within_deadline};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
@@ -194,8 +195,9 @@ impl TokenManager {
     /// Store the tokens of a new session, after login/verify_mfa.
     ///
     /// It replaces the earlier session whole: nothing of it is kept, not even
-    /// where `refresh` or `exp` is `None`. A refresh in flight is abandoned, its
-    /// waiters fail with [`AxiamError::Auth`] and its result is never stored.
+    /// where `refresh` or `exp` is `None`. A refresh in flight is not waited
+    /// for; its waiters fail with [`AxiamError::Auth`] and its result is never
+    /// stored.
     pub async fn set_tokens(
         &self,
         access: Sensitive<String>,
@@ -211,11 +213,26 @@ impl TokenManager {
         state.tenant_id = tenant_id;
     }
 
-    /// Clear all token state (used by `logout`). A refresh in flight is
-    /// abandoned, as for [`Self::set_tokens`].
+    /// Clear all token state: the sign-out of the session held here.
+    ///
+    /// The state is gone at once. A refresh on the wire is then waited for (at
+    /// most 30 seconds), so that when this returns the refresh call has kept
+    /// whatever the server rotated and the application's sign-out can present
+    /// it. Its callers get [`AxiamError::Auth`]. Called from inside a refresh
+    /// call, this does not wait.
     pub async fn clear(&self) {
-        let mut state = self.lock();
-        self.detach(&mut state);
+        let gate = {
+            let mut state = self.lock();
+            self.detach(&mut state).gate
+        };
+        if !inside_refresh() {
+            // Past the deadline there is nothing more to wait for.
+            let _ = within_deadline(async {
+                let _ = gate.wire.lock().await;
+                Ok(())
+            })
+            .await;
+        }
     }
 
     /// The resolved tenant UUID, if known (populated after the first

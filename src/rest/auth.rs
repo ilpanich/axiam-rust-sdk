@@ -664,17 +664,11 @@ impl AxiamClient {
         let call = self.token_manager().enter(epoch);
         let mut changes = self.token_manager().changes();
         let client = self.clone();
-        let refresh = call.run(
-            observed_value,
-            move |_refresh_token_unused| async move {
-                // The last step before the request leaves (§9 rule 10).
-                client.cookies_of(epoch)?;
-                client.refresh_wire(&jar, ids).await
-            },
-            // The call runs to its end: a logout waiting for it needs what
-            // it rotated.
-            false,
-        );
+        let refresh = call.run(observed_value, move |_refresh_token_unused| async move {
+            // The last step before the request leaves (§9 rule 10).
+            client.cookies_of(epoch)?;
+            client.refresh_wire(&jar, ids).await
+        });
         let manager = self.token_manager().handle();
         let client = self.clone();
         let refresh = async move {

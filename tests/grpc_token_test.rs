@@ -542,7 +542,8 @@ async fn a_cancelled_caller_does_not_take_the_refresh_with_it() {
 }
 
 /// `clear` or `set_tokens` overtaking a refresh: the refresh is discarded, the
-/// waiting call fails and is not replayed under the new token.
+/// waiting call fails and is not replayed under the new token. `clear`, the
+/// sign-out, waits for the refresh to end; a new login does not.
 #[tokio::test]
 async fn a_replaced_session_fails_the_waiting_call_without_a_replay() {
     for new_login in [false, true] {
@@ -562,12 +563,17 @@ async fn a_replaced_session_fails_the_waiting_call_without_a_replay() {
                 writer.clear().await;
             }
         });
-        let early = tokio::time::timeout(std::time::Duration::from_secs(5), &mut write).await;
+        let wait = std::time::Duration::from_millis(if new_login { 5000 } else { 200 });
+        let early = tokio::time::timeout(wait, &mut write).await;
         held.release.notify_one();
-        assert!(
+        assert_eq!(
             early.is_ok(),
-            "new_login={new_login}: waited for the refresh"
+            new_login,
+            "new_login={new_login}: who waits for the refresh"
         );
+        if !new_login {
+            write.await.expect("join");
+        }
 
         let result = waiting.await.expect("join");
         assert!(

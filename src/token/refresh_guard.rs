@@ -14,6 +14,43 @@ use crate::Sensitive;
 use crate::token::manager::SessionGate;
 use crate::token::manager::{TokenManager, overtaken};
 use std::future::Future;
+use std::time::Duration;
+
+/// How long a refresh the application supplies may take: the SDK's default
+/// request timeout.
+const REFRESH_DEADLINE: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// Set while a refresh call runs, so that one which ends its own session
+    /// does not wait for itself.
+    static REFRESHING: ();
+}
+
+/// Whether the current task is inside a refresh call.
+pub(crate) fn inside_refresh() -> bool {
+    REFRESHING.try_with(|()| ()).is_ok()
+}
+
+/// `call`, given up after [`REFRESH_DEADLINE`]. A browser build has no timer
+/// here; `fetch` carries its own.
+pub(crate) async fn within_deadline<T>(
+    call: impl Future<Output = Result<T, AxiamError>>,
+) -> Result<T, AxiamError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::timeout(REFRESH_DEADLINE, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AxiamError::network(
+                    "the refresh did not finish within 30 seconds",
+                ))
+            })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        call.await
+    }
+}
 
 /// The shape of a successful `POST /api/v1/auth/refresh` outcome, decoupled
 /// from any particular transport response type so this module has no
@@ -45,6 +82,9 @@ impl TokenManager {
     /// failure of every caller that was waiting for it; a caller that comes
     /// afterwards makes a call of its own.
     ///
+    /// A call that takes longer than 30 seconds fails with
+    /// [`AxiamError::Network`] (a browser build sets no timer).
+    ///
     /// The call runs inside the caller's future: dropping it releases the lock,
     /// abandons the request and lets the next caller make its own. A caller that
     /// can be cancelled should run this in a task of its own (§9 rule 8), as
@@ -52,9 +92,10 @@ impl TokenManager {
     /// Refresh tokens are single use: a call abandoned after the server rotated
     /// one loses the new token, and the next call presents the spent one.
     ///
-    /// [`Self::set_tokens`] or [`Self::clear`] called after this returned its
-    /// future abandons the refresh: `do_refresh`'s future is dropped, nothing it
-    /// returned is stored and every waiting caller gets [`AxiamError::Auth`].
+    /// [`Self::set_tokens`] or [`Self::clear`] made while the call is on the
+    /// wire does not drop it: the server has rotated the refresh token, and
+    /// `do_refresh` must get to keep the new one. Nothing it returns is stored
+    /// and its callers get [`AxiamError::Auth`]; `clear` waits for it.
     pub fn refresh_if_needed<F, Fut>(
         &self,
         observed_access_token: &str,
@@ -66,7 +107,10 @@ impl TokenManager {
     {
         let call = self.enter(self.epoch());
         let observed = observed_access_token.to_string();
-        async move { call.run(observed, do_refresh, true).await }
+        async move {
+            call.run(observed, |token| within_deadline(do_refresh(token)))
+                .await
+        }
     }
 
     /// Join the refresh of the session numbered `epoch`. Taken when a caller
@@ -94,14 +138,13 @@ pub(crate) struct RefreshCall {
 impl RefreshCall {
     /// Refresh for this caller, or take the outcome of the call it waited for.
     ///
-    /// With `drop_on_change` a session change drops `do_refresh`'s future; a
-    /// caller that needs the call's effect on the old session passes `false`,
-    /// and the call runs to its end.
+    /// A call once made runs to its end, whatever happens to the session: the
+    /// sign-out of that session needs what it rotated. A caller still waiting
+    /// to make one stops when the session changes.
     pub(crate) async fn run<F, Fut>(
         self,
         observed_access_token: String,
         do_refresh: F,
-        drop_on_change: bool,
     ) -> Result<Sensitive<String>, AxiamError>
     where
         F: FnOnce(String) -> Fut,
@@ -114,7 +157,13 @@ impl RefreshCall {
             gate,
         } = self;
         let mut changes = manager.changes();
-        let _on_the_wire = gate.wire.lock().await;
+        let _on_the_wire = tokio::select! {
+            biased;
+            () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+                return Err(overtaken());
+            }
+            held = gate.wire.lock() => held,
+        };
         let refresh_token = {
             let state = manager.lock();
             if manager.epoch() != epoch {
@@ -141,18 +190,7 @@ impl RefreshCall {
 
         // §9.3: a 401 on the refresh call itself is AuthError with NO retry
         // loop — `do_refresh`'s `Result` is propagated as-is.
-        let call = do_refresh(refresh_token);
-        let outcome = if drop_on_change {
-            tokio::select! {
-                biased;
-                () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
-                    return Err(overtaken());
-                }
-                outcome = call => outcome,
-            }
-        } else {
-            call.await
-        };
+        let outcome = REFRESHING.scope((), do_refresh(refresh_token)).await;
         gate.settle(outcome.as_ref().err());
 
         let mut state = manager.lock();
