@@ -2405,6 +2405,10 @@ means the subject holds the role exactly as before, `restore: Err(reason)` means
 none and says why. `plan()` reports the binding change itself as `Change::Update`, not only
 `apply()`.
 
+Only a change of `inherit` alone, on the same scope, unassigns before it assigns. **If the
+process ends between the two calls, the subject holds neither binding until the next `apply`.**
+If the role has a `deny` grant, losing it for that time widens the subject's access.
+
 ### Examples
 
 - [`examples/management_basics.rs`](examples/management_basics.rs) — the imperative surface
