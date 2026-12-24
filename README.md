@@ -308,9 +308,15 @@ After `close()` the client holds no token and no cookie.
 A sign-in of any kind, `logout()` or `close()` made while a `refresh()` is on the wire abandons it:
 the request is dropped, nothing from it is stored, the callers waiting on it get
 `AxiamError::Auth`, and their requests are not replayed under the new session. It is abandoned even
-if the new sign-in then fails, and the earlier session may then need signing in again. `logout()`
-also empties the cookie jar, and until the next sign-in an authenticated call fails without a
-request. Sign-ins and `logout` take turns, so one can wait for another, never for a refresh.
+if the new sign-in then fails, and the earlier session may then need signing in again. A request
+belongs to the session it was first sent under: after a change, a late `401` or a retry gives
+`AxiamError::Auth` and nothing is sent again.
+
+**`logout()` ends the local session whatever the server answers** (§9 rule 9): tokens, cookies and
+CSRF token are dropped also when it returns an error, and until the next sign-in an authenticated
+call fails without a request. In a browser the `httpOnly` cookies belong to the browser; only the
+server's answer expires them. Sign-ins and `logout` take turns, so one can wait for another, never
+for a refresh.
 
 ### Telemetry hooks (§19)
 

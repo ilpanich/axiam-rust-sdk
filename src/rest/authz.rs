@@ -193,12 +193,14 @@ impl AxiamClient {
         let body = BatchCheckRequestBody { checks: requests };
         let client = self.clone();
 
+        let epoch = self.token_manager().epoch();
         let wire: BatchCheckResponseWire = self
             .runner("batch_check")
             .run(|attempt| {
                 let client = client.clone();
                 let body_ref = &body;
                 async move {
+                    client.ensure_same_session(epoch)?;
                     client
                         .send_authz_post("batch_check", BATCH_CHECK_PATH, body_ref, attempt)
                         .await
@@ -234,11 +236,14 @@ impl AxiamClient {
         }
 
         let client = self.clone();
+        // §9 rule 8: a §16 retry is a replay too.
+        let epoch = self.token_manager().epoch();
         let decision = self
             .runner("check_access")
             .run(|attempt| {
                 let client = client.clone();
                 async move {
+                    client.ensure_same_session(epoch)?;
                     client
                         .send_authz_post("check_access", CHECK_PATH, request, attempt)
                         .await

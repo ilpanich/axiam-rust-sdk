@@ -10,11 +10,13 @@
 mod management_support;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axiam_sdk::AxiamError;
 use axiam_sdk::client::AxiamClient;
+use axiam_sdk::management::models::CreateGroupRequest;
 use axiam_sdk::rest::account::PasswordResetRequest;
 use management_support::{ORG_ID, TENANT_ID, sign_claims};
 use serde_json::{Value, json};
@@ -63,6 +65,15 @@ struct Script {
     b: Session,
     refresh_arrived: Notify,
     release_refresh: Notify,
+    /// A request the server holds: its arrival, and leave to answer it.
+    held: Notify,
+    release_held: Notify,
+    /// Hold the next authz check and answer it `503`.
+    hold_check: AtomicBool,
+    /// Answer the next group listing `401` and expire the access cookie.
+    expire_access_cookie: AtomicBool,
+    /// The status of a logout answer; `0` answers nothing at all.
+    logout_status: AtomicU16,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -150,6 +161,10 @@ async fn answer(script: Arc<Script>, mut stream: TcpStream) {
                              "alg": "EdDSA", "x": PUBLIC_X}]}),
         ),
         "/api/v1/auth/login" => {
+            if body.contains("slow") {
+                script.held.notify_one();
+                script.release_held.notified().await;
+            }
             let (s, name) = if body.contains("b@example.com") {
                 (&script.b, "b")
             } else {
@@ -175,7 +190,32 @@ async fn answer(script: Arc<Script>, mut stream: TcpStream) {
             vec![],
             json!({"access_token": script.b.access, "token_type": "Bearer", "expires_in": 900}),
         ),
-        "/api/v1/auth/logout" => (200, vec![], json!({})),
+        "/api/v1/auth/logout" => match script.logout_status.load(Ordering::SeqCst) {
+            0 => return std::future::pending().await,
+            status => (status, vec![], json!({})),
+        },
+        "/api/v1/groups" if script.expire_access_cookie.swap(false, Ordering::SeqCst) => (
+            401,
+            vec!["axiam_access=; Max-Age=0; Path=/".into()],
+            json!({"message": "expired"}),
+        ),
+        "/api/v1/groups" if script.requests("/api/v1/auth/refresh") == 1 => (
+            200,
+            vec![],
+            json!({"id": Uuid::new_v4(), "name": "n", "description": "d",
+                "tenant_id": Uuid::new_v4(), "metadata": {},
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}),
+        ),
+        "/api/v1/groups" => {
+            script.held.notify_one();
+            script.release_held.notified().await;
+            (401, vec![], json!({"message": "expired"}))
+        }
+        "/api/v1/authz/check" if script.hold_check.swap(false, Ordering::SeqCst) => {
+            script.held.notify_one();
+            script.release_held.notified().await;
+            (503, vec![], json!({}))
+        }
         "/api/v1/authz/check" => (200, vec![], json!({"allowed": true})),
         _ => (200, vec![], json!({})),
     };
@@ -200,6 +240,11 @@ async fn serve() -> (Arc<Script>, String) {
         b: session(),
         refresh_arrived: Notify::new(),
         release_refresh: Notify::new(),
+        held: Notify::new(),
+        release_held: Notify::new(),
+        hold_check: AtomicBool::new(false),
+        expire_access_cookie: AtomicBool::new(false),
+        logout_status: AtomicU16::new(204),
         seen: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -220,7 +265,7 @@ fn client(url: &str) -> AxiamClient {
         .unwrap()
         .tenant_id(Uuid::parse_str(TENANT_ID).unwrap())
         .org_id(Uuid::parse_str(ORG_ID).unwrap())
-        .retry_enabled(false)
+        .request_timeout(Duration::from_secs(2))
         .with_client_cert(
             cert.cert.pem().as_bytes(),
             cert.signing_key.serialize_pem().as_bytes(),
@@ -384,4 +429,177 @@ async fn every_waiter_of_an_overtaken_refresh_fails() {
     assert_auth(first.await.expect("join"), "leader");
     assert_auth(second.await.expect("join"), "waiter");
     assert_eq!(script.requests("/api/v1/auth/refresh"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// A request belongs to the session it was sent under
+// ---------------------------------------------------------------------------
+
+fn create_group(client: &AxiamClient) -> tokio::task::JoinHandle<Result<(), AxiamError>> {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let body = CreateGroupRequest {
+            name: "n".into(),
+            description: "d".into(),
+            metadata: None,
+        };
+        client.groups().create(&body).await.map(|_| ())
+    })
+}
+
+/// A's `POST` is answered `401` only after B has signed in: no refresh of B's
+/// session, and no replay of A's request under it.
+#[tokio::test]
+async fn a_late_401_is_not_refreshed_or_replayed_under_a_new_login() {
+    let (script, url) = serve().await;
+    let client = client(&url);
+    client.login("a@example.com", "pw").await.expect("login A");
+    let post = create_group(&client);
+    script.held.notified().await;
+
+    client.login("b@example.com", "pw").await.expect("login B");
+    script.release_refresh.notify_one();
+    script.release_held.notify_one();
+    // A replay would be held too.
+    script.release_held.notify_one();
+
+    assert_auth(post.await.expect("join"), "A's POST");
+    assert_eq!(script.requests("/api/v1/groups"), 1);
+    assert_eq!(script.requests("/api/v1/auth/refresh"), 0);
+    check(&client).await.expect("B is untouched");
+    assert!(
+        script
+            .last("/api/v1/authz/check")
+            .0
+            .contains(&script.b.access)
+    );
+}
+
+/// The same when the request leaves while the other sign-in is still on the
+/// wire, still carrying A's cookies.
+#[tokio::test]
+async fn a_request_sent_during_a_sign_in_is_not_replayed_under_it() {
+    let (script, url) = serve().await;
+    let client = client(&url);
+    client.login("a@example.com", "pw").await.expect("login A");
+    let signing_in = client.clone();
+    let login =
+        tokio::spawn(async move { signing_in.login("b@example.com", "slow").await.map(|_| ()) });
+    script.held.notified().await;
+    let post = create_group(&client);
+    script.held.notified().await;
+
+    script.release_refresh.notify_one();
+    // `notify_one` wakes the longest waiter: the login first.
+    script.release_held.notify_one();
+    login.await.expect("join").expect("login B");
+    script.release_held.notify_one();
+    script.release_held.notify_one();
+
+    assert_auth(post.await.expect("join"), "the POST");
+    assert_eq!(script.requests("/api/v1/groups"), 1);
+    assert_eq!(script.requests("/api/v1/auth/refresh"), 0);
+}
+
+/// Nor does a §16 retry carry a request into the next session.
+#[tokio::test]
+async fn a_retry_is_not_sent_under_a_new_login() {
+    let (script, url) = serve().await;
+    let client = client(&url);
+    client.login("a@example.com", "pw").await.expect("login A");
+    script.hold_check.store(true, Ordering::SeqCst);
+    let sending = client.clone();
+    let checking = tokio::spawn(async move { check(&sending).await });
+    script.held.notified().await;
+
+    client.login("b@example.com", "pw").await.expect("login B");
+    script.release_held.notify_one();
+
+    assert_auth(checking.await.expect("join"), "A's check");
+    assert_eq!(script.requests("/api/v1/authz/check"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// logout clears the local credentials whatever the server answers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn logout_clears_the_session_whatever_the_server_answers() {
+    // 0: the server never answers, so the request times out.
+    for status in [204, 401, 500, 0] {
+        let (script, url) = serve().await;
+        let client = client(&url);
+        client.login("a@example.com", "pw").await.expect("login A");
+        script.logout_status.store(status, Ordering::SeqCst);
+
+        let result = client.logout().await;
+        assert_eq!(result.is_ok(), status == 204, "{status}: {result:?}");
+
+        assert_auth(check(&client).await, &format!("{status}: check"));
+        assert_eq!(script.requests("/api/v1/authz/check"), 0, "{status}");
+        assert_auth(client.refresh().await, &format!("{status}: refresh"));
+        assert_auth(
+            create_group(&client).await.expect("join"),
+            &format!("{status}: management"),
+        );
+        assert_eq!(script.requests("/api/v1/groups"), 0, "{status}");
+        assert_eq!(
+            jar_on_a_sessionless_call(&script, &client).await,
+            "",
+            "{status}"
+        );
+    }
+}
+
+/// A caller that stops waiting for `logout` is signed out all the same.
+#[tokio::test]
+async fn a_cancelled_logout_still_clears_the_session() {
+    let (script, url) = serve().await;
+    let client = client(&url);
+    client.login("a@example.com", "pw").await.expect("login A");
+    script.logout_status.store(0, Ordering::SeqCst);
+
+    let leaving = client.clone();
+    let logout = tokio::spawn(async move { leaving.logout().await });
+    while script.requests("/api/v1/auth/logout") == 0 {
+        tokio::task::yield_now().await;
+    }
+    logout.abort();
+    let _ = logout.await;
+    // The request's own timeout ends the logout; the jar empties then.
+    let cleared = tokio::time::timeout(BOUND, async {
+        while !jar_on_a_sessionless_call(&script, &client).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(cleared.is_ok(), "the abandoned logout left the cookies");
+    assert_auth(check(&client).await, "check");
+}
+
+// ---------------------------------------------------------------------------
+// Automatic refresh once the access cookie has expired
+// ---------------------------------------------------------------------------
+
+/// The access cookie lives as long as its token. Once it has left the jar, a
+/// `401` still refreshes with the refresh cookie and replays.
+#[tokio::test]
+async fn an_expired_access_cookie_still_refreshes_automatically() {
+    let (script, url) = serve().await;
+    let client = client(&url);
+    client.login("a@example.com", "pw").await.expect("login A");
+    script.expire_access_cookie.store(true, Ordering::SeqCst);
+    script.release_refresh.notify_one();
+
+    create_group(&client)
+        .await
+        .expect("join")
+        .expect("refreshed and replayed");
+    assert_eq!(script.requests("/api/v1/auth/refresh"), 1);
+    assert!(
+        !script
+            .last("/api/v1/auth/refresh")
+            .0
+            .contains("axiam_access=")
+    );
 }

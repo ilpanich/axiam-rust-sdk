@@ -134,6 +134,10 @@ impl AxiamClient {
     {
         // §18.1 rule 4: use-after-close is an error, never a silent reconnect.
         self.ensure_open()?;
+        self.ensure_not_logged_out()?;
+        // §9 rule 8: the request belongs to the session it is first sent
+        // under. Read before the token and the cookies are.
+        let epoch = self.token_manager().epoch();
 
         // §27.4 rule 1: no session, no wire call. Letting the request go out
         // trades a clear local error for a 401 that then enters the §9 guard
@@ -163,7 +167,10 @@ impl AxiamClient {
                 sleeper: &TokioSleeper,
             };
             runner
-                .run(|attempt| async move { self.management_attempt(call, url, body, attempt).await })
+                .run(|attempt| async move {
+                    self.ensure_same_session(epoch)?;
+                    self.management_attempt(call, url, body, attempt).await
+                })
                 .await
         } else {
             self.management_attempt(call, url, body, 0)
@@ -182,7 +189,13 @@ impl AxiamClient {
             // `authenticate_device` again is the recovery.
             Err(err @ AxiamError::Auth { .. }) if self.holds_bearer_credential() => Err(err),
             Err(AxiamError::Auth { .. }) => {
-                self.refresh().await?;
+                self.ensure_same_session(epoch)
+                    .map_err(|refused| refused.err)?;
+                self.refresh_in(epoch).await?;
+                // Again, after the wait: nothing is replayed under another
+                // account.
+                self.ensure_same_session(epoch)
+                    .map_err(|refused| refused.err)?;
                 self.management_attempt(call, url, body, 1)
                     .await
                     .map_err(|a| a.err)

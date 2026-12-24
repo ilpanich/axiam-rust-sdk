@@ -28,6 +28,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::AxiamError;
+use crate::retry::Attempt;
 
 /// Keeps the browser from attaching its same-origin credentials (the HttpOnly
 /// `axiam_*` session cookie) to a request that must not carry them: `/oauth2/*`,
@@ -1336,6 +1337,18 @@ impl AxiamClient {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse to send again a request of the session numbered `epoch` once
+    /// that session was replaced or ended (§9 rule 8).
+    pub(crate) fn ensure_same_session(&self, epoch: u64) -> Result<(), Attempt> {
+        if self.inner.token_manager.epoch() == epoch {
+            return Ok(());
+        }
+        Err(Attempt {
+            err: crate::token::manager::overtaken(),
+            retry_after: None,
+        })
     }
 
     /// Returns an error if [`Self::close`] has been called (§18.1 rule 4).

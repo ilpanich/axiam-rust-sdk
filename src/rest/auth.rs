@@ -662,15 +662,21 @@ impl AxiamClient {
     /// may then need signing in again, since the server may already have
     /// rotated its refresh token.
     pub async fn refresh(&self) -> Result<(), AxiamError> {
+        // Read before the token: a sign-in or logout from here on overtakes
+        // this refresh.
+        let epoch = self.token_manager().epoch();
+        self.refresh_in(epoch).await
+    }
+
+    /// [`Self::refresh`] for the session numbered `epoch`; if that session has
+    /// been replaced or ended, nothing is sent.
+    pub(crate) async fn refresh_in(&self, epoch: u64) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
         // §17.1 rule 9: entries are keyed by subject, not session, so any
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
-        // Read before the token: a sign-in or logout from here on overtakes
-        // this refresh.
-        let epoch = self.token_manager().epoch();
         let observed =
             self.token_manager()
                 .cached_access_token()
@@ -785,10 +791,14 @@ impl AxiamClient {
 
     /// `POST /api/v1/auth/logout` (CONTRACT.md §1).
     ///
-    /// Clears in-memory token state and empties the cookie jar. A refresh in
-    /// flight is abandoned, not waited for. Until the next sign-in, an
-    /// authenticated call then fails with [`AxiamError::Auth`] without a
-    /// request. If the server refuses the logout, the session is kept.
+    /// **Whatever the server answers**, this client's session is gone
+    /// afterwards: its token state, its cookie jar and its CSRF token are
+    /// emptied, and until the next sign-in an authenticated call fails with
+    /// [`AxiamError::Auth`] without a request (§9 rule 9). A refusal, a
+    /// timeout or a transport failure is still returned as the error: the
+    /// server may then still hold the session. A refresh in flight is
+    /// abandoned, not waited for. A caller that stops waiting (a timeout, a
+    /// dropped future) does not stop the sign-out.
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
@@ -797,6 +807,22 @@ impl AxiamClient {
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
         let change = self.begin_session_change().await?;
+        // A client that held no session keeps whatever else it authenticates
+        // with.
+        if self.token_manager().cached_access_token().is_some() {
+            self.set_logged_out(true);
+        }
+        let client = self.clone();
+        crate::detached::run_detached(async move {
+            let result = client.send_logout().await;
+            client.forget_session(&change).await;
+            result
+        })
+        .await
+    }
+
+    /// The wire half of [`Self::logout`].
+    async fn send_logout(&self) -> Result<(), AxiamError> {
         // An abandoned refresh whose response had arrived rotated the jar's
         // cookies: echo the CSRF value that goes with them.
         self.capture_csrf_from_jar();
@@ -860,8 +886,6 @@ impl AxiamClient {
             return Err(map_error_response(response.status().as_u16(), response).await);
         }
 
-        self.forget_session(&change).await;
-        self.set_logged_out(true);
         Ok(())
     }
 

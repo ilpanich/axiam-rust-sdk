@@ -61,7 +61,20 @@ pub struct TokenManager {
 
 /// Proof that its holder is changing the session and that no refresh is on the
 /// wire; see [`TokenManager::begin_change`].
-pub(crate) type SessionChange = OwnedMutexGuard<()>;
+///
+/// Dropping it counts a second change, so that a request sent while it was held
+/// does not count as one of the new session's.
+pub(crate) struct SessionChange {
+    epoch: Arc<watch::Sender<u64>>,
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl Drop for SessionChange {
+    fn drop(&mut self) {
+        // Before the gate is released: fields are dropped after this.
+        self.epoch.send_modify(|epoch| *epoch += 1);
+    }
+}
 
 /// What a caller waiting on an abandoned refresh is told.
 pub(crate) fn overtaken() -> AxiamError {
@@ -110,7 +123,10 @@ impl TokenManager {
     /// sign-out only, never for a refresh.
     pub(crate) async fn begin_change(&self) -> SessionChange {
         self.epoch.send_modify(|epoch| *epoch += 1);
-        Arc::clone(&self.gate).lock_owned().await
+        SessionChange {
+            _gate: Arc::clone(&self.gate).lock_owned().await,
+            epoch: Arc::clone(&self.epoch),
+        }
     }
 
     /// The number of session changes so far.

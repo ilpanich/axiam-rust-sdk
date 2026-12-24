@@ -39,8 +39,12 @@ Read these before upgrading; several calls that used to succeed now fail.
   `WebhookVerifyError` has a new variant, `ToleranceTooLarge`.
 - **A sign-in, `logout` or `close` abandons a refresh in flight.** Callers waiting on it get
   `AxiamError::Auth`, and their requests are not replayed. This also applies when the new sign-in
-  then fails. After `logout`, authenticated calls fail with `AxiamError::Auth` without a request
-  until the next sign-in. `TokenManager::set_tokens` and `clear` behave the same way.
+  then fails. A request whose `401` or retry comes after such a change fails with
+  `AxiamError::Auth` instead of being sent again. `TokenManager::set_tokens` and `clear` behave the
+  same way.
+- **`logout` ends the local session whatever the server answers**, also on a refusal or a timeout,
+  which it still returns as the error. Before, the client stayed signed in. Authenticated calls then
+  fail with `AxiamError::Auth` without a request until the next sign-in.
 
 ### Security
 
@@ -55,6 +59,10 @@ Read these before upgrading; several calls that used to succeed now fail.
 - A refresh still in flight can no longer restore an earlier session's tokens or cookies after a
   sign-in, device login, `logout` or `close` (§9 rule 8). `logout` and `close` empty the cookie jar,
   and so does a device login.
+- A request answered `401` after the client signed in as someone else is no longer refreshed and
+  repeated under that account, and a §16 retry no longer carries it there.
+- A DPoP proof's `jti`, and an AMQP or reactor nonce, are remembered through the last instant at
+  which the message is still accepted.
 - A back-channel logout token whose `sid` or `sub` is present but not a non-empty string is refused,
   also when the other one is good.
 - A logout token with a `nbf` more than the clock allowance (at most 60 s) in the future is refused,
