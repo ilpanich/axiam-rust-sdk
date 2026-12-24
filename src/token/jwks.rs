@@ -163,6 +163,7 @@ pub(crate) fn expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::E
 }
 
 /// A required `iat`.
+#[cfg(feature = "rest")]
 pub(crate) fn start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     optional_start(d)?.ok_or_else(|| serde::de::Error::custom("not a time claim"))
 }
