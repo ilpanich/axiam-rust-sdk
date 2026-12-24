@@ -34,9 +34,9 @@ pub const MAX_LOGOUT_TOKEN_AGE_SECS: i64 = 300;
 struct LogoutTokenClaims {
     iss: String,
     aud: String,
-    #[serde(deserialize_with = "crate::token::jwks::time_field")]
+    #[serde(deserialize_with = "crate::token::jwks::start")]
     iat: i64,
-    #[serde(deserialize_with = "crate::token::jwks::time_field")]
+    #[serde(deserialize_with = "crate::token::jwks::expiry")]
     exp: i64,
     jti: String,
     #[serde(default)]

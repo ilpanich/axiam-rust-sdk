@@ -101,19 +101,19 @@ pub struct RptPermission {
     /// The scopes it allowed on that resource.
     pub resource_scopes: Vec<String>,
     /// Absolute expiry, seconds since the epoch.
-    #[serde(deserialize_with = "time_field")]
+    #[serde(deserialize_with = "expiry")]
     pub exp: i64,
 }
 
 /// The latest time claim read: the last second of the year 9999.
 const MAX_TIME_CLAIM: i64 = 253_402_300_799;
 
-/// The seconds of a time claim: an integer-valued number in
-/// `0..=MAX_TIME_CLAIM` (`5.0` and `1e10` count), `None` for anything else.
-fn time_claim(value: &serde_json::Value) -> Option<i64> {
-    let seconds = value.as_f64()?;
-    (seconds.fract() == 0.0 && (0.0..=MAX_TIME_CLAIM as f64).contains(&seconds))
-        .then_some(seconds as i64)
+/// The seconds of a time claim: a finite number in `0..=MAX_TIME_CLAIM`,
+/// fractions included (RFC 7519 §2), `None` for anything else.
+fn time_claim(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|seconds| (0.0..=MAX_TIME_CLAIM as f64).contains(seconds))
 }
 
 /// The first of `exp`, `nbf` and `iat` that `payload` holds without it being a
@@ -128,23 +128,43 @@ pub(crate) fn bad_time_claim(payload: &serde_json::Value) -> Option<&'static str
     })
 }
 
-/// Deserialize a required [`time_claim`].
-pub(crate) fn time_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-    time_claim(&serde_json::Value::deserialize(d)?)
-        .ok_or_else(|| serde::de::Error::custom("not a time claim"))
-}
-
-/// Deserialize an optional [`time_claim`]; `null` reads as absent.
-pub(crate) fn optional_time_field<'de, D: serde::Deserializer<'de>>(
+/// Deserialize a [`time_claim`] into whole seconds, `round`ed so that the token
+/// never lives longer.
+fn whole_seconds<'de, D: serde::Deserializer<'de>>(
     d: D,
+    round: fn(f64) -> f64,
 ) -> Result<Option<i64>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     if value.is_null() {
         return Ok(None);
     }
     time_claim(&value)
-        .map(Some)
+        .map(|seconds| Some(round(seconds) as i64))
         .ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// An optional `exp`, rounded down; `null` reads as absent.
+pub(crate) fn optional_expiry<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<i64>, D::Error> {
+    whole_seconds(d, f64::floor)
+}
+
+/// An optional `nbf` or `iat`, rounded up; `null` reads as absent.
+pub(crate) fn optional_start<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<i64>, D::Error> {
+    whole_seconds(d, f64::ceil)
+}
+
+/// A required `exp`.
+pub(crate) fn expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    optional_expiry(d)?.ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// A required `iat`.
+pub(crate) fn start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    optional_start(d)?.ok_or_else(|| serde::de::Error::custom("not a time claim"))
 }
 
 /// Read a `permissions` member strictly: an array of objects, each a
@@ -186,10 +206,10 @@ pub struct Claims {
     /// Issuer.
     pub iss: String,
     /// Issued-at (Unix timestamp).
-    #[serde(default, deserialize_with = "optional_time_field")]
+    #[serde(default, deserialize_with = "optional_start")]
     pub iat: Option<i64>,
     /// Expiration (Unix timestamp).
-    #[serde(deserialize_with = "time_field")]
+    #[serde(deserialize_with = "expiry")]
     pub exp: i64,
     /// Unique token ID / session id.
     #[serde(default)]
@@ -1158,7 +1178,7 @@ impl JwksVerifier {
         {
             return Err(AxiamError::id_token_invalid(
                 IdTokenFailureReason::TokenExpired,
-                format!("{name} claim is not a time (an integer from 0 to the year 9999)"),
+                format!("{name} claim is not a time (a number from 0 to the year 9999)"),
             ));
         }
 
@@ -1981,7 +2001,7 @@ fn decode_claims(
         .claims;
     if let Some(name) = bad_time_claim(&payload) {
         return Err(auth_err(&format!(
-            "token {name} claim is not a time (an integer from 0 to the year 9999)"
+            "token {name} claim is not a time (a number from 0 to the year 9999)"
         )));
     }
 

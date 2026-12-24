@@ -245,7 +245,7 @@ fn expected_alg(jwk: &serde_json::Value) -> Result<Algorithm, AxiamError> {
 struct DpopClaims {
     htm: Option<String>,
     htu: Option<String>,
-    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_start")]
     iat: Option<i64>,
     jti: Option<String>,
     ath: Option<String>,

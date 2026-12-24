@@ -75,13 +75,13 @@ pub struct IdTokenClaims {
     /// Audience — contains the relying party's `client_id` (§12.4 rule 4).
     pub aud: Audience,
     /// Expiry time (epoch seconds).
-    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_expiry")]
     pub exp: Option<i64>,
     /// Issued-at time (epoch seconds).
-    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_start")]
     pub iat: Option<i64>,
     /// Not-before time (epoch seconds), when the server sends one.
-    #[serde(default, deserialize_with = "crate::token::jwks::optional_time_field")]
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_start")]
     pub nbf: Option<i64>,
     /// The `nonce` echoed back from the authorization request (§12.4 rule 6).
     #[serde(default)]
