@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::management_support::{ORG_ID, TENANT_ID, sign_claims};
 
 /// The public half of the key `sign_claims` signs with.
-const PUBLIC_X: &str = "_r-I_0nRSSV8kvwA93gwhX-hFRiWkaNk5HEud-DjnMk";
+pub const PUBLIC_X: &str = "_r-I_0nRSSV8kvwA93gwhX-hFRiWkaNk5HEud-DjnMk";
 
 pub const LOGIN: &str = "/api/v1/auth/login";
 pub const REFRESH: &str = "/api/v1/auth/refresh";

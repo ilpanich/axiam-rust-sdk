@@ -51,16 +51,13 @@ async fn resolved_tenant_id_is_none_for_a_slug_before_login() {
 }
 
 #[tokio::test]
-async fn a_same_host_redirect_loop_is_capped_and_surfaces_as_a_network_error() {
-    // Every login response is a same-host 307 pointing back at itself. The
-    // redirect policy follows same-host redirects but caps them, so the
-    // request ultimately fails with a "too many redirects" transport error
-    // rather than looping forever — exercising both the follow arm and the
-    // redirect-cap arm of the policy closure.
+async fn a_same_host_redirect_loop_of_a_read_is_capped_and_surfaces_as_a_network_error() {
+    // The read redirect policy follows same-host redirects but caps them, so a
+    // GET redirected to itself ends in a "too many redirects" transport error.
     let mock_server = MockServer::start().await;
-    let self_location = format!("{}/api/v1/auth/login", mock_server.uri());
-    Mock::given(method("POST"))
-        .and(path("/api/v1/auth/login"))
+    let self_location = format!("{}/api/v1/auth/federation/providers", mock_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/federation/providers"))
         .respond_with(ResponseTemplate::new(307).append_header("Location", self_location.as_str()))
         .mount(&mock_server)
         .await;
@@ -69,16 +66,16 @@ async fn a_same_host_redirect_loop_is_capped_and_surfaces_as_a_network_error() {
         .base_url(mock_server.uri())
         .expect("valid base_url")
         .tenant_slug("acme")
-        // CONTRACT.md §5.1: login also requires an organization identifier.
         .org_slug("acme")
+        .retry_enabled(false)
         .build()
         .expect("client builds");
 
     let err = client
-        .login("alice@example.com", "correct horse battery staple")
+        .sso_providers(Default::default())
         .await
         .expect_err("an unbounded same-host redirect loop must be capped and fail");
-    assert!(matches!(err, AxiamError::Network { .. }));
+    assert!(matches!(err, AxiamError::Network { .. }), "{err:?}");
 }
 
 #[tokio::test]

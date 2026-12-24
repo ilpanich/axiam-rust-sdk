@@ -242,8 +242,12 @@ impl AxiamClient {
         body: Option<&B>,
     ) -> Result<reqwest::Response, AxiamError> {
         self.ensure_not_logged_out()?;
-        let mut request = self
-            .http()
+        let http = if method == Method::GET {
+            self.http_read()
+        } else {
+            self.http()
+        };
+        let mut request = http
             .request(method, self.url(&path))
             .maybe_csrf_header(self)
             .session_credential_of(self)

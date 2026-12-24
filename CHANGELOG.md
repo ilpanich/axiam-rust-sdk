@@ -37,6 +37,8 @@ Read these before upgrading; several calls that used to succeed now fail.
   DPoP `leeway_secs` or SSF `replay_window` above 365 days (`MAX_TOLERANCE`) is an error. Before,
   some were replaced by the default without a word and others switched the freshness check off.
   `WebhookVerifyError` has a new variant, `ToleranceTooLarge`.
+- **No redirect is followed for a write, a sign-in or a refresh**, whatever the host; the `3xx` is
+  returned as the error. A `GET` still follows one within the origin of the base URL.
 - **A sign-in, `logout` or `close` ends what the earlier session had under way.** Callers waiting on
   its refresh get `AxiamError::Auth` and their requests are not replayed; a request's late `401` or
   retry, an auto-paged listing, a manifest `plan` or `apply` and a `device_login` or `ciba_await`
@@ -79,6 +81,7 @@ Read these before upgrading; several calls that used to succeed now fail.
 
 ### Security
 
+- A `307`/`308` no longer sends a sign-in, a refresh or a write again, with its body.
 - A session change no longer drops an application-supplied refresh after the server rotated the
   single-use refresh token, which left the application unable to end the session the server held.
 - One cookie store per session: a late answer of an earlier session can no longer set cookies or a

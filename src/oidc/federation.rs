@@ -378,7 +378,7 @@ impl AxiamClient {
         }
 
         let request = self
-            .http()
+            .http_read()
             .get(url)
             .header("X-Tenant-ID", self.tenant_header_value());
         let response = self

@@ -476,7 +476,7 @@ impl AxiamClient {
         url.query_pairs_mut().append_pair("token", token.expose());
 
         let response = self
-            .http()
+            .http_read()
             .get(url)
             // CONTRACT 1.52 N-§5-rule-2 (C-12): unconditional on every
             // outgoing request, even a pre-session GET.

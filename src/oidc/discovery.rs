@@ -373,7 +373,7 @@ impl AxiamClient {
                 message: format!("invalid discovery URL: {e}"),
                 source: None,
             })?;
-        let http = self.http().clone();
+        let http = self.http_read().clone();
 
         self.oidc_discovery_cache()
             .get(&origin_key, move || async move {

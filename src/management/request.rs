@@ -61,7 +61,7 @@ impl Verb {
     fn apply(self, client: &AxiamClient, url: url::Url) -> reqwest::RequestBuilder {
         let http = client.http();
         match self {
-            Verb::Get => http.get(url),
+            Verb::Get => client.http_read().get(url),
             Verb::Post => http.post(url),
             Verb::Put => http.put(url),
             Verb::Patch => http.patch(url),

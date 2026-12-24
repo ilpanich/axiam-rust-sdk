@@ -558,7 +558,12 @@ reason: None,
         // the hybrid group, fixed with its TLS configuration. The browser build
         // cannot establish it, so it is `false` there.
         #[cfg(not(target_arch = "wasm32"))]
-        let (client_builder, bare_builder, rest_pq) = {
+        let (client_builder, read_builder, bare_builder, rest_pq) = {
+            // CONTRACT.md §12.1 rule 3 and §34.2 P11: no redirect is followed
+            // for anything but a GET. A redirect policy does not see the method,
+            // so there are two clients: the default one follows none, and the
+            // one for reads follows within the origin only.
+            //
             // Host-isolation (3A, defense in depth): never follow a redirect that
             // leaves our own origin. reqwest strips Authorization/Cookie on a
             // cross-host redirect but forwards custom headers (X-Tenant-ID /
@@ -594,6 +599,10 @@ reason: None,
             let connect_timeout = self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
             let request_timeout = self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
             let mut client_builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(connect_timeout)
+                .timeout(request_timeout);
+            let mut read_builder = reqwest::Client::builder()
                 .redirect(redirect_policy)
                 .connect_timeout(connect_timeout)
                 .timeout(request_timeout);
@@ -622,21 +631,27 @@ reason: None,
             )?;
             let rest_pq = crate::pq::offers_hybrid(tls.crypto_provider());
             bare_builder = bare_builder.tls_backend_preconfigured(tls.clone());
+            read_builder = read_builder.tls_backend_preconfigured(tls.clone());
             client_builder = client_builder.tls_backend_preconfigured(tls);
-            (client_builder, bare_builder, rest_pq)
+            (client_builder, read_builder, bare_builder, rest_pq)
         };
 
         // The browser build takes reqwest's defaults, which are the browser's
         // defaults: same-origin credentials, browser redirect handling, no
         // configurable deadline.
         #[cfg(target_arch = "wasm32")]
-        let (client_builder, bare_builder, rest_pq) = (
+        let (client_builder, read_builder, bare_builder, rest_pq) = (
+            reqwest::Client::builder(),
             reqwest::Client::builder(),
             reqwest::Client::builder(),
             false,
         );
 
         let http = client_builder.build().map_err(|e| AxiamError::Network {
+            message: format!("failed to construct HTTP client: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        let http_read = read_builder.build().map_err(|e| AxiamError::Network {
             message: format!("failed to construct HTTP client: {e}"),
             source: Some(Box::new(e)),
         })?;
@@ -676,6 +691,7 @@ reason: None,
         Ok(AxiamClient {
             inner: Arc::new(AxiamClientInner {
                 http,
+                http_read,
                 http_bare,
                 jar,
                 base_url,
@@ -857,6 +873,9 @@ pub(crate) struct AxiamClientInner {
     /// `/oauth2/introspect` produces zero `/api/v1/auth/refresh` calls.
     /// Cross-SDK conformance review follow-up F-14.
     pub(crate) http: reqwest::Client,
+    /// [`Self::http`] for a `GET`: the same, but it follows a redirect that
+    /// stays on the origin.
+    pub(crate) http_read: reqwest::Client,
     /// The same TLS configuration as [`Self::http`] with no cookie jar and no
     /// redirect following: the transport for requests that carry a credential
     /// of their own and MUST NOT carry the session (CONTRACT.md §28.12.2
@@ -1243,6 +1262,11 @@ impl AxiamClient {
     /// adding such an interceptor here would break CONTRACT.md §12 silently.
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.inner.http
+    }
+
+    /// The transport for a `GET`, and for nothing else.
+    pub(crate) fn http_read(&self) -> &reqwest::Client {
+        &self.inner.http_read
     }
 
     /// The session-free transport (no cookie jar, no redirects) — see
