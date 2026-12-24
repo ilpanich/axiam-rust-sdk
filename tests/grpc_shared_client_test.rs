@@ -16,14 +16,19 @@ use axiam_sdk::client::AxiamClient;
 use axiam_sdk::grpc::r#gen::authorization_service_server::{
     AuthorizationService, AuthorizationServiceServer,
 };
+use axiam_sdk::grpc::r#gen::token_service_server::{TokenService, TokenServiceServer};
 use axiam_sdk::grpc::r#gen::user_info_service_server::{UserInfoService, UserInfoServiceServer};
 use axiam_sdk::grpc::r#gen::{
     BatchCheckAccessRequest as WireBatchRequest, BatchCheckAccessResponse as WireBatchResponse,
     CheckAccessRequest as WireRequest, CheckAccessResponse as WireResponse,
 };
 use axiam_sdk::grpc::r#gen::{GetUserInfoRequest, GetUserInfoResponse};
+use axiam_sdk::grpc::r#gen::{
+    IntrospectTokenRequest, IntrospectTokenResponse, ValidateTokenRequest, ValidateTokenResponse,
+};
 use axiam_sdk::grpc::{
-    AuthzGrpcClient, CheckAccessRequest, GrpcChannelConfig, UserInfoGrpcClient, build_channel,
+    AuthzGrpcClient, CheckAccessRequest, GrpcChannelConfig, TokenGrpcClient, UserInfoGrpcClient,
+    build_channel,
 };
 use matrix_support::*;
 use tokio::sync::{mpsc, oneshot};
@@ -250,4 +255,69 @@ async fn the_user_info_client_shares_the_session_too() {
         matches!(outcome, Err(AxiamError::Auth { .. })),
         "{outcome:?}"
     );
+}
+
+/// Refuses the first call, then answers; records each caller's token.
+struct Tokens(mpsc::UnboundedSender<String>, std::sync::atomic::AtomicBool);
+
+#[tonic::async_trait]
+impl TokenService for Tokens {
+    async fn validate_token(
+        &self,
+        request: Request<ValidateTokenRequest>,
+    ) -> Result<Response<ValidateTokenResponse>, Status> {
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let _ = self.0.send(authorization.to_string());
+        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unauthenticated("token expired"));
+        }
+        Ok(Response::new(ValidateTokenResponse {
+            valid: true,
+            ..Default::default()
+        }))
+    }
+
+    async fn introspect_token(
+        &self,
+        _request: Request<IntrospectTokenRequest>,
+    ) -> Result<Response<IntrospectTokenResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+}
+
+#[tokio::test]
+async fn the_token_client_shares_the_session_and_its_refresh() {
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let incoming = TcpIncoming::bind(addr).expect("bind");
+    let addr = incoming.local_addr().expect("addr");
+    tokio::spawn(async move {
+        GrpcServer::builder()
+            .add_service(TokenServiceServer::new(Tokens(send, Default::default())))
+            .serve_with_incoming(incoming)
+            .await
+    });
+    let mut rest = Server::start().await;
+    let client = slug_client(&rest.url);
+    let channel =
+        build_channel(&format!("http://{addr}"), &GrpcChannelConfig::default()).expect("channel");
+    let tokens = TokenGrpcClient::from_client(channel, &client, Uuid::new_v4());
+    let (a, a2) = (Session::new("a"), Session::new("a2"));
+    login(&mut rest, &client, &a).await;
+
+    let validating = tokio::spawn(async move {
+        tokens
+            .validate_token(&axiam_sdk::Sensitive::new("inspected".into()))
+            .await
+    });
+    assert_eq!(calls.recv().await, Some(format!("Bearer {}", a.access)));
+    let request = rest.next(REFRESH).await;
+    request.reply(a2.refreshed());
+    assert_eq!(calls.recv().await, Some(format!("Bearer {}", a2.access)));
+    assert!(validating.await.expect("join").expect("validated").valid);
+    assert_eq!(rest.count(REFRESH), 1);
 }
