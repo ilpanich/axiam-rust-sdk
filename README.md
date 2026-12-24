@@ -313,8 +313,20 @@ returns `AxiamError::Auth` (a closed client may answer with its own error), and 
 earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
 returns an error and signs nobody in. Sign-ins are ordered by when they were started: one that
 completes after a later-started one has signed the client in returns `AxiamError::Auth` and is not
-adopted, while a later one that fails does not stop an earlier one. A REST call answered `401`, `check_access` included, refreshes
-once and is sent again.
+adopted, while a later one that fails does not stop an earlier one; an MFA challenge that arrives
+for an older sign-in is not kept either. A REST call answered `401`, `check_access` and the account
+operations (`mfa_enroll`, `resend_own_verification`, `webauthn_register_start`,
+`list_my_provider_links`) included, refreshes once and is sent again.
+
+A request that carries your current password or a single-use proof (a TOTP code, a WebAuthn
+`state_token`, a provider-link or federation `state`, a reset, verification, setup, export or
+cancellation token) is sent once: its `401` is returned and starts no refresh. A redirect is
+followed only for a `GET`, and only within the origin of the base URL; in a browser, redirects are
+the browser's.
+
+With the credential of `authenticate_device`, `logout()` discards it, sends nothing and succeeds:
+that token names no session. An application that holds a refresh token from CIBA or the device
+grant ends that grant with `revoke`.
 
 **`logout()` ends the local session whatever the server answers** (§9 rule 9): tokens, cookies and
 CSRF token are dropped at once, and until the next sign-in an authenticated call fails without a
@@ -691,7 +703,7 @@ let request = client.oidc_begin(&configuration, OidcBeginParams::new("https://ap
 | `oidc_refresh` | `grant_type=refresh_token`, under a §9-conformant single-flight guard dedicated to the OAuth2 token namespace (§9 rule 5): a burst of N concurrent callers makes **exactly one** wire call and every caller receives *that* call's outcome (§9 rule 2). Distinct from and never merged with the §1 `refresh()` cookie-session path |
 | `login_client_credentials` | `grant_type=client_credentials` — service-account machine-to-machine login |
 | `introspect` | `POST /oauth2/introspect` (RFC 7662) — requires a confidential client |
-| `revoke` | `POST /oauth2/revoke` (RFC 7009) — idempotent; requires a confidential client |
+| `revoke` | `POST /oauth2/revoke` (RFC 7009) — idempotent; a public client sends its `client_id` alone |
 | `sso_start` | `POST /api/v1/auth/federation/oidc/start` — step 1 of upstream-IdP SSO |
 | `sso_complete` | `POST /api/v1/auth/federation/oidc/callback` — step 2; the session arrives via `Set-Cookie` through the same §4 cookie jar every other REST call uses, and the same post-login sync `login()` runs seeds the token manager and resolves `tenant_id`/`org_id`, so `refresh()`/`logout()` work straight afterwards |
 | `sso_providers` | `GET /api/v1/auth/federation/providers` — which "Sign in with X" buttons to render. The identifiers travel as **query** parameters, not a body. An **empty list is a success**, for an unknown organization, a known one with nothing configured, and a request naming no workspace at all alike (§12.1 note 9): the endpoint is shaped so it cannot enumerate organization slugs, and an SDK that told the three apart would rebuild that oracle |
