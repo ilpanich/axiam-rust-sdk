@@ -589,7 +589,8 @@ async fn rules_10_and_11_stay_off_the_logout_path_and_stay_on_the_guard() {
         &url::Url::parse(&server.uri()).unwrap(),
     )
     .unwrap()
-    .expect_tenant_id(tenant);
+    .expect_tenant_id(tenant)
+    .accept_any_tenant_audience();
     let logout = sign_logout_token(
         &signer,
         LogoutTokenOptions {

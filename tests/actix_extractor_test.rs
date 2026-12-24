@@ -12,7 +12,7 @@ use actix_web::{FromRequest, test::TestRequest, web};
 use axiam_sdk::AxiamError;
 use axiam_sdk::middleware::AxiamUser;
 use axiam_sdk::middleware::actix::AxiamExtractorError;
-use axiam_sdk::token::JwksVerifier;
+use axiam_sdk::token::{GuardVerifier, JwksVerifier};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
 use serde_json::json;
@@ -114,12 +114,15 @@ async fn mount_jwks_server() -> MockServer {
     mock_server
 }
 
-fn build_verifier(base_url: &str) -> JwksVerifier {
+fn build_verifier(base_url: &str) -> GuardVerifier {
     let http_client = reqwest::Client::new();
     let url = url::Url::parse(base_url).expect("valid base url");
     JwksVerifier::new(http_client, &url)
         .expect("verifier constructs")
         .expect_tenant_id(test_tenant())
+        .accept_any_tenant_audience()
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
 #[tokio::test]
@@ -479,12 +482,12 @@ async fn local_verification_makes_no_outbound_axiam_server_request() {
     assert_eq!(user.tenant_id, tenant_id);
 }
 
-/// Missing `app_data::<web::Data<JwksVerifier>>()` — the extractor is
+/// Missing `app_data::<web::Data<GuardVerifier>>()` — the extractor is
 /// misconfigured (the caller forgot to register the verifier), not the
-/// caller's request that's malformed. Must fail closed with 401, never
-/// panic on the `.ok_or_else(...)?`.
+/// caller's request that's malformed. Must fail closed with 500 (it is the
+/// application's fault), never panic.
 #[tokio::test]
-async fn missing_jwks_verifier_app_data_yields_401() {
+async fn missing_guard_verifier_app_data_yields_500() {
     let tenant_id = test_tenant();
     let token = issue_test_access_token(
         tenant_id,
@@ -503,10 +506,13 @@ async fn missing_jwks_verifier_app_data_yields_401() {
     let mut payload = actix_web::dev::Payload::None;
     let err = AxiamUser::from_request(&req, &mut payload)
         .await
-        .expect_err("a misconfigured extractor (no JwksVerifier registered) must fail");
+        .expect_err("a misconfigured extractor (no GuardVerifier registered) must fail");
 
     use actix_web::ResponseError;
-    assert_eq!(err.status_code(), actix_web::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        err.status_code(),
+        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
 
 /// An `Authorization` header present but using a scheme other than

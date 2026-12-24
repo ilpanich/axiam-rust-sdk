@@ -113,6 +113,7 @@ fn build_verifier(base_url: &str) -> JwksVerifier {
     JwksVerifier::new(http_client, &url)
         .expect("verifier constructs")
         .expect_tenant_id(test_tenant())
+        .accept_any_tenant_audience()
 }
 
 #[tokio::test]

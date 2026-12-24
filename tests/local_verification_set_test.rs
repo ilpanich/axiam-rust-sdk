@@ -95,11 +95,16 @@ async fn jwks_server() -> MockServer {
 
 /// A guard-shaped verifier: an expected tenant is configured, as §10.1 rule 4
 /// requires of anything used as a route guard.
-fn guard_verifier(base_url: &str) -> JwksVerifier {
+fn base_verifier(base_url: &str) -> JwksVerifier {
     let url = url::Url::parse(base_url).expect("valid base url");
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
         .expect_tenant_id(tenant_uuid())
+}
+
+/// [`base_verifier`] taking any audience: the rules under test are not rule 6.
+fn guard_verifier(base_url: &str) -> JwksVerifier {
+    base_verifier(base_url).accept_any_tenant_audience()
 }
 
 fn assert_auth_error_containing(err: AxiamError, needle: &str) {
@@ -139,7 +144,8 @@ async fn rule1_rejects_alg_none_without_consulting_a_key() {
     let url = url::Url::parse("https://iam.invalid").expect("url");
     let verifier = JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
-        .expect_tenant_id(tenant_uuid());
+        .expect_tenant_id(tenant_uuid())
+        .accept_any_tenant_audience();
 
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     // The `kid` names a real published key — only the `alg` header may sink it.
@@ -161,7 +167,8 @@ async fn rule1_rejects_an_hs_signed_token_bearing_the_eddsa_kid() {
     let url = url::Url::parse("https://iam.invalid").expect("url");
     let verifier = JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
-        .expect_tenant_id(tenant_uuid());
+        .expect_tenant_id(tenant_uuid())
+        .accept_any_tenant_audience();
 
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some(TEST_KID.to_string());
@@ -360,7 +367,7 @@ async fn rule5_does_not_check_iss_when_not_configured() {
 #[tokio::test]
 async fn rule6_rejects_an_audience_mismatch_when_configured() {
     let server = jwks_server().await;
-    let verifier = guard_verifier(&server.uri()).expect_audience("axiam:user");
+    let verifier = base_verifier(&server.uri()).expect_audience("axiam:user");
     let mut claims = good_claims();
     claims["aud"] = json!("axiam:m2m");
 
@@ -374,7 +381,7 @@ async fn rule6_rejects_an_audience_mismatch_when_configured() {
 #[tokio::test]
 async fn rule6_rejects_a_missing_aud_when_configured() {
     let server = jwks_server().await;
-    let verifier = guard_verifier(&server.uri()).expect_audience("axiam:user");
+    let verifier = base_verifier(&server.uri()).expect_audience("axiam:user");
     let mut claims = good_claims();
     claims.as_object_mut().expect("object").remove("aud");
 

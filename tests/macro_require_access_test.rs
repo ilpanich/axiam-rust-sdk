@@ -12,7 +12,7 @@
 use actix_web::{App, HttpResponse, test, web};
 use axiam_sdk::client::AxiamClient;
 use axiam_sdk::middleware::{AxiamUser, RequireAccess};
-use axiam_sdk::token::JwksVerifier;
+use axiam_sdk::token::{GuardVerifier, JwksVerifier};
 use axiam_sdk::{require_access, require_auth, require_role, require_scope};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
@@ -101,11 +101,14 @@ async fn mount_jwks(server: &MockServer) {
         .await;
 }
 
-fn verifier_for(server: &MockServer) -> JwksVerifier {
+fn verifier_for(server: &MockServer) -> GuardVerifier {
     let url = url::Url::parse(&server.uri()).expect("valid base url");
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
         .expect_tenant_id(test_tenant())
+        .accept_any_tenant_audience()
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
 fn client_for(server: &MockServer) -> AxiamClient {
@@ -395,6 +398,7 @@ async fn require_access_check_maps_a_403_authz_response_to_denied() {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
 
     let err = RequireAccess::new("read")
@@ -426,6 +430,7 @@ async fn require_access_check_maps_a_401_authz_response_to_unauthenticated() {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
 
     let err = RequireAccess::new("read")

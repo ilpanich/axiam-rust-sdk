@@ -896,8 +896,8 @@ pub fn serve_protected_resource_metadata(
                 ),
             ));
         }
-        let configured_audience = verifier.expected_audience();
-        if configured_audience != Some(metadata.document.resource.as_str()) {
+        let configured_audience = verifier.expected_audiences();
+        if configured_audience != [metadata.document.resource.as_str()] {
             return Err(refuse(
                 op,
                 "expected_audience",

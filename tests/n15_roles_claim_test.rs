@@ -66,9 +66,10 @@ async fn try_extract(token: String) -> Result<AxiamUser, <AxiamUser as FromReque
         &url::Url::parse(&server.uri()).unwrap(),
     )
     .unwrap()
-    .expect_tenant_id(TENANT.parse().unwrap());
+    .expect_tenant_id(TENANT.parse().unwrap())
+    .accept_any_tenant_audience();
     let req = TestRequest::default()
-        .app_data(web::Data::new(verifier))
+        .app_data(web::Data::new(verifier.into_guard().unwrap()))
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_http_request();
     let mut payload = actix_web::dev::Payload::None;

@@ -147,21 +147,7 @@ struct TicketResponseWire {
     ticket: String,
 }
 
-/// One entry of an RPT's `permissions` claim.
-///
-/// **A record of a decision already made, not a live authorization answer**
-/// (§20.2 rule 7). These are the pairs the engine allowed when the RPT was
-/// minted; a grant revoked afterwards does not empty a live RPT. Do not cache
-/// them beyond the token's own expiry — which is why that expiry is short.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RptPermission {
-    /// The resource the engine allowed.
-    pub resource_id: Uuid,
-    /// The scopes it allowed on that resource.
-    pub resource_scopes: Vec<String>,
-    /// Absolute expiry, seconds since the epoch.
-    pub exp: i64,
-}
+pub use crate::token::jwks::RptPermission;
 
 /// Not `Debug`: it holds the RPT until it is wrapped (§7 rule 1).
 #[derive(Deserialize)]

@@ -234,6 +234,17 @@ pub fn resource_from_static(literal: &str) -> Result<Uuid, AuthzGuardError> {
     })
 }
 
+/// §11.2 rule 12: an RPT stands for its listed permissions only, never for the
+/// roles or scopes of its user.
+fn refuse_permission_token(user: &AxiamUser) -> Result<(), AuthzGuardError> {
+    match user.permissions {
+        Some(_) => Err(AuthzGuardError::denied(
+            "a permission token carries no role or scope authority".to_string(),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Local role check (§11 `require_role`): succeeds if `user` holds at least
 /// one of `required` roles, otherwise returns
 /// [`AuthzGuardError::Denied`] (403 `authorization_denied`).
@@ -250,6 +261,7 @@ pub fn resource_from_static(literal: &str) -> Result<Uuid, AuthzGuardError> {
 /// # }
 /// ```
 pub fn require_role_check(user: &AxiamUser, required: &[&str]) -> Result<(), AuthzGuardError> {
+    refuse_permission_token(user)?;
     let granted = user
         .roles
         .iter()
@@ -272,6 +284,7 @@ pub fn require_role_check(user: &AxiamUser, required: &[&str]) -> Result<(), Aut
 /// Scopes are what the *client* was granted, not what the user is: use
 /// [`require_role_check`] for roles.
 pub fn require_scope_check(user: &AxiamUser, required: &[&str]) -> Result<(), AuthzGuardError> {
+    refuse_permission_token(user)?;
     let granted = user
         .scopes
         .iter()
@@ -286,6 +299,10 @@ pub fn require_scope_check(user: &AxiamUser, required: &[&str]) -> Result<(), Au
 }
 
 /// A configured `WWW-Authenticate: UMA` challenge emitter (§20.3, emit half).
+///
+/// A service that sends this challenge is sending its callers to fetch an RPT, so
+/// its guard must accept one:
+/// [`JwksVerifier::accept_permission_tokens`](crate::token::JwksVerifier::accept_permission_tokens).
 ///
 /// Attach one to a [`RequireAccess`] with
 /// [`RequireAccess::with_uma_challenge`] and a denial stops being a bare 403:
@@ -433,6 +450,10 @@ impl RequireAccess {
 
     /// Issue the authorization check for `user` on `resource_id`.
     ///
+    /// When `user` came from a permission token (RPT), the pair
+    /// `(resource_id, action)` must be among its permissions, or the request is
+    /// denied without a check.
+    ///
     /// Sends `subject_id = user.user_id` so the decision is made for the
     /// request's authenticated caller, not the app's client session (§11.2.2).
     /// No decision is cached (§11.6). Maps the outcome to [`AuthzGuardError`]:
@@ -445,6 +466,15 @@ impl RequireAccess {
         user: &AxiamUser,
         resource_id: Uuid,
     ) -> Result<(), AuthzGuardError> {
+        // §11.2 rule 12: an RPT is confined to the pairs it lists; anything else
+        // is refused without asking, so the user's own grants cannot widen it.
+        if let Some(permissions) = &user.permissions
+            && !permissions
+                .iter()
+                .any(|p| p.resource_id == resource_id && p.resource_scopes.contains(&self.action))
+        {
+            return Err(self.deny(client, resource_id, None).await);
+        }
         let outcome = client
             .check_access_as(
                 user.user_id,
@@ -558,6 +588,7 @@ mod tests {
             tenant_id: Uuid::new_v4(),
             roles: Some(roles.iter().map(|s| s.to_string()).collect()),
             scopes: Vec::new(),
+            permissions: None,
         }
     }
 
