@@ -4,7 +4,8 @@
 //! canned responses, because the property that matters — `apply(m)` then
 //! `plan(m)` is all `NoChange` (§27.6 rule 6) — only means something when the
 //! second read sees what the first write did. The fake keeps the server's
-//! rules that the manifest depends on: one assignment per (subject, role), a
+//! rules that the manifest depends on: one assignment per (subject, role,
+//! resource), a
 //! resource's metadata replaced whole, `{}` for a resource created without
 //! any, and a `client_secret` returned by `create` and never again.
 
@@ -15,8 +16,8 @@ mod management_support;
 use std::sync::{Arc, Mutex};
 
 use axiam_sdk::management::manifest::{
-    Change, GroupSpec, ManagementManifest, Outcome, ResourceSpec, RoleBinding, RoleSpec,
-    ServiceAccountSpec, Target, UserSpec,
+    Change, GroupSpec, ManagementManifest, ManagementPlan, Outcome, ResourceSpec, RoleBinding,
+    RoleSpec, ServiceAccountSpec, Target, UserSpec,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -52,6 +53,10 @@ struct State {
     /// Refuse an assign that names this resource, with a 400 — the fault the
     /// binding-update restore is tested against.
     refuse_assign_at: Option<Uuid>,
+    /// Refuse an unassign that names this resource, with a 400.
+    refuse_unassign_at: Option<Uuid>,
+    /// Key assignments on (subject, role) alone, as a server before 1.75 did.
+    pre_175: bool,
 }
 
 #[derive(Clone, Default)]
@@ -230,11 +235,13 @@ impl Respond for Tenant {
                     return ResponseTemplate::new(400)
                         .set_body_string("resource refuses this assignment");
                 }
-                // has_role is UNIQUE(in, out): one assignment per subject and role.
-                if s.assignments
-                    .iter()
-                    .any(|a| a.role == role && a.subject == subject)
-                {
+                // One assignment per (subject, role, resource); before 1.75,
+                // per (subject, role).
+                if s.assignments.iter().any(|a| {
+                    a.role == role
+                        && a.subject == subject
+                        && (s.pre_175 || a.resource_id == resource_id)
+                }) {
                     return ResponseTemplate::new(409).set_body_string("already assigned");
                 }
                 let kind = match *kind {
@@ -264,6 +271,9 @@ impl Respond for Tenant {
                     .query_pairs()
                     .find(|(k, _)| k == "resource_id")
                     .map(|(_, v)| Uuid::parse_str(&v).unwrap());
+                if resource.is_some() && resource == s.refuse_unassign_at {
+                    return ResponseTemplate::new(400).set_body_string("unassign refused");
+                }
                 let before = s.assignments.len();
                 s.assignments.retain(|a| {
                     !(a.role == role && a.subject == subject && a.resource_id == resource)
@@ -499,79 +509,20 @@ async fn a_scoped_binding_sends_inherit_only_when_false() {
     );
 }
 
-/// Changing a binding's resource is unassign then assign, in that order, and
-/// the server binding's `tenant_scope` survives the change.
-#[tokio::test]
-async fn a_changed_binding_is_unassign_then_assign_and_keeps_tenant_scope() {
-    let (server, tenant, client) = tenant_server().await;
-    let old_site = tenant.seed_resource("site-1", json!({}));
-    tenant.seed_resource("site-2", json!({}));
-    let role = tenant.seed_role("Concierge", false);
-    let user = tenant.seed_user("ann");
-    let scope = Uuid::new_v4();
-    tenant.seed_assignment(Assignment {
-        kind: "users",
-        role,
-        subject: user,
-        resource_id: Some(old_site),
-        inherit: true,
-        tenant_scope: Some(vec![scope]),
-    });
-    let manifest = ManagementManifest::new()
-        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
-        .with_resource(ResourceSpec::new("s2", "site-2", "site"))
-        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
-        .with_user(
-            UserSpec::new("ann", "ann", "ann@example.com")
-                .with_roles([RoleBinding::at("concierge", "s2")]),
-        );
-
-    let plan = client.manifest().plan(&manifest).await.unwrap();
-    let binding = plan
-        .actions
-        .iter()
-        .find(|a| a.target == Target::UserRole)
-        .unwrap();
-    assert_eq!(binding.change, Change::Update);
-
-    let at = mark(&server).await;
-    let report = client.manifest().apply(&manifest).await.unwrap();
-    assert!(report.is_complete(), "{:?}", report.failure());
-    let sent: Vec<Request> = requests_since(&server, at)
-        .await
-        .into_iter()
-        .filter(|r| r.method.as_str() != "GET")
-        .collect();
-    assert_eq!(sent.len(), 2, "one unassign, one assign");
-    assert_eq!(sent[0].method.as_str(), "DELETE", "unassign first");
-    assert!(
-        sent[0]
-            .url
-            .query()
-            .unwrap_or("")
-            .contains(&old_site.to_string())
-    );
-    assert_eq!(sent[1].method.as_str(), "POST", "then assign");
-    assert_eq!(
-        body(&sent[1])["tenant_scope"],
-        json!([scope]),
-        "§27.6.1: tenant_scope is carried across, not dropped"
-    );
-    assert!(
-        client
-            .manifest()
-            .plan(&manifest)
-            .await
-            .unwrap()
-            .is_converged()
-    );
+/// A concierge at `site-1` whom the manifest moves to `site-2`.
+struct Move {
+    server: MockServer,
+    tenant: Tenant,
+    client: axiam_sdk::client::AxiamClient,
+    old_site: Uuid,
+    new_site: Uuid,
+    role: Uuid,
+    scope: Uuid,
+    manifest: ManagementManifest,
 }
 
-/// When the re-assignment fails, the previous binding is assigned again and
-/// both results are reported.
-#[tokio::test]
-async fn a_failed_reassignment_restores_the_previous_binding() {
-    let (_server, tenant, client) = tenant_server().await;
+async fn a_move() -> Move {
+    let (server, tenant, client) = tenant_server().await;
     let old_site = tenant.seed_resource("site-1", json!({}));
     let new_site = tenant.seed_resource("site-2", json!({}));
     let role = tenant.seed_role("Concierge", false);
@@ -585,74 +536,369 @@ async fn a_failed_reassignment_restores_the_previous_binding() {
         inherit: false,
         tenant_scope: Some(vec![scope]),
     });
-    tenant.state().refuse_assign_at = Some(new_site);
     let manifest = ManagementManifest::new()
         .with_resource(ResourceSpec::new("s1", "site-1", "site"))
         .with_resource(ResourceSpec::new("s2", "site-2", "site"))
         .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
         .with_user(
             UserSpec::new("ann", "ann", "ann@example.com")
-                .with_roles([RoleBinding::at("concierge", "s2")]),
+                .with_roles([RoleBinding::at_only("concierge", "s2")]),
         );
+    Move {
+        server,
+        tenant,
+        client,
+        old_site,
+        new_site,
+        role,
+        scope,
+        manifest,
+    }
+}
 
-    let report = client.manifest().apply(&manifest).await.unwrap();
+fn bindings(plan: &ManagementPlan) -> Vec<Change> {
+    plan.actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.target,
+                Target::UserRole | Target::GroupRole | Target::ServiceAccountRole
+            )
+        })
+        .map(|a| a.change)
+        .collect()
+}
 
-    let (_, outcome) = report
+async fn writes_since(server: &MockServer, mark: usize) -> Vec<Request> {
+    requests_since(server, mark)
+        .await
+        .into_iter()
+        .filter(|r| r.method.as_str() != "GET")
+        .collect()
+}
+
+/// Moving a role is a `Create` and a `Remove`, assigned before it is taken
+/// away, and the new assignment keeps the `tenant_scope`.
+#[tokio::test]
+async fn a_moved_binding_assigns_before_it_unassigns_and_keeps_tenant_scope() {
+    let m = a_move().await;
+    let at = mark(&m.server).await;
+    let plan = m.client.manifest().plan(&m.manifest).await.unwrap();
+    assert!(
+        writes_since(&m.server, at).await.is_empty(),
+        "plan reads only"
+    );
+    assert_eq!(bindings(&plan), vec![Change::Create, Change::Remove]);
+    let summaries: Vec<&str> = plan
+        .changes()
+        .map(|a| a.summary.as_str())
+        .filter(|s| s.contains("concierge"))
+        .collect();
+    assert!(summaries[0].contains("\"s2\"") && summaries[0].contains(&m.scope.to_string()));
+    assert!(summaries[1].contains("\"ann\"") && summaries[1].contains("\"s1\""));
+
+    let at = mark(&m.server).await;
+    let report = m.client.manifest().apply(&m.manifest).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    assert_eq!(report.steps.last().unwrap().1, Outcome::Removed);
+    let sent = writes_since(&m.server, at).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].method.as_str(), "POST", "assign first");
+    assert_eq!(body(&sent[0])["tenant_scope"], json!([m.scope]));
+    assert_eq!(sent[1].method.as_str(), "DELETE", "then unassign");
+    assert!(
+        sent[1]
+            .url
+            .query()
+            .unwrap_or("")
+            .contains(&m.old_site.to_string())
+    );
+    let again = m.client.manifest().plan(&m.manifest).await.unwrap();
+    assert!(again.is_converged(), "{:?}", again.actions);
+}
+
+/// A refused assign leaves the subject as it was: nothing is unassigned.
+#[tokio::test]
+async fn a_refused_assign_unassigns_nothing() {
+    let m = a_move().await;
+    m.tenant.state().refuse_assign_at = Some(m.new_site);
+    let at = mark(&m.server).await;
+    let report = m.client.manifest().apply(&m.manifest).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(writes_since(&m.server, at).await.len(), 1);
+    assert_eq!(
+        m.tenant.state().assignments[0].resource_id,
+        Some(m.old_site)
+    );
+}
+
+/// A refused unassign stops the run; the outcome says what remains, and no
+/// compensating unassign follows.
+#[tokio::test]
+async fn a_refused_unassign_leaves_both_and_says_so() {
+    let m = a_move().await;
+    m.tenant.state().refuse_unassign_at = Some(m.old_site);
+    let at = mark(&m.server).await;
+    let report = m.client.manifest().apply(&m.manifest).await.unwrap();
+    let Outcome::Failed(message) = &report.steps.last().unwrap().1 else {
+        panic!("expected a failed remove: {:?}", report.steps);
+    };
+    assert!(message.contains("remains"), "{message}");
+    assert_eq!(writes_since(&m.server, at).await.len(), 2);
+    assert_eq!(m.tenant.state().assignments.len(), 2);
+}
+
+/// A server older than 1.75 refuses the second scope: nothing changes, and the
+/// error says what is needed.
+#[tokio::test]
+async fn an_older_server_refuses_a_move_and_keeps_the_old_assignment() {
+    let m = a_move().await;
+    m.tenant.state().pre_175 = true;
+    let report = m.client.manifest().apply(&m.manifest).await.unwrap();
+    let failure = format!("{:?}", report.failure());
+    assert!(failure.contains("1.75"), "{failure}");
+    let state = m.tenant.state();
+    assert_eq!(state.assignments.len(), 1);
+    assert_eq!(state.assignments[0].resource_id, Some(m.old_site));
+    assert_eq!(state.assignments[0].role, m.role);
+}
+
+/// A changed `inherit` on one of two scopes is one `Update` and one
+/// `NoChange`; a failed re-assignment restores the previous binding.
+#[tokio::test]
+async fn a_changed_inherit_updates_that_scope_only_and_restores_on_failure() {
+    let m = a_move().await;
+    let user = m.tenant.state().assignments[0].subject;
+    m.tenant.seed_assignment(Assignment {
+        kind: "users",
+        role: m.role,
+        subject: user,
+        resource_id: Some(m.new_site),
+        inherit: true,
+        tenant_scope: None,
+    });
+    let manifest = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+        .with_resource(ResourceSpec::new("s2", "site-2", "site"))
+        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
+        .with_user(UserSpec::new("ann", "ann", "ann@example.com").with_roles([
+            RoleBinding::at("concierge", "s1"),
+            RoleBinding::at("concierge", "s2"),
+        ]));
+    let plan = m.client.manifest().plan(&manifest).await.unwrap();
+    assert_eq!(bindings(&plan), vec![Change::Update, Change::NoChange]);
+
+    m.tenant.state().refuse_assign_at = Some(m.old_site);
+    let report = m.client.manifest().apply(&manifest).await.unwrap();
+    let outcome = report
         .steps
         .iter()
-        .find(|(a, _)| a.target == Target::UserRole)
-        .unwrap();
+        .find(|(a, _)| a.change == Change::Update)
+        .map(|(_, o)| o);
+    // The fake refuses the restore too: both results are on the report.
     match outcome {
-        Outcome::BindingUpdateFailed { error, restore } => {
+        Some(Outcome::BindingUpdateFailed { error, restore }) => {
             assert!(error.contains("refuses"), "{error}");
-            assert_eq!(restore, &Ok(()), "the previous binding is back");
+            assert!(restore.is_err());
         }
         other => panic!("expected BindingUpdateFailed, got {other:?}"),
     }
-    assert!(!report.is_complete());
-    let state = tenant.state();
-    let held = state
-        .assignments
-        .iter()
-        .find(|a| a.subject == user)
-        .unwrap();
-    assert_eq!(held.resource_id, Some(old_site));
-    assert!(!held.inherit, "same inherit");
-    assert_eq!(held.tenant_scope, Some(vec![scope]), "same tenant_scope");
 }
 
-/// One role bound twice to one subject is a state the server cannot hold —
-/// rejected with zero wire calls, naming the subject and the role.
+/// Three scopes on an empty tenant are three `Create`s, then three
+/// `NoChange`s, for every kind of subject.
 #[tokio::test]
-async fn one_role_bound_twice_to_one_subject_is_refused_with_no_wire_call() {
+async fn one_role_on_several_scopes_converges() {
+    let (_server, tenant, client) = tenant_server().await;
+    let three = || {
+        [
+            RoleBinding::from("concierge"),
+            RoleBinding::at("concierge", "s1"),
+            RoleBinding::at_only("concierge", "s2"),
+        ]
+    };
+    let manifest = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+        .with_resource(ResourceSpec::new("s2", "site-2", "site"))
+        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
+        .with_group(GroupSpec::new("staff", "Staff", "Staff").with_roles(three()))
+        .with_user(
+            UserSpec::new("ann", "ann", "ann@example.com")
+                .with_initial_password(axiam_sdk::Sensitive::new(Uuid::new_v4().to_string()))
+                .with_roles(three()),
+        )
+        .with_service_account(
+            ServiceAccountSpec::new("gate", "gate-controller").with_roles(three()),
+        );
+    let plan = client.manifest().plan(&manifest).await.unwrap();
+    assert_eq!(bindings(&plan), vec![Change::Create; 9]);
+    let report = client.manifest().apply(&manifest).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    let again = client.manifest().plan(&manifest).await.unwrap();
+    assert_eq!(bindings(&again), vec![Change::NoChange; 9]);
+    assert!(
+        tenant
+            .state()
+            .assignments
+            .iter()
+            .all(|a| a.tenant_scope.is_none())
+    );
+}
+
+/// A new scope carries the `tenant_scope` the held assignments share; when they
+/// differ there is none to choose, and `plan` says so before any write. A plan
+/// without a `Create` needs no choice.
+#[tokio::test]
+async fn differing_tenant_scopes_refuse_a_new_scope_only() {
+    let m = a_move().await;
+    let user = m.tenant.state().assignments[0].subject;
+    m.tenant.seed_assignment(Assignment {
+        kind: "users",
+        role: m.role,
+        subject: user,
+        resource_id: None,
+        inherit: true,
+        tenant_scope: None,
+    });
+    let at = mark(&m.server).await;
+    let text = m
+        .client
+        .manifest()
+        .apply(&m.manifest)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("tenant_scope") && text.contains("\"ann\"") && text.contains("\"concierge\""),
+        "{text}"
+    );
+    assert!(writes_since(&m.server, at).await.is_empty());
+
+    // Listing only what is held removes nothing and needs no choice.
+    let keep = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
+        .with_user(UserSpec::new("ann", "ann", "ann@example.com").with_roles([
+            RoleBinding::from("concierge"),
+            RoleBinding::at_only("concierge", "s1"),
+        ]));
+    let plan = m.client.manifest().plan(&keep).await.unwrap();
+    assert_eq!(bindings(&plan), vec![Change::NoChange; 2]);
+}
+
+/// A resource the same manifest creates has no id yet: the binding on it is a
+/// `Create`, and the tenant-wide assignment it replaces a `Remove`.
+#[tokio::test]
+async fn a_binding_on_a_resource_not_yet_created_matches_no_assignment() {
+    let (_server, tenant, client) = tenant_server().await;
+    let role = tenant.seed_role("Resident", false);
+    let user = tenant.seed_user("ann");
+    tenant.seed_assignment(Assignment {
+        kind: "users",
+        role,
+        subject: user,
+        resource_id: None,
+        inherit: true,
+        tenant_scope: None,
+    });
+    let manifest = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("new", "annex", "site"))
+        .with_role(RoleSpec::new("resident", "Resident", "Resident"))
+        .with_user(
+            UserSpec::new("ann", "ann", "ann@example.com")
+                .with_roles([RoleBinding::at("resident", "new")]),
+        );
+    let plan = client.manifest().plan(&manifest).await.unwrap();
+    assert_eq!(bindings(&plan), vec![Change::Create, Change::Remove]);
+}
+
+/// A subject whose `roles[]` does not name a role keeps every assignment of it.
+#[tokio::test]
+async fn a_role_the_manifest_does_not_name_for_a_subject_is_left_alone() {
+    let (_server, tenant, client) = tenant_server().await;
+    let role = tenant.seed_role("Resident", false);
+    let user = tenant.seed_user("ann");
+    tenant.seed_assignment(Assignment {
+        kind: "users",
+        role,
+        subject: user,
+        resource_id: None,
+        inherit: true,
+        tenant_scope: None,
+    });
+    let manifest = ManagementManifest::new()
+        .with_role(RoleSpec::new("resident", "Resident", "Resident"))
+        .with_user(UserSpec::new("ann", "ann", "ann@example.com"));
+    let plan = client.manifest().plan(&manifest).await.unwrap();
+    assert!(plan.is_converged(), "{:?}", plan.actions);
+}
+
+/// One subject, role and resource stated twice is a state the server cannot
+/// hold — rejected with zero wire calls, naming all three.
+#[tokio::test]
+async fn one_scope_bound_twice_is_refused_with_no_wire_call() {
     let (server, _tenant, client) = tenant_server().await;
     let before = mark(&server).await;
     let manifest = ManagementManifest::new()
         .with_resource(ResourceSpec::new("s1", "site-1", "site"))
-        .with_resource(ResourceSpec::new("s2", "site-2", "site"))
         .with_role(RoleSpec::new("resident", "Resident", "Lives here"))
         .with_user(UserSpec::new("ann", "ann", "ann@example.com").with_roles([
             RoleBinding::at("resident", "s1"),
-            RoleBinding::at("resident", "s2"),
+            RoleBinding::at_only("resident", "s1"),
         ]));
 
-    let err = client.manifest().plan(&manifest).await.unwrap_err();
-    let text = err.to_string();
+    let text = client
+        .manifest()
+        .plan(&manifest)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
-        text.contains("\"ann\"") && text.contains("\"resident\""),
+        text.contains("\"ann\"") && text.contains("\"resident\"") && text.contains("\"s1\""),
         "{text}"
     );
-    assert_eq!(mark(&server).await, before, "zero wire calls");
 
-    // Plain and scoped at once is the same impossibility.
-    let mixed = ManagementManifest::new()
-        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+    let plain = ManagementManifest::new()
         .with_role(RoleSpec::new("resident", "Resident", "Lives here"))
-        .with_group(GroupSpec::new("g", "G", "G").with_roles([
-            RoleBinding::from("resident"),
-            RoleBinding::at("resident", "s1"),
-        ]));
-    assert!(client.manifest().plan(&mixed).await.is_err());
+        .with_group(GroupSpec::new("g", "G", "G").with_roles(["resident", "resident"]));
+    assert!(client.manifest().plan(&plain).await.is_err());
+    assert_eq!(mark(&server).await, before, "zero wire calls");
+}
+
+/// §27.6.1 item 4: two specs with one natural name would each remove what the
+/// other lists.
+#[tokio::test]
+async fn two_specs_with_one_natural_name_are_refused_with_no_wire_call() {
+    let (server, _tenant, client) = tenant_server().await;
+    let before = mark(&server).await;
+    let base = ManagementManifest::new;
+    for manifest in [
+        base()
+            .with_user(UserSpec::new("first", "same", "a@example.com"))
+            .with_user(UserSpec::new("second", "same", "b@example.com")),
+        base()
+            .with_group(GroupSpec::new("first", "same", "d"))
+            .with_group(GroupSpec::new("second", "same", "d")),
+        base()
+            .with_role(RoleSpec::new("first", "same", "d"))
+            .with_role(RoleSpec::new("second", "same", "d")),
+        base()
+            .with_service_account(ServiceAccountSpec::new("first", "same"))
+            .with_service_account(ServiceAccountSpec::new("second", "same")),
+    ] {
+        let text = client
+            .manifest()
+            .plan(&manifest)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ["\"same\"", "\"first\"", "\"second\""]
+                .iter()
+                .all(|part| text.contains(part)),
+            "{text}"
+        );
+    }
     assert_eq!(mark(&server).await, before);
 }
 
@@ -672,10 +918,10 @@ async fn a_global_role_bound_here_only_is_refused_client_side() {
     assert_eq!(mark(&server).await, before);
 }
 
-/// A plain binding whose server assignment is scoped is an `Update`: the
-/// string shape means "no resource" (§27.6.1 item 2).
+/// A plain binding means the tenant-wide scope: over a scoped assignment it is
+/// a `Create` and a `Remove` that names the resource.
 #[tokio::test]
-async fn a_plain_binding_over_a_scoped_assignment_is_an_update() {
+async fn a_plain_binding_over_a_scoped_assignment_moves_it() {
     let (_server, tenant, client) = tenant_server().await;
     let site = tenant.seed_resource("site-1", json!({}));
     let role = tenant.seed_role("Resident", false);
@@ -697,12 +943,9 @@ async fn a_plain_binding_over_a_scoped_assignment_is_an_update() {
         )
         .await
         .unwrap();
-    let binding = plan
-        .actions
-        .iter()
-        .find(|a| a.target == Target::UserRole)
-        .unwrap();
-    assert_eq!(binding.change, Change::Update);
+    assert_eq!(bindings(&plan), vec![Change::Create, Change::Remove]);
+    let remove = &plan.actions.last().unwrap().summary;
+    assert!(remove.contains(&site.to_string()), "{remove}");
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +1114,7 @@ async fn apply_then_plan_converges_with_every_addition() {
 // property the "bound twice" rule is about — so the tests above are not
 // passing against a fake more permissive than the server.
 #[tokio::test]
-async fn the_fake_enforces_one_assignment_per_subject_and_role() {
+async fn the_fake_enforces_one_assignment_per_subject_role_and_resource() {
     let (server, tenant, _client) = tenant_server().await;
     let role = tenant.seed_role("R", false);
     let user = tenant.seed_user("u");

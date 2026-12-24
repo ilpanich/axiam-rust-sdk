@@ -19,6 +19,10 @@ pub enum Change {
     /// mention is never a difference, which is what makes `apply` safe against
     /// a tenant that also holds hand-made state.
     NoChange,
+    /// An assignment of a role the manifest names for a subject, on a scope it
+    /// does not list, to be taken away (contract 1.75, §27.6.1). Role bindings
+    /// only.
+    Remove,
 }
 
 /// Which part of the manifest an action came from.
@@ -129,6 +133,8 @@ pub enum Outcome {
     CreatedServiceAccount(CreatedServiceAccount),
     /// The step ran and the thing was updated.
     Updated,
+    /// The step ran and the assignment is gone ([`Change::Remove`]).
+    Removed,
     /// A no-op step; nothing was sent.
     Unchanged,
     /// The step failed. Everything before it has already happened.
@@ -272,7 +278,10 @@ impl ApplyReport {
             .filter(|(_, o)| {
                 matches!(
                     o,
-                    Outcome::Created | Outcome::CreatedServiceAccount(_) | Outcome::Updated
+                    Outcome::Created
+                        | Outcome::CreatedServiceAccount(_)
+                        | Outcome::Updated
+                        | Outcome::Removed
                 )
             })
             .count()
@@ -378,12 +387,26 @@ pub(crate) fn validate(manifest: &ManagementManifest) -> Result<(), AxiamError> 
         manifest.service_accounts.iter().map(|a| &a.key),
         &mut problems,
     );
-    // A service account's name is its natural key, and the server does not
-    // enforce it: two specs with one name would create two accounts, and the
-    // next plan could no longer tell them apart.
-    duplicates(
+    // §27.6.1 item 4: two specs of one kind with one natural name describe one
+    // object twice, and each would remove what the other lists.
+    duplicate_names(
+        "user username",
+        manifest.users.iter().map(|u| (&u.username, &u.key)),
+        &mut problems,
+    );
+    duplicate_names(
+        "group name",
+        manifest.groups.iter().map(|g| (&g.name, &g.key)),
+        &mut problems,
+    );
+    duplicate_names(
+        "role name",
+        manifest.roles.iter().map(|r| (&r.name, &r.key)),
+        &mut problems,
+    );
+    duplicate_names(
         "service account name",
-        manifest.service_accounts.iter().map(|a| &a.name),
+        manifest.service_accounts.iter().map(|a| (&a.name, &a.key)),
         &mut problems,
     );
 
@@ -453,7 +476,7 @@ fn check_bindings(
     global_roles: &HashSet<&str>,
     problems: &mut Vec<String>,
 ) {
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
     for binding in bindings {
         let role = binding.role();
         if !role_keys.contains(role) {
@@ -469,15 +492,14 @@ fn check_bindings(
                  resource declares"
             ));
         }
-        // The server keys an assignment on (subject, role) — `has_role` is
-        // UNIQUE(in, out), a repeat is a 409 — so one role bound twice to one
-        // subject is a state it cannot hold, at two resources or once plain and
-        // once scoped alike.
-        if !seen.insert(role) {
+        // The server keys an assignment on (subject, role, resource), tenant-wide
+        // being a scope of its own, and answers 409 to a repeat.
+        if !seen.insert((role, binding.resource())) {
+            let at = binding
+                .resource()
+                .map_or_else(|| "tenant-wide".to_string(), |r| format!("at {r:?}"));
             problems.push(format!(
-                "{kind} {subject:?} binds role {role:?} more than once; a subject holds a role at \
-                 most once, whatever the resource (the server keys assignments on subject and \
-                 role, and answers 409 to a second)"
+                "{kind} {subject:?} binds role {role:?} {at} more than once"
             ));
         }
         // The server refuses this with 400; §27.6.1 lets an SDK say so first
@@ -486,6 +508,23 @@ fn check_bindings(
             problems.push(format!(
                 "{kind} {subject:?} binds global role {role:?} with inherit: false; a global role \
                  applies everywhere and ignores the resource, so the server refuses the flag"
+            ));
+        }
+    }
+}
+
+fn duplicate_names<'a>(
+    kind: &str,
+    specs: impl Iterator<Item = (&'a String, &'a String)>,
+    problems: &mut Vec<String>,
+) {
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    for (name, key) in specs {
+        if let Some(first) = seen.insert(name, key)
+            && first != key
+        {
+            problems.push(format!(
+                "{kind} {name:?} is declared twice, by keys {first:?} and {key:?}"
             ));
         }
     }

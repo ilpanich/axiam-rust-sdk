@@ -341,25 +341,35 @@ impl GrantSpec {
 /// A plain role key converts into [`RoleBinding::Role`], so
 /// `with_roles(["editor"])` reads as it always did.
 ///
-/// # A subject holds a role at most once
+/// # One role on several scopes (contract 1.75)
 ///
-/// The server keys an assignment on `(subject, role)` with no resource
-/// component, and a second assignment of the same role to the same subject is
-/// a `409` — whatever the resource and whatever the flag. So a subject's
-/// bindings name each role **once**: two scoped bindings of one role, or a
-/// plain one and a scoped one, describe a state the server cannot hold, and
-/// `plan` refuses the manifest before any request, naming the subject and the
-/// role.
+/// An assignment is keyed on `(subject, role, resource)`, a tenant-wide one
+/// (a plain role) being a scope of its own. A subject may bind one role at
+/// several resources, or once plain and once or more scoped; the same subject,
+/// role and resource twice is refused before any request. This needs an AXIAM
+/// server that implements contract 1.75: an older one answers `409` to a
+/// second scope, and `apply` stops there with nothing changed.
 ///
-/// # Changing a binding
+/// # The list is complete
 ///
-/// The binding's natural key is `(subject, role)`; its resource and `inherit`
-/// are fields. When either differs from the server, the action is an
-/// `Update`, performed as **unassign, then assign** — there is no update
-/// endpoint — so between the two calls the subject does not hold the role. If
-/// the assign fails, `apply` assigns the previous binding again and reports
-/// both results. The server binding's `tenant_scope` (§5.2.3), which a
-/// manifest does not state, is carried across unchanged.
+/// For a subject and a role the manifest names together, `plan` compares the
+/// scopes listed with all of the subject's direct assignments of that role. A
+/// listed scope that is missing is a `Create`; a held scope that is not listed
+/// is a `Remove`, **and `apply` unassigns it**, so read the plan first. A role
+/// the subject's `roles` do not name is left alone. Moving a role is a
+/// `Create` and a `Remove`, applied in that order.
+///
+/// A new assignment carries the `tenant_scope` (§5.2.3) of the ones already
+/// held. When those differ there is none to choose and `plan` fails: make that
+/// one assignment with `roles.assign_to_*`. A subject that does not hold the
+/// role yet gets no `tenant_scope`, which in an organization's scope reaches
+/// every tenant of the organization.
+///
+/// # Changing `inherit`
+///
+/// One scope holds one assignment, so this is an `Update`, performed as
+/// **unassign, then assign** — there is no update endpoint. If the assign
+/// fails, `apply` assigns the previous binding again and reports both results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RoleBinding {

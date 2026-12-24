@@ -86,7 +86,9 @@ the four namespaces contract 1.54–1.57 added, by the contract's design; `netwo
 1.62 is a manifest namespace here — see below.)
 
 **Manifest pruning: not offered in any namespace** (§27.10). `plan` never emits a `Delete`, so
-§27.6.2 item 6 and §27.9's "with pruning on" assertion have nothing to bind here.
+§27.6.2 item 6 and §27.9's "with pruning on" assertion have nothing to bind here. A role
+binding's `Remove` (contract 1.75, §27.6 rule 4) is not pruning: it deletes no role, subject or
+resource.
 
 §6.2, §12.7, §14, §15, §17, §19, §20, §22, §24, §25, §26, §27, §28.12, §29, §30, §31, §32, §32.7,
 §33, §36 and §37 are named rather than folded into the range because they landed after this SDK already
@@ -2195,11 +2197,14 @@ let report = client.manifest().apply(&desired).await?;
 each spec by its natural key — a user's `username`, a role's `name`, a scope's `name`
 within its resource — and returns the ordered actions that would reconcile the tenant.
 
-- **Nothing outside a manifest's own entities is ever deleted.** A manifest is usually a
-  *subset* of a tenant's truth, and a prune would turn "make sure these three roles exist"
-  into "delete the other forty". There is no prune option, deliberately. The one exception is
-  a role binding's own `Update`: there is no update endpoint, so it is performed as
-  **unassign, then assign**, and between the two calls the subject does not hold the role.
+- **Nothing is ever deleted.** A manifest is usually a *subset* of a tenant's truth, and a
+  prune would turn "make sure these three roles exist" into "delete the other forty". There is
+  no prune option, deliberately.
+- **But `apply` removes role assignments.** For a subject and a role the manifest names
+  together, the scopes it lists are the complete list: an assignment of that role to that
+  subject on any other scope, one made by hand included, is a `Change::Remove` in the plan, and
+  `apply` unassigns it. **Run `plan` first and read it.** See
+  "One role on several scopes" below.
 - **A field the manifest does not state is never a difference**, so `apply` is safe against
   a tenant that also holds hand-made state.
 - **Applying twice converges**: the second plan is all `NoChange`. That is what makes
@@ -2209,16 +2214,50 @@ within its resource — and returns the ordered actions that would reconcile the
   which, execution stops rather than continuing blindly. The one exception is a binding
   `Update`'s own assign half: if it fails, `apply` re-assigns the previous binding and reports
   both outcomes (`Outcome::BindingUpdateFailed { restore }`) — restoring one binding is not a
-  transaction over the other 157 endpoints, which still have no rollback.
+  transaction over the other endpoints, which still have no rollback.
 
 Broken manifests are refused before the first request: dangling keys, duplicate keys, a
 cycle in the resource parent graph, a user that would have to be created with no
-`initial_password`, a role bound twice to one subject (the server keys assignments on
-subject and role and answers `409` to a second), and a global role bound with
+`initial_password`, one role bound twice to one subject on the same resource (or twice
+tenant-wide), two specs of one kind with one natural name (username, group, role or
+service-account name), and a global role bound with
 `inherit: false` (the server answers `400`; §27.6.1 lets an SDK say so first) all fail while
 nothing has been changed. One check cannot run this early: a service account's name is not
 unique on the server, so an ambiguous one — more than one existing account sharing a
 manifest entry's name — is caught only once `plan()`'s own `GET`s have run, and fails there.
+
+#### One role on several scopes (contract 1.75)
+
+```rust,ignore
+assign role editor, to user alice;                  // tenant-wide
+assign role editor, to user alice, at documents;    // and on one resource
+assign role editor, to user alice, at archive, here only;
+```
+
+An assignment is keyed on subject, role and resource. `plan` compares the scopes you list with
+all of the subject's direct assignments of that role:
+
+| Scope | Plan entry | What `apply` does |
+|---|---|---|
+| listed and held, same `inherit` | `NoChange` | nothing |
+| listed and held, other `inherit` | `Update` | unassign, then assign, restored on failure |
+| listed, not held | `Create` | assign |
+| held, not listed | `Remove` | unassign that scope |
+
+A role the subject's `roles` do not name is left alone, and a subject with no roles loses
+nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
+leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
+next `apply` removes. A binding on a resource the same manifest is about to create matches no
+existing assignment.
+
+A new assignment carries the `tenant_scope` of the ones the subject already holds; where those
+differ, `plan` fails and you make that assignment with `client.roles().assign_to_*`. A subject
+that does not hold the role yet gets no `tenant_scope`, which in an organization's scope reaches
+**every tenant of the organization**.
+
+**This needs an AXIAM server that implements contract 1.75.** An older server answers `409` to
+a second scope; `apply` stops there with nothing changed, and every further `apply` does the
+same.
 
 #### The `network` namespace (§27.6.2, contract 1.62)
 
