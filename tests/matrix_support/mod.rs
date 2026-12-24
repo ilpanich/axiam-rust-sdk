@@ -91,6 +91,8 @@ pub struct Reply {
     body: String,
     /// Send the headers, then never the body.
     stall: bool,
+    /// Close the connection without a response.
+    hang_up: bool,
 }
 
 impl Reply {
@@ -100,6 +102,7 @@ impl Reply {
             set_cookies: Vec::new(),
             body: "{}".into(),
             stall: false,
+            hang_up: false,
         }
     }
 
@@ -116,6 +119,12 @@ impl Reply {
     pub fn raw(mut self, body: &str) -> Self {
         self.body = body.to_string();
         self
+    }
+
+    pub fn hanging_up() -> Self {
+        let mut reply = Self::new(200);
+        reply.hang_up = true;
+        reply
     }
 
     pub fn stalled(mut self) -> Self {
@@ -269,6 +278,9 @@ async fn serve(
         }
     };
 
+    if reply.hang_up {
+        return;
+    }
     let length = reply.body.len() + usize::from(reply.stall);
     let mut response = format!(
         "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n",

@@ -664,10 +664,13 @@ impl AxiamClient {
         let call = self.token_manager().enter(epoch);
         let mut changes = self.token_manager().changes();
         let client = self.clone();
+        let gate = call.gate();
         let refresh = call.run(observed_value, move |_refresh_token_unused| async move {
+            #[cfg(test)]
+            before_send::wait().await;
             // The last step before the request leaves (§9 rule 10).
             client.cookies_of(epoch)?;
-            client.refresh_wire(&jar, ids).await
+            client.refresh_wire(&jar, ids, &gate).await
         });
         let manager = self.token_manager().handle();
         let client = self.clone();
@@ -715,11 +718,13 @@ impl AxiamClient {
         Ok(RefreshRequestBody { tenant_id, org_id })
     }
 
-    /// The one refresh request, on the cookies of one session.
+    /// The one refresh request, on the cookies of one session. `gate` is told
+    /// that it ended, and whether the server refused it.
     async fn refresh_wire(
         &self,
         jar: &CookieJar,
         body: RefreshRequestBody,
+        gate: &SessionGate,
     ) -> Result<RefreshedTokens, AxiamError> {
         let mut request = self
             .http()
@@ -731,13 +736,12 @@ impl AxiamClient {
         } else {
             request = request.maybe_csrf_header(self);
         }
-        let response =
-            AxiamClient::send_on(jar, request)
-                .await
-                .map_err(|e| AxiamError::Network {
-                    message: format!("refresh request failed: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
+        let sent = AxiamClient::send_on(jar, request).await;
+        gate.wire_ended(matches!(&sent, Ok(answer) if answer.status().as_u16() == 401));
+        let response = sent.map_err(|e| AxiamError::Network {
+            message: format!("refresh request failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
 
         match response.status().as_u16() {
             200 => {
@@ -776,9 +780,11 @@ impl AxiamClient {
     /// the wire is waited for, so that the sign-out presents what it rotated.
     /// With the access token expired, or the sign-out answered `401`, the
     /// session is refreshed once, for the sign-out alone; a refresh the server
-    /// refuses means the session is already over, and that is success. Any
-    /// other refusal, a timeout or a transport failure is returned: the server
-    /// may then still hold the session. A caller that stops waiting (a timeout,
+    /// answers `401` means the session is already over, and that is success.
+    /// When a refresh that was already on the wire fails otherwise, the
+    /// sign-out is still tried once with the access token held. Any other
+    /// refusal, a timeout or a transport failure is returned: the server may
+    /// then still hold the session. A caller that stops waiting (a timeout,
     /// a dropped future) does not stop the sign-out.
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
@@ -789,6 +795,7 @@ impl AxiamClient {
             let mut state = manager.lock();
             let bearer = self.holds_bearer_credential();
             let seen = state.gate.settled();
+            let wires = state.gate.wires();
             let csrf = self.csrf_token();
             let (detached, jar) = self.end_session(&mut state);
             let Some(access) = detached.access else {
@@ -810,6 +817,7 @@ impl AxiamClient {
                 bearer,
                 gate: detached.gate,
                 seen,
+                wires,
                 ids,
             }
         };
@@ -821,9 +829,19 @@ impl AxiamClient {
     async fn end_server_session(&self, ending: Ending) -> Result<(), AxiamError> {
         // A refresh of this session on the wire rotates its cookies.
         let _wire = ending.gate.wire.lock().await;
-        let mut refreshed = ending.gate.settled() > ending.seen;
-        if let Some(failure) = ending.gate.failure_since(ending.seen) {
-            return session_over_if_refused(failure);
+        let mut refreshed = ending.gate.wires() > ending.wires;
+        if refreshed {
+            if ending.gate.refused() {
+                return Ok(());
+            }
+            // It failed otherwise: the server may still hold the session, so
+            // the sign-out is tried once with the access token held.
+            if let Some(failure) = ending.gate.failure_since(ending.seen) {
+                return match self.send_logout(&ending).await {
+                    Ok(response) if response.status().is_success() => Ok(()),
+                    _ => Err(failure),
+                };
+            }
         }
         if !ending.bearer
             && ending.jar.access_token(self.base_url()).is_none()
@@ -831,8 +849,8 @@ impl AxiamClient {
             && let Some(ids) = ending.ids
         {
             refreshed = true;
-            if let Err(failure) = self.refresh_wire(&ending.jar, ids).await {
-                return session_over_if_refused(failure);
+            if let Err(failure) = self.refresh_wire(&ending.jar, ids, &ending.gate).await {
+                return session_over_if_refused(&ending.gate, failure);
             }
         }
 
@@ -843,8 +861,8 @@ impl AxiamClient {
             && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
             && let Some(ids) = ending.ids
         {
-            if let Err(failure) = self.refresh_wire(&ending.jar, ids).await {
-                return session_over_if_refused(failure);
+            if let Err(failure) = self.refresh_wire(&ending.jar, ids, &ending.gate).await {
+                return session_over_if_refused(&ending.gate, failure);
             }
             response = self.send_logout(&ending).await?;
         }
@@ -1071,15 +1089,14 @@ struct Ending {
     gate: std::sync::Arc<SessionGate>,
     /// Refresh calls settled before the logout.
     seen: u64,
+    /// Refresh requests that had ended before the logout.
+    wires: u64,
     ids: Option<RefreshRequestBody>,
 }
 
-/// A refused refresh means the server already ended the session.
-fn session_over_if_refused(failure: AxiamError) -> Result<(), AxiamError> {
-    match failure {
-        AxiamError::Auth { .. } => Ok(()),
-        other => Err(other),
-    }
+/// A refresh the server answered `401` means it already ended the session.
+fn session_over_if_refused(gate: &SessionGate, failure: AxiamError) -> Result<(), AxiamError> {
+    if gate.refused() { Ok(()) } else { Err(failure) }
 }
 
 /// Map a non-2xx REST response to an [`AxiamError`] per CONTRACT.md §2,
@@ -1194,5 +1211,110 @@ mod wire_redaction_tests {
             !crate::sensitive::implements_debug!(super::MfaRequiredResponseWire),
             "MfaRequiredResponseWire is Debug"
         );
+    }
+}
+
+/// Holds a refresh of this thread just before its request is checked and sent.
+#[cfg(test)]
+mod before_send {
+    use std::cell::RefCell;
+    use tokio::sync::oneshot::{Receiver, Sender};
+
+    thread_local! {
+        static HOLD: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+    }
+
+    /// The next refresh reports on `.0` that it is here and waits for `.1`.
+    pub(super) fn arm(reached: Sender<()>, go: Receiver<()>) {
+        HOLD.with(|hold| *hold.borrow_mut() = Some((reached, go)));
+    }
+
+    pub(super) async fn wait() {
+        if let Some((reached, go)) = HOLD.with(|hold| hold.borrow_mut().take()) {
+            let _ = reached.send(());
+            let _ = go.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod never_sent_tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A signed-in client, its session placed directly: logout verifies nothing.
+    fn signed_in(client: &AxiamClient) {
+        let claims = serde_json::json!({
+            "sub": Uuid::nil(), "tenant_id": Uuid::nil(), "iss": "t",
+            "exp": 9_999_999_999i64, "jti": Uuid::new_v4(),
+        });
+        let access = format!(
+            "{}.{}.c2ln",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let sign_in = client.sign_in().expect("open");
+        let mut headers = reqwest::header::HeaderMap::new();
+        for cookie in [
+            format!("axiam_access={access}; Path=/"),
+            format!("axiam_refresh=r; Path={REFRESH_PATH}"),
+        ] {
+            headers.append(reqwest::header::SET_COOKIE, cookie.parse().expect("header"));
+        }
+        sign_in.jar.store(&headers, &client.url(LOGIN_PATH));
+        client
+            .adopt(
+                sign_in,
+                NewSession {
+                    access: Sensitive::new(access),
+                    exp: 9_999_999_999,
+                    tenant_id: Some(Uuid::nil()),
+                    org_id: Some(Uuid::nil()),
+                    principal_tenant_id: None,
+                    principal_scope: None,
+                    bearer: false,
+                },
+            )
+            .expect("adopted");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_was_never_sent_does_not_end_the_session_for_logout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(LOGOUT_PATH))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AxiamClient::builder()
+            .base_url(server.uri())
+            .expect("url")
+            .tenant_id(Uuid::nil())
+            .org_id(Uuid::nil())
+            .build()
+            .expect("client");
+        signed_in(&client);
+
+        let (reached, at_send) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        before_send::arm(reached, held);
+        let refreshing = client.clone();
+        let refresh = tokio::spawn(async move { refreshing.refresh().await });
+        at_send.await.expect("the refresh is about to send");
+
+        let epoch = client.current_session();
+        let leaving = client.clone();
+        let logout = tokio::spawn(async move { leaving.logout().await });
+        while client.current_session() == epoch {
+            tokio::task::yield_now().await;
+        }
+        go.send(()).expect("the refresh is waiting");
+
+        logout.await.expect("join").expect("logout");
+        assert!(refresh.await.expect("join").is_err());
     }
 }

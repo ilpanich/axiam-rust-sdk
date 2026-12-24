@@ -136,6 +136,12 @@ pub(crate) struct RefreshCall {
 }
 
 impl RefreshCall {
+    /// The gate of the session this caller joined.
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    pub(crate) fn gate(&self) -> std::sync::Arc<SessionGate> {
+        self.gate.clone()
+    }
+
     /// Refresh for this caller, or take the outcome of the call it waited for.
     ///
     /// A call once made runs to its end, whatever happens to the session: the

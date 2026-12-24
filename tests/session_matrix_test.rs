@@ -1123,6 +1123,66 @@ async fn row_17_logout_waits_for_a_refused_refresh_in_flight() {
     assert_eq!(server.count(LOGOUT), 0);
 }
 
+/// A refresh on the wire when `logout` runs, answered with `failure`: the
+/// sign-out is still tried, once, with the access token the client held.
+async fn logout_after_a_failed_refresh_in_flight(
+    failure: Reply,
+    answer: u16,
+) -> Result<(), AxiamError> {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+    let a = Session::new("a");
+    login(&mut server, &client, &a).await;
+
+    let rotating = refresh(&client);
+    let held = server.next(REFRESH).await;
+    let leaving = logout(&client);
+    settle().await;
+    held.reply(failure);
+
+    let request = server.next(LOGOUT).await;
+    assert!(request.cookie.contains(&a.access), "{}", request.cookie);
+    request.reply(Reply::new(answer));
+    let outcome = leaving.await.expect("join");
+    assert_auth(rotating.await.expect("join"), "the refresh");
+    assert_eq!(server.count(REFRESH), 1, "no second refresh");
+    assert_eq!(server.count(LOGOUT), 1);
+    outcome
+}
+
+#[tokio::test]
+async fn row_17_logout_is_tried_after_a_refresh_in_flight_fails() {
+    for failure in [Reply::new(500), Reply::hanging_up()] {
+        logout_after_a_failed_refresh_in_flight(failure, 204)
+            .await
+            .expect("the server ended the session");
+    }
+}
+
+#[tokio::test]
+async fn row_17_a_refused_logout_after_a_failed_refresh_reports_the_refresh() {
+    let outcome = logout_after_a_failed_refresh_in_flight(Reply::new(500), 401).await;
+    assert!(
+        matches!(outcome, Err(AxiamError::Network { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// A refresh answered `200` that leaves no usable access cookie is no refusal:
+/// the server may hold the session, so the sign-out goes out.
+#[tokio::test]
+async fn row_17_an_unusable_refresh_answer_is_not_a_refusal() {
+    let (mut server, client, _a) = signed_in_with_an_expired_access_cookie().await;
+    let leaving = logout(&client);
+    server
+        .next(REFRESH)
+        .await
+        .reply(Reply::new(200).body(json!({"expires_in": 900})));
+    let outcome = leaving.await.expect("join");
+    assert_auth(outcome, "not reported as signed out");
+    assert_signed_out(&mut server, &client).await;
+}
+
 // ---------------------------------------------------------------------------
 // 18: a waiting §16 retry
 // ---------------------------------------------------------------------------

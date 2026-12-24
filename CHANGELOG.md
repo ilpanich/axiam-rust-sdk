@@ -56,7 +56,9 @@ Read these before upgrading; several calls that used to succeed now fail.
   fail with `AxiamError::Auth` without a request until the next sign-in.
 - **`logout` may wait and may send a refresh.** It waits for a REST refresh on the wire, and with an
   expired access token or a `401` it refreshes once before logging out; a refresh refused with `401`
-  counts as success.
+  counts as success. If a refresh already on the wire fails otherwise, the sign-out is still tried
+  once with the access token held. A refresh answer that cannot be used is no longer taken for a
+  refusal: `logout` reports it.
 - **`check_access`, `can` and `batch_check` now refresh on a `401`** and are sent once more
   (contract section 9 rule 1).
 - **Management manifests refuse two resources of one name under one parent**, on the server (where
@@ -71,6 +73,9 @@ Read these before upgrading; several calls that used to succeed now fail.
   a newer sign-in alone. The federation browser-binding cookie is carried across; any other cookie
   the server or a proxy set (a load balancer's affinity cookie, say) now starts empty with each
   sign-in and `logout`.
+- `logout` no longer returns `Ok` without a request when a concurrent refresh stopped before it was
+  sent, and no longer gives up on the sign-out when a running refresh fails with a server or network
+  error.
 - A route guard must state its audience, and refuses a UMA permission token unless opted in (H-059).
 - A JWK is used only if it is an Ed25519 key whose `alg` is absent or `EdDSA` (CA-07).
 - An empty AMQP signing key is refused. A token without a non-empty string `sub` is refused (access,
