@@ -1503,7 +1503,7 @@ impl<'c> Manifest<'c> {
                     &subject,
                     subject_kind.noun(),
                 )?;
-                self.unassign(subject_kind, role_id, subject_id, resource_id)
+                self.unassign_for_plan(subject_kind, role_id, subject_id, resource_id)
                     .await?;
             }
             Step::RebindRole {
@@ -1525,7 +1525,8 @@ impl<'c> Manifest<'c> {
 
                 // There is no update endpoint: unassign, then assign. A failed
                 // unassign changes nothing and is an ordinary failure.
-                self.unassign(subject_kind, role_id, subject_id, previous.resource_id)
+                let removed = self
+                    .unassign_for_plan(subject_kind, role_id, subject_id, previous.resource_id)
                     .await?;
                 if let Err(error) = self
                     .assign(
@@ -1540,6 +1541,10 @@ impl<'c> Manifest<'c> {
                     )
                     .await
                 {
+                    // Nothing was removed by this run: nothing to restore.
+                    if !removed {
+                        return Err(StepError::Plain(error));
+                    }
                     // §27.6.1 item 2: the subject now holds no such role. Put
                     // the previous binding back, and report both results.
                     let restore = self
@@ -1649,6 +1654,26 @@ impl<'c> Manifest<'c> {
                     )
                     .await
             }
+        }
+    }
+
+    /// [`Self::unassign`] for `apply` (contract 1.75, S2-R6): a `404` says the
+    /// assignment the plan wanted gone is not there, so the step is done and
+    /// this answers `false`. Every other error is returned. The `404`'s error
+    /// code is `not_found` whatever is missing and its message is not for
+    /// branching (§36.4), so an unknown role or subject is not told apart;
+    /// either way nothing is left to remove.
+    async fn unassign_for_plan(
+        &self,
+        kind: Subject,
+        role_id: Uuid,
+        subject_id: Uuid,
+        resource_id: Option<Uuid>,
+    ) -> Result<bool, AxiamError> {
+        match self.unassign(kind, role_id, subject_id, resource_id).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

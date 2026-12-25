@@ -2335,7 +2335,8 @@ A role the subject's `roles` do not name is left alone, and a subject with no ro
 nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
 leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
 next `apply` removes. A binding on a resource the same manifest is about to create matches no
-existing assignment.
+existing assignment. A `404` on an unassign means the assignment is already gone: `apply` counts it
+as removed and goes on, while a direct `roles().unassign_from_*` call still fails.
 
 A new assignment carries the `tenant_scope` of the ones the subject already holds; where those
 differ, `plan` fails and you make that assignment with `client.roles().assign_to_*`. A subject

@@ -55,6 +55,8 @@ struct State {
     refuse_assign_at: Option<Uuid>,
     /// Refuse an unassign that names this resource, with a 400.
     refuse_unassign_at: Option<Uuid>,
+    /// Every unassign finds the assignment already gone: `404` (contract 1.75).
+    unassign_already_gone: bool,
     /// Key assignments on (subject, role) alone, as a server before 1.75 did.
     pre_175: bool,
 }
@@ -278,7 +280,7 @@ impl Respond for Tenant {
                 s.assignments.retain(|a| {
                     !(a.role == role && a.subject == subject && a.resource_id == resource)
                 });
-                if s.assignments.len() == before {
+                if s.assignments.len() == before || s.unassign_already_gone {
                     ResponseTemplate::new(404)
                 } else {
                     ResponseTemplate::new(204)
@@ -702,6 +704,76 @@ async fn a_changed_inherit_updates_that_scope_only_and_restores_on_failure() {
             assert!(restore.is_err());
         }
         other => panic!("expected BindingUpdateFailed, got {other:?}"),
+    }
+}
+
+// ---- S2-R6: a 404 on an unassign ------------------------------------------
+
+#[tokio::test]
+async fn a_404_on_a_remove_counts_as_done_and_the_run_goes_on() {
+    let m = a_move().await;
+    m.tenant.state().unassign_already_gone = true;
+    let report = m.client.manifest().apply(&m.manifest).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    assert_eq!(report.steps.last().unwrap().1, Outcome::Removed);
+}
+
+/// A manifest that flips `inherit` on the assignment `a_move` seeds.
+fn flipped() -> ManagementManifest {
+    ManagementManifest::new()
+        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"))
+        .with_user(
+            UserSpec::new("ann", "ann", "ann@example.com")
+                .with_roles([RoleBinding::at("concierge", "s1")]),
+        )
+}
+
+#[tokio::test]
+async fn a_404_on_an_update_goes_on_to_the_assign() {
+    let m = a_move().await;
+    m.tenant.state().unassign_already_gone = true;
+    let at = mark(&m.server).await;
+    let report = m.client.manifest().apply(&flipped()).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    let sent = writes_since(&m.server, at).await;
+    let methods: Vec<&str> = sent.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["DELETE", "POST"]);
+    assert!(m.tenant.state().assignments[0].inherit);
+}
+
+#[tokio::test]
+async fn an_update_whose_assign_fails_after_a_404_restores_nothing() {
+    let m = a_move().await;
+    {
+        let mut state = m.tenant.state();
+        state.unassign_already_gone = true;
+        state.refuse_assign_at = Some(m.old_site);
+    }
+    let at = mark(&m.server).await;
+    let report = m.client.manifest().apply(&flipped()).await.unwrap();
+    assert_eq!(writes_since(&m.server, at).await.len(), 2, "no restore");
+    assert!(
+        matches!(report.steps.last().unwrap().1, Outcome::Failed(_)),
+        "{:?}",
+        report.steps
+    );
+    assert!(m.tenant.state().assignments.is_empty());
+}
+
+#[tokio::test]
+async fn a_direct_unassign_still_reports_the_404() {
+    let m = a_move().await;
+    let subject = Uuid::new_v4();
+    let roles = m.client.roles();
+    for outcome in [
+        roles.unassign_from_user(m.role, subject, None).await,
+        roles.unassign_from_group(m.role, subject, None).await,
+        roles
+            .unassign_from_service_account(m.role, subject, None)
+            .await,
+    ] {
+        assert!(outcome.unwrap_err().is_not_found());
     }
 }
 

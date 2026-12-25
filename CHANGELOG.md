@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as `Stale` before its signature is checked.
 - Upgrade order: the server, then the SDK, pass the two headers, then switch `require_v2` on.
 
+### Fixed: a manifest `apply` treats a `404` on an unassign as removed
+
+- A 1.75 server answers `404` when a role is unassigned on a scope the subject does not hold it on. `manifest().apply`
+  counts that as removed (for a `Remove` and for the first half of an `Update`, which then restores nothing) and goes
+  on; other errors are reported as before. A direct `roles().unassign_from_*` call still fails with a not-found error.
+
 ### Upgrading
 
 Read these before upgrading; several calls that used to succeed now fail.
