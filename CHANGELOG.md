@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Webhook signature v2 (CONTRACT §13, contract 1.75)
+
+- `verify_webhook` checks the `v2` signature, which covers the delivery id and the event type. With a `v2` present
+  and both `WebhookVerifyOptions::delivery_id` and `event_type` given, a wrong `v2` is refused whatever `v1` says.
+  A header with only `v2` is accepted.
+- New: `WebhookVerifyOptions::require_v2` (off by default) refuses a delivery that cannot be checked with `v2`;
+  `WebhookSignatureVersion`; `WebhookEvent::signature_version`.
+- **Behaviour changes:** `WebhookEvent::delivery_id` is `None` unless the result was verified with `v2`, so it is
+  `None` for every delivery of a server older than 1.75; do not deduplicate on a `v1` result. After `v1`,
+  `event_type` is the body's `event` member, not the header. `t` must be digits only, and a stale delivery is now
+  reported as `Stale` before its signature is checked.
+- Upgrade order: the server, then the SDK, pass the two headers, then switch `require_v2` on.
+
 ### Upgrading
 
 Read these before upgrading; several calls that used to succeed now fail.

@@ -1592,11 +1592,21 @@ an omission from this port.
 
 ### Webhook signature verification (`rest` or `amqp`)
 
-AXIAM signs every webhook delivery with a Stripe-style signed timestamp:
-`X-Axiam-Signature: t=<unix_seconds>,v1=<hex>`, where
-`v1 = HMAC-SHA256(secret, "<t>.<raw_body>")`. `verify_webhook` recomputes the
-MAC, compares it in constant time, and applies a two-sided 300-second freshness
-window (CONTRACT.md §13).
+AXIAM signs every webhook delivery:
+
+```text
+X-Axiam-Signature: t=<unix_seconds>,v1=<hex>,v2=<hex>
+v1 = HMAC-SHA256(secret, "<t>.<raw_body>")
+v2 = HMAC-SHA-512(secret, "axiam-webhook-v2\n<t>\n<X-Axiam-Delivery>\n<X-Axiam-Event>\n<raw_body>")
+```
+
+`v2` covers the delivery id and the event type; `v1` covers neither. After a secret change the server signs with
+the new and the previous secret until the grace window ends, so a version may occur twice. `verify_webhook`
+compares in constant time and applies a two-sided 300-second freshness window (CONTRACT.md §13).
+
+Pass the `X-Axiam-Delivery` and `X-Axiam-Event` headers. When your AXIAM server is 1.75 or later, switch on
+`require_v2`: without it, somebody who captured a delivery can strip the new signature and replay the body for up
+to five minutes under another delivery id.
 
 ```rust,ignore
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -1610,16 +1620,24 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
     let opts = WebhookVerifyOptions::new()
         .event_type(header("X-Axiam-Event"))
         .delivery_id(header("X-Axiam-Delivery"))
-        .timestamp_header(header("X-Axiam-Timestamp"));
+        .timestamp_header(header("X-Axiam-Timestamp"))
+        .require_v2(true); // server 1.75 or later
 
     // `body` is the UNPARSED request body — see the warning below.
     match verify_webhook(&secret, header("X-Axiam-Signature"), &body, &opts) {
         Ok(event) => {
-            if already_seen(event.delivery_id) {
+            // Set only when v2 was verified: deduplicate on (this webhook, delivery id).
+            let key = event.delivery_id.map(|id| format!("orders-webhook:{id}"));
+            if key.as_deref().is_some_and(already_done) {
                 return HttpResponse::Ok().finish(); // at-least-once retry
             }
             let payload: serde_json::Value = serde_json::from_slice(event.body).unwrap();
-            let _ = payload;
+            if handle(payload).await.is_err() {
+                return HttpResponse::InternalServerError().finish(); // let it retry
+            }
+            if let Some(key) = key {
+                mark_done(key, Duration::from_secs(24 * 3600)); // only after the work succeeded
+            }
             HttpResponse::Ok().finish()
         }
         // Never echo the error back to the sender.
@@ -1635,9 +1653,10 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 > (`web::Bytes`, `axum::body::Bytes`, `hyper::body::to_bytes`, …), verify, then
 > parse.
 
-> **Deliveries are at-least-once.** A retry replays a *valid* signature inside
-> the freshness window, so a successful verification does not mean a new event.
-> `X-Axiam-Delivery` is the dedup key — keep a short-lived seen-set.
+> **Deduplication.** The SDK ships no store. The key is the webhook plus `delivery_id`, only from a result
+> verified with `v2`; keep it at least as long as the webhook retries and never less than 24 hours; mark it done
+> after the work succeeded. Never key on the signature, `t` or the body. With a `v1` result there is no safe key.
+> Give each webhook its own secret.
 
 The `tolerance` (default 300 s) and a `now` injection seam for tests are both on
 `WebhookVerifyOptions`.

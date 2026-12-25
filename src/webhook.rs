@@ -11,12 +11,27 @@
 //! | Header | Value |
 //! |---|---|
 //! | `X-Axiam-Timestamp` | unix seconds, decimal ASCII |
-//! | `X-Axiam-Signature` | `t=<unix_seconds>,v1=<hex_lowercase>` |
+//! | `X-Axiam-Signature` | `t=<unix_seconds>,v1=<hex>[,v1=<hex>],v2=<hex>[,v2=<hex>]` |
 //! | `X-Axiam-Event` | event type |
 //! | `X-Axiam-Delivery` | delivery UUID (at-least-once dedup key) |
 //!
-//! `v1 = HMAC-SHA256(secret_utf8_bytes, "<timestamp>.<raw_body>")`, hex-encoded
-//! lowercase, where `<timestamp>` is byte-identical to the `t=` field.
+//! `v1 = HMAC-SHA256(secret, "<t>.<raw_body>")` and `v2 = HMAC-SHA-512(secret,
+//! "axiam-webhook-v2\n<t>\n<X-Axiam-Delivery>\n<X-Axiam-Event>\n<raw_body>")`,
+//! hex-encoded lowercase, keyed with the secret's UTF-8 bytes; `<t>` is
+//! byte-identical to the `t=` field. `v2` covers the delivery id and the event
+//! type; `v1` covers neither. After a secret change the server signs with the
+//! new and the previous secret, so a version may occur twice. A server older
+//! than contract 1.75 sends `v1` only.
+//!
+//! # `v2` decides when it can be checked (contract 1.75)
+//!
+//! Pass the two headers with [`WebhookVerifyOptions::delivery_id`] and
+//! [`WebhookVerifyOptions::event_type`]. If the signature header has a `v2` and
+//! both were given, only `v2` is checked: a mismatch fails even where a `v1`
+//! matches. Switch on [`WebhookVerifyOptions::require_v2`] once your server is
+//! at 1.75: without it, somebody who captured a delivery can strip the new
+//! signature and replay the body for up to five minutes under another delivery
+//! id.
 //!
 //! # ⚠ The body MUST be the raw bytes received off the wire
 //!
@@ -38,10 +53,12 @@
 //!
 //! # Deduplication is the receiver's job
 //!
-//! Deliveries are at-least-once: a retry replays a *valid* signature inside the
-//! freshness window, so a successful verification is not proof of a new event.
-//! Keep a short-lived seen-set keyed on `X-Axiam-Delivery` (surfaced as
-//! [`WebhookEvent::delivery_id`] when you pass it in) and drop repeats.
+//! Deliveries are at-least-once, so a successful verification is not proof of a
+//! new event. The SDK ships no store. Key on the webhook plus
+//! [`WebhookEvent::delivery_id`], which is set only for a result verified with
+//! `v2`; keep it at least as long as the webhook retries and never less than 24
+//! hours; mark it done after the work succeeded; never key on the signature,
+//! `t` or the body. With a `v1` result there is no safe key.
 //!
 //! # Example
 //!
@@ -59,7 +76,8 @@
 //!
 //! let opts = WebhookVerifyOptions::new()
 //!     .event_type(event_header)
-//!     .delivery_id(delivery_header);
+//!     .delivery_id(delivery_header)
+//!     .require_v2(true); // server 1.75 or later
 //!
 //! match verify_webhook(&secret, signature_header, raw_body, &opts) {
 //!     Ok(event) => {
@@ -76,20 +94,31 @@
 use crate::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use serde::Deserialize;
+use sha2::{Sha256, Sha512};
 use subtle::{Choice, ConstantTimeEq};
 
 use crate::AxiamError;
 use crate::Sensitive;
 
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
 
 /// Default two-sided freshness window: a delivery is accepted only when
 /// `abs(now - t) <= 300` seconds (CONTRACT.md §13.2).
 pub const DEFAULT_TOLERANCE: Duration = Duration::from_secs(300);
 
-/// Length of an HMAC-SHA256 tag, in bytes.
-const MAC_LEN: usize = 32;
+/// Which signature of `X-Axiam-Signature` was verified (CONTRACT.md §13.3 rule
+/// 10, contract 1.75).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebhookSignatureVersion {
+    /// `HMAC-SHA256` over `t` and the body. Covers neither the delivery id nor
+    /// the event type.
+    V1,
+    /// `HMAC-SHA-512` over `t`, the delivery id, the event type and the body.
+    V2,
+}
 
 /// A webhook delivery whose signature has been verified.
 ///
@@ -101,15 +130,19 @@ pub struct WebhookEvent<'a> {
     /// The signed unix timestamp (`t=` from the signature header), already
     /// validated against the freshness window.
     pub timestamp: i64,
-    /// The `X-Axiam-Event` value, if it was supplied via
-    /// [`WebhookVerifyOptions::event_type`].
+    /// After [`WebhookSignatureVersion::V2`], the signed `X-Axiam-Event` value.
+    /// After `V1`, the string member `event` of the (signed) JSON body, or
+    /// `None` (also when that string is written with JSON escapes, which cannot
+    /// be borrowed from the body). An unsigned header value is never returned.
     pub event_type: Option<&'a str>,
-    /// The `X-Axiam-Delivery` value, if it was supplied via
-    /// [`WebhookVerifyOptions::delivery_id`]. This is the at-least-once dedup
-    /// key — see the [module docs](self).
+    /// The signed `X-Axiam-Delivery` value, after
+    /// [`WebhookSignatureVersion::V2`] only; `None` after `V1`. This is the
+    /// at-least-once dedup key — see the [module docs](self).
     pub delivery_id: Option<&'a str>,
     /// The exact raw body bytes the MAC was verified over.
     pub body: &'a [u8],
+    /// Which signature was verified.
+    pub signature_version: WebhookSignatureVersion,
 }
 
 /// Why a webhook delivery was rejected.
@@ -127,9 +160,12 @@ pub enum WebhookVerifyError {
         /// Short, non-sensitive description of the parse failure.
         reason: &'static str,
     },
-    /// The header carried no `v1` signature at all. "Nothing to verify" is a
-    /// failure, never a pass (CONTRACT.md §13.3 rule 3).
-    #[error("X-Axiam-Signature header carried no v1 signature")]
+    /// The header carried no signature that could be checked: neither a `v1`
+    /// nor (with both headers supplied) a `v2`, or
+    /// [`WebhookVerifyOptions::require_v2`] is set and `v2` could not be
+    /// checked. "Nothing to verify" is a failure, never a pass (CONTRACT.md
+    /// §13.3 rules 3 and 9).
+    #[error("X-Axiam-Signature header carried no signature that can be checked")]
     MissingSignature,
     /// The `t` field was absent or not a decimal integer.
     #[error("X-Axiam-Signature `t` is not a unix timestamp")]
@@ -138,7 +174,9 @@ pub enum WebhookVerifyError {
     /// the MAC-covered `t=` field (CONTRACT.md §13.3 rule 2).
     #[error("X-Axiam-Timestamp does not match the signed `t` value")]
     TimestampMismatch,
-    /// No supplied `v1` matched the recomputed MAC.
+    /// No signature of the checked version matched the recomputed MAC, or, for
+    /// `v2`, the delivery id or event type is not visible ASCII of the allowed
+    /// length.
     #[error("webhook signature verification failed")]
     SignatureMismatch,
     /// The signed timestamp fell outside the two-sided freshness window —
@@ -166,8 +204,8 @@ impl From<WebhookVerifyError> for AxiamError {
 }
 
 /// Knobs for [`verify_webhook`]. Build with [`WebhookVerifyOptions::new`]; the
-/// defaults (300 s tolerance, system clock, no cross-checked headers) are what
-/// CONTRACT.md §13.2 mandates.
+/// defaults (300 s tolerance, system clock, `v2` not required) are what
+/// CONTRACT.md §13.2 and §13.3 mandate.
 #[derive(Debug, Clone, Copy)]
 pub struct WebhookVerifyOptions<'a> {
     tolerance: Duration,
@@ -175,6 +213,7 @@ pub struct WebhookVerifyOptions<'a> {
     timestamp_header: Option<&'a str>,
     event_type: Option<&'a str>,
     delivery_id: Option<&'a str>,
+    require_v2: bool,
 }
 
 impl Default for WebhookVerifyOptions<'_> {
@@ -185,6 +224,7 @@ impl Default for WebhookVerifyOptions<'_> {
             timestamp_header: None,
             event_type: None,
             delivery_id: None,
+            require_v2: false,
         }
     }
 }
@@ -220,18 +260,26 @@ impl<'a> WebhookVerifyOptions<'a> {
         self
     }
 
-    /// Carry the `X-Axiam-Event` header through to
-    /// [`WebhookEvent::event_type`]. Not covered by the MAC; informational.
+    /// The `X-Axiam-Event` header exactly as received. An input of `v2`, and
+    /// returned as [`WebhookEvent::event_type`] only when `v2` was verified.
     pub fn event_type(mut self, raw: &'a str) -> Self {
         self.event_type = Some(raw);
         self
     }
 
-    /// Carry the `X-Axiam-Delivery` header through to
-    /// [`WebhookEvent::delivery_id`] — the at-least-once dedup key. Not
-    /// covered by the MAC; informational.
+    /// The `X-Axiam-Delivery` header exactly as received. An input of `v2`, and
+    /// returned as [`WebhookEvent::delivery_id`] only when `v2` was verified.
     pub fn delivery_id(mut self, raw: &'a str) -> Self {
         self.delivery_id = Some(raw);
+        self
+    }
+
+    /// Refuse a delivery that cannot be checked with `v2`: no `v2` in the
+    /// header, or [`delivery_id`](Self::delivery_id) or
+    /// [`event_type`](Self::event_type) not given (CONTRACT.md §13.3 rule 9).
+    /// Off by default; recommended once the server is at 1.75.
+    pub fn require_v2(mut self, require: bool) -> Self {
+        self.require_v2 = require;
         self
     }
 }
@@ -246,13 +294,13 @@ impl<'a> WebhookVerifyOptions<'a> {
 /// * `body` — **the exact raw request-body bytes received off the wire.**
 ///   Re-serializing parsed JSON changes key order/whitespace and breaks the
 ///   MAC; see the [module docs](self).
-/// * `options` — freshness window, `now` seam, and optional headers to carry
-///   through / cross-check. Pass `&WebhookVerifyOptions::new()` for defaults.
+/// * `options` — freshness window, `now` seam, the two headers `v2` covers,
+///   `require_v2`, and the timestamp header to cross-check. Pass `&WebhookVerifyOptions::new()` for defaults.
 ///
 /// # Order of checks
 ///
-/// Header parse → `t` parse → recompute MAC → constant-time compare →
-/// freshness. Failure is always a typed [`WebhookVerifyError`]; the expected
+/// Header parse → `t` parse → freshness → recompute MAC → constant-time
+/// compare. Failure is always a typed [`WebhookVerifyError`]; the expected
 /// signature is never surfaced, and nothing here is logged.
 ///
 /// # Example
@@ -278,7 +326,7 @@ impl<'a> WebhookVerifyOptions<'a> {
 ///
 /// An empty `secret` accepts nothing ([`WebhookVerifyError::SignatureMismatch`]).
 /// A wrong secret, a tampered body, a stale or future-dated `t`, or a header
-/// with no `v1` all return `Err`; none of those errors reveal the expected
+/// with no `v1` or `v2` all return `Err`; none of those errors reveal the expected
 /// signature.
 pub fn verify_webhook<'a>(
     secret: &Sensitive<String>,
@@ -297,10 +345,11 @@ pub fn verify_webhook<'a>(
     }
 
     // ---- 1. Parse the header into comma-separated `key=value` pairs. -------
-    // Unknown keys and future schemes are ignored for forward compatibility,
-    // but exactly one `t` and at least one `v1` are required.
+    // Unknown keys are ignored for forward compatibility, but exactly one `t`
+    // and at least one `v1` or `v2` are required.
     let mut raw_t: Option<&str> = None;
     let mut v1_values: Vec<&str> = Vec::new();
+    let mut v2_values: Vec<&str> = Vec::new();
 
     for pair in signature_header.split(',') {
         let pair = pair.trim();
@@ -328,17 +377,20 @@ pub fn verify_webhook<'a>(
                 raw_t = Some(value);
             }
             "v1" => v1_values.push(value),
-            // Forward compatibility: unknown keys (and future `v2`, …
-            // schemes) are ignored.
+            "v2" => v2_values.push(value),
+            // Forward compatibility: unknown keys are ignored.
             _ => {}
         }
     }
 
-    // ---- 2. Parse `t` as an integer. Reject non-numeric. ------------------
+    // ---- 2. Parse `t`: digits only. ---------------------------------------
     // The MAC is computed over the `t` field *as it appeared on the wire*
     // (byte-identical, per §13.1) — the parsed integer is used only for the
     // freshness comparison below.
     let raw_t = raw_t.ok_or(WebhookVerifyError::InvalidTimestamp)?;
+    if !raw_t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WebhookVerifyError::InvalidTimestamp);
+    }
     let timestamp: i64 = raw_t
         .parse()
         .map_err(|_| WebhookVerifyError::InvalidTimestamp)?;
@@ -355,41 +407,14 @@ pub fn verify_webhook<'a>(
         }
     }
 
-    // "no v1" is checked after `t` parsing so a header that is malformed in
-    // both respects reports the more specific failure first; either way it is
-    // never a pass (§13.3 rule 3).
-    if v1_values.is_empty() {
+    // "no signature" is checked after `t` parsing so a header that is malformed
+    // in both respects reports the more specific failure first; either way it
+    // is never a pass (§13.3 rule 3).
+    if v1_values.is_empty() && v2_values.is_empty() {
         return Err(WebhookVerifyError::MissingSignature);
     }
 
-    // ---- 3. Recompute HMAC-SHA256(secret, "<t>.<body>"). ------------------
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(secret.expose().as_bytes())
-        .expect("HMAC-SHA256 accepts a key of any length");
-    mac.update(raw_t.as_bytes());
-    mac.update(b".");
-    mac.update(body);
-    let expected = mac.finalize().into_bytes();
-
-    // ---- 4. Constant-time compare against every supplied `v1`. ------------
-    // No early return: every candidate is decoded and compared, and the
-    // outcome is folded into a single `Choice`, so neither the number of
-    // matching leading bytes nor the position of a matching candidate is
-    // observable through timing. A candidate that is not valid hex, or is not
-    // 32 bytes, contributes 0 — fail closed.
-    let mut matched = Choice::from(0u8);
-    let mut decoded = [0u8; MAC_LEN];
-    for candidate in &v1_values {
-        let is_match = match hex::decode_to_slice(candidate.as_bytes(), &mut decoded) {
-            Ok(()) => expected.as_slice().ct_eq(&decoded),
-            Err(_) => Choice::from(0u8),
-        };
-        matched |= is_match;
-    }
-    if !bool::from(matched) {
-        return Err(WebhookVerifyError::SignatureMismatch);
-    }
-
-    // ---- 5. Two-sided freshness window. -----------------------------------
+    // ---- 3. Two-sided freshness window. -----------------------------------
     // Rejecting future-dated timestamps as well as stale ones is required:
     // otherwise a clock-skew abuse buys an attacker an unbounded replay window
     // (§13.3 rule 5).
@@ -403,12 +428,103 @@ pub fn verify_webhook<'a>(
         });
     }
 
+    let key = secret.expose().as_bytes();
+
+    // ---- 4. `v2` decides when it can be checked (§13.3 rule 9). -----------
+    if let (false, Some(delivery_id), Some(event_type)) = (
+        v2_values.is_empty(),
+        options.delivery_id,
+        options.event_type,
+    ) {
+        if !is_signed_value(delivery_id, 128) || !is_signed_value(event_type, 255) {
+            return Err(WebhookVerifyError::SignatureMismatch);
+        }
+        let mut mac = <HmacSha512 as KeyInit>::new_from_slice(key)
+            .expect("HMAC-SHA-512 accepts a key of any length");
+        for part in [
+            "axiam-webhook-v2\n",
+            raw_t,
+            "\n",
+            delivery_id,
+            "\n",
+            event_type,
+            "\n",
+        ] {
+            mac.update(part.as_bytes());
+        }
+        mac.update(body);
+        if !any_matches::<64>(&v2_values, mac.finalize().into_bytes().as_slice()) {
+            return Err(WebhookVerifyError::SignatureMismatch);
+        }
+        return Ok(WebhookEvent {
+            timestamp,
+            event_type: Some(event_type),
+            delivery_id: Some(delivery_id),
+            body,
+            signature_version: WebhookSignatureVersion::V2,
+        });
+    }
+
+    // ---- 5. Otherwise `v1`, unless the receiver requires `v2`. ------------
+    if options.require_v2 || v1_values.is_empty() {
+        return Err(WebhookVerifyError::MissingSignature);
+    }
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key)
+        .expect("HMAC-SHA256 accepts a key of any length");
+    mac.update(raw_t.as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    if !any_matches::<32>(&v1_values, mac.finalize().into_bytes().as_slice()) {
+        return Err(WebhookVerifyError::SignatureMismatch);
+    }
+
+    // Nothing from an unsigned header is returned.
     Ok(WebhookEvent {
         timestamp,
-        event_type: options.event_type,
-        delivery_id: options.delivery_id,
+        event_type: body_event(body),
+        delivery_id: None,
         body,
+        signature_version: WebhookSignatureVersion::V1,
     })
+}
+
+/// Constant-time compare of `expected` against every candidate.
+///
+/// No early return: every candidate is decoded and compared, and the outcome is
+/// folded into a single `Choice`, so neither the number of matching leading
+/// bytes nor the position of a matching candidate is observable through timing.
+/// A candidate that is not valid hex, or not `N` bytes, contributes 0 — fail
+/// closed.
+fn any_matches<const N: usize>(candidates: &[&str], expected: &[u8]) -> bool {
+    let mut matched = Choice::from(0u8);
+    let mut decoded = [0u8; N];
+    for candidate in candidates {
+        matched |= match hex::decode_to_slice(candidate.as_bytes(), &mut decoded) {
+            Ok(()) => expected.ct_eq(&decoded),
+            Err(_) => Choice::from(0u8),
+        };
+    }
+    matched.into()
+}
+
+/// Visible ASCII (0x21-0x7E), 1 to `maximum` bytes: no value can shift a line
+/// of the `v2` input.
+fn is_signed_value(value: &str, maximum: usize) -> bool {
+    (1..=maximum).contains(&value.len()) && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// The string member `event` of an (already verified) JSON object body.
+fn body_event(body: &[u8]) -> Option<&str> {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        event: Option<&'a str>,
+    }
+    // A derived struct also reads from a JSON array, by position.
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice::<Envelope<'_>>(body).ok()?.event
 }
 
 /// Wall-clock unix seconds. Pre-epoch clocks (only reachable on a badly
@@ -669,19 +785,34 @@ mod tests {
         );
     }
 
+    /// Contract 1.75 rule 10: after `v1` no header value is returned; the event
+    /// type is the signed body's.
     #[test]
-    fn event_and_delivery_headers_are_carried_through() {
+    fn unsigned_header_values_are_not_returned_after_v1() {
         let hdr = header(SECRET, TS, BODY);
         let opts = WebhookVerifyOptions::new()
             .now(TS)
-            .event_type("user.created")
+            .event_type("user.deleted")
             .delivery_id("018f4c1a-0000-7000-8000-000000000000");
         let event = verify_webhook(&secret(), &hdr, BODY, &opts).expect("verifies");
+        assert_eq!(event.signature_version, WebhookSignatureVersion::V1);
         assert_eq!(event.event_type, Some("user.created"));
-        assert_eq!(
-            event.delivery_id,
-            Some("018f4c1a-0000-7000-8000-000000000000")
-        );
+        assert_eq!(event.delivery_id, None);
+    }
+
+    #[test]
+    fn a_body_that_is_not_an_object_with_a_string_event_has_no_event_type() {
+        for body in [
+            &br#"["user.created"]"#[..],
+            br#"{"event":1}"#,
+            b"not json",
+            b"",
+        ] {
+            let opts = WebhookVerifyOptions::new().now(TS);
+            let hdr = header(SECRET, TS, body);
+            let event = verify_webhook(&secret(), &hdr, body, &opts).expect("verifies");
+            assert_eq!(event.event_type, None);
+        }
     }
 
     #[test]
