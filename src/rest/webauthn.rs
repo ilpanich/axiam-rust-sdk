@@ -682,6 +682,7 @@ impl AxiamClient {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
         Ok(())

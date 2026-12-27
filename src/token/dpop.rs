@@ -78,6 +78,7 @@ fn auth(message: impl Into<String>) -> AxiamError {
         reason: None,
         set_reason: None,
         retry_after: None,
+        refusal: None,
     }
 }
 

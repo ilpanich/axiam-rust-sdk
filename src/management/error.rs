@@ -118,8 +118,11 @@ impl AxiamError {
     ///
     /// The vocabulary is **open** (§27.13): a value this SDK has never seen is
     /// returned verbatim, and a caller treats it as a conflict whose message is
-    /// for a human. `None` for any error that is not a `409`, and for a `409`
-    /// from a server that predates the member. Branch on this, **never** on the
+    /// for a human. `None` for any other error, and for a `409` from a server
+    /// that predates the member. Since contract 1.75 it also answers for a
+    /// `401` (`link_offer_invalid`) and for a `403` whose
+    /// [`AxiamError::error_code`] is `step_up_required` (`current_password`) or
+    /// `step_up_unavailable`. Branch on this, **never** on the
     /// message (§36.4), which this SDK does not parse. It is not the `reason`
     /// of an authorization decision (§3).
     ///
@@ -129,9 +132,22 @@ impl AxiamError {
         match self {
             AxiamError::Authz {
                 kind: AuthzKind::Conflict,
-                reason_code,
+                reason_code: Some(reason_code),
                 ..
-            } => reason_code.as_deref(),
+            } => Some(reason_code),
+            // Contract 1.75 (§38): a `401` names its one, and so do the two
+            // step-up refusals. Every other `403` stays without, as released.
+            AxiamError::Auth { .. } => self.refusal()?.reason_code.as_deref(),
+            AxiamError::Authz {
+                kind: AuthzKind::Denied,
+                ..
+            } if matches!(
+                self.error_code(),
+                Some("step_up_required" | "step_up_unavailable")
+            ) =>
+            {
+                self.refusal()?.reason_code.as_deref()
+            }
             _ => None,
         }
     }

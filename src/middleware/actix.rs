@@ -273,6 +273,7 @@ impl AxiamExtractorError {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             },
             challenge: challenge.map(String::into_boxed_str),
             misconfigured: false,

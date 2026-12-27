@@ -455,7 +455,7 @@ impl AxiamClient {
             oauth: None,
             reason: None,
             set_reason: None,
-            retry_after: None,
+            retry_after: None, refusal: None,
         })
     }
 
@@ -472,7 +472,7 @@ impl AxiamClient {
                 oauth: None,
                 reason: None,
                 set_reason: None,
-                retry_after: None,
+                retry_after: None, refusal: None,
             })
     }
 
@@ -494,7 +494,7 @@ impl AxiamClient {
             oauth: None,
             reason: None,
             set_reason: None,
-            retry_after: None,
+            retry_after: None, refusal: None,
         })
     }
 
@@ -1137,7 +1137,7 @@ impl AxiamClient {
                 oauth: None,
                 reason: None,
                 set_reason: None,
-                retry_after: None,
+                retry_after: None, refusal: None,
             });
         }
 

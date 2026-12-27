@@ -451,6 +451,7 @@ pub(crate) async fn absorb_session_cookies(
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
 
     let claims = client
@@ -593,6 +594,7 @@ impl AxiamClient {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             })?;
 
         let body = MfaVerifyRequestBody {
@@ -657,6 +659,7 @@ impl AxiamClient {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
         let observed_value = observed.expose().clone();
         let ids = self.refresh_ids().await?;
@@ -707,6 +710,7 @@ impl AxiamClient {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             })?;
         let org_id = self.resolved_org_id().ok_or_else(|| AxiamError::Auth {
             message: "org_id could not be resolved; login() must succeed before refresh()".into(),
@@ -714,6 +718,7 @@ impl AxiamClient {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
         Ok(RefreshRequestBody { tenant_id, org_id })
     }
@@ -754,6 +759,7 @@ impl AxiamClient {
                         reason: None,
                         set_reason: None,
                         retry_after: None,
+                        refusal: None,
                     })?;
                 let claims = self
                     .jwks_verifier()
@@ -808,6 +814,7 @@ impl AxiamClient {
                     reason: None,
                     set_reason: None,
                     retry_after: None,
+                    refusal: None,
                 });
             };
             // A client that held no session keeps whatever else it
@@ -897,6 +904,7 @@ impl AxiamClient {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             })?;
 
         let mut request = self

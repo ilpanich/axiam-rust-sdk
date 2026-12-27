@@ -21,6 +21,8 @@
 use std::error::Error as StdError;
 use std::fmt;
 
+use crate::Sensitive;
+
 /// Why an [`AxiamError::Authz`] was raised (CONTRACT.md §27.4 rule 7).
 ///
 /// §2 permits "language-idiomatic sub-types" of its three error types, and in
@@ -57,6 +59,9 @@ pub enum AuthzKind {
 #[derive(Debug, Clone, Default)]
 pub struct Refusal {
     error_code: Option<String>,
+    pub(crate) reason_code: Option<String>,
+    server_message: Option<String>,
+    link_offer: Option<Sensitive<String>>,
 }
 
 impl Refusal {
@@ -65,8 +70,14 @@ impl Refusal {
         let member = |name: &str| value.get(name)?.as_str().map(str::to_string);
         let refusal = Refusal {
             error_code: member("error"),
+            reason_code: member("reason_code"),
+            server_message: member("message"),
+            link_offer: None,
         };
-        refusal.error_code.is_some().then(|| Box::new(refusal))
+        (refusal.error_code.is_some()
+            || refusal.reason_code.is_some()
+            || refusal.server_message.is_some())
+        .then(|| Box::new(refusal))
     }
 }
 
@@ -130,6 +141,10 @@ pub enum AxiamError {
         /// Added in the 1.2 line; additive because the variant is
         /// `#[non_exhaustive]`. See [`AxiamError::retry_after`].
         retry_after: Option<std::time::Duration>,
+        /// What else a refused REST call's body said (contract 1.75). Read it
+        /// with [`AxiamError::error_code`], [`AxiamError::reason_code`] and
+        /// [`AxiamError::server_message`].
+        refusal: Option<Box<Refusal>>,
     },
 
     /// Authorization failure: the caller is authenticated but lacks
@@ -159,7 +174,8 @@ pub enum AxiamError {
         /// [`AxiamError::reason_code`]; branch on it, never on `message`.
         reason_code: Option<Box<str>>,
         /// What else a refused REST call's body said (contract 1.75). Read it
-        /// with [`AxiamError::error_code`].
+        /// with [`AxiamError::error_code`], [`AxiamError::server_message`] and
+        /// [`AxiamError::link_offer`].
         refusal: Option<Box<Refusal>>,
     },
 
@@ -194,12 +210,14 @@ impl AxiamError {
                 reason,
                 set_reason,
                 retry_after,
+                refusal,
             } => Self::Auth {
                 message: message.clone(),
                 oauth: oauth.clone(),
                 reason: *reason,
                 set_reason: *set_reason,
                 retry_after: *retry_after,
+                refusal: refusal.clone(),
             },
             Self::Authz {
                 kind,
@@ -237,6 +255,7 @@ impl AxiamError {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -331,6 +350,7 @@ impl AxiamError {
         let message = message.into();
         match status {
             401 => AxiamError::Auth {
+                refusal: Refusal::parse(&message),
                 message,
                 oauth: None,
                 reason: None,
@@ -339,7 +359,16 @@ impl AxiamError {
             },
             403 | 409 => {
                 let (action, resource_id, reason_code) = parse_authz_body_fields(&message);
-                let refusal = Refusal::parse(&message);
+                let mut refusal = Refusal::parse(&message);
+                // §38.3: the offer of a refused sign-in is a secret. It is kept
+                // for `link_offer()` and taken out of the message.
+                let mut message = message;
+                if status == 409
+                    && let Some((offer, redacted)) = take_link_offer(&message)
+                {
+                    refusal.get_or_insert_default().link_offer = Some(Sensitive::new(offer));
+                    message = redacted;
+                }
                 AxiamError::Authz {
                     refusal,
                     // §2 maps 403 and 409 to the same type; §27.4 rule 7
@@ -391,6 +420,7 @@ impl AxiamError {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             },
             // gRPC `PERMISSION_DENIED` carries no structured error body (no
             // JSON payload analogous to the REST 403's
@@ -439,11 +469,32 @@ impl AxiamError {
     }
 
     /// The `error` member of a refused REST call's body (contract 1.75), when
-    /// it had one. AXIAM's own `404` carries `not_found`.
+    /// it had one: `step_up_required`, `step_up_unavailable`, `not_found` and
+    /// so on.
     pub fn error_code(&self) -> Option<&str> {
+        self.refusal()?.error_code.as_deref()
+    }
+
+    /// The server's own `message` of a refused REST call (contract 1.75), for a
+    /// person to read. Never branch on it.
+    pub fn server_message(&self) -> Option<&str> {
+        self.refusal()?.server_message.as_deref()
+    }
+
+    /// The link offer of a `409` from a sign-in through a provider
+    /// (CONTRACT.md §38.3), for
+    /// `AxiamClient::get_provider_link_offer`. `None` everywhere else and from
+    /// an older server.
+    pub fn link_offer(&self) -> Option<&Sensitive<String>> {
+        self.refusal()?.link_offer.as_ref()
+    }
+
+    pub(crate) fn refusal(&self) -> Option<&Refusal> {
         match self {
-            AxiamError::Authz { refusal, .. } => refusal.as_ref()?.error_code.as_deref(),
-            _ => None,
+            AxiamError::Auth { refusal, .. } | AxiamError::Authz { refusal, .. } => {
+                refusal.as_deref()
+            }
+            AxiamError::Network { .. } => None,
         }
     }
 
@@ -497,6 +548,7 @@ impl AxiamError {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -512,6 +564,7 @@ impl AxiamError {
             reason: Some(reason),
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -565,12 +618,14 @@ impl AxiamError {
                 reason,
                 set_reason,
                 retry_after,
+                refusal,
             } => AxiamError::Auth {
                 message: message.clone(),
                 oauth: oauth.clone(),
                 reason: *reason,
                 set_reason: *set_reason,
                 retry_after: *retry_after,
+                refusal: refusal.clone(),
             },
             AxiamError::Authz {
                 kind,
@@ -695,6 +750,18 @@ impl fmt::Display for IdTokenFailureReason {
 ///
 /// The third member is the `reason_code` of a `409` (CONTRACT.md §36.4,
 /// contract 1.62); the caller keeps it only for that status.
+/// The `link_offer` of an error body, and the body with it redacted.
+fn take_link_offer(body: &str) -> Option<(String, String)> {
+    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let member = value.get_mut("link_offer")?;
+    let offer = member
+        .as_str()
+        .filter(|offer| !offer.is_empty())?
+        .to_string();
+    *member = serde_json::Value::from("[SENSITIVE]");
+    Some((offer, value.to_string()))
+}
+
 fn parse_authz_body_fields(body: &str) -> (Option<String>, Option<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     struct AuthzErrorBody {
@@ -889,6 +956,7 @@ impl AxiamError {
             reason: None,
             set_reason: Some(reason),
             retry_after: None,
+            refusal: None,
         }
     }
 

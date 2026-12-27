@@ -433,6 +433,7 @@ impl Claims {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         };
 
         let Some(expected) = cnf.certificate_thumbprint() else {
@@ -546,6 +547,7 @@ impl CnfClaim {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         };
 
         if cnf.names_nothing_checkable() {
@@ -1388,6 +1390,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
         Ok(())
@@ -1567,6 +1570,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
 
         // Rule 1: rejected WITHOUT consulting a key — `alg: none` and every
@@ -1578,6 +1582,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
 
@@ -1623,6 +1628,7 @@ impl JwksVerifier {
                     reason: None,
                     set_reason: None,
                     retry_after: None,
+                    refusal: None,
                 })?
             }
         };
@@ -1633,6 +1639,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })
     }
 
@@ -1652,6 +1659,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
 
         let actual =
@@ -1661,6 +1669,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             })?;
 
         if actual != expected {
@@ -1670,6 +1679,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
 
@@ -2053,6 +2063,7 @@ fn decode_claims(
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     })?;
 
@@ -2130,6 +2141,7 @@ fn auth_err(message: &str) -> AxiamError {
         reason: None,
         set_reason: None,
         retry_after: None,
+        refusal: None,
     }
 }
 

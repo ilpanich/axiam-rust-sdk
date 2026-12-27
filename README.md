@@ -1798,6 +1798,43 @@ administrator's invitation. The native ID-token link (§38 row 3) is not impleme
 
 §38.6 posture: Rust | MUST — implemented | MAY — not implemented | MUST — implemented.
 
+### Step-up, the choice of proof and link offers (contract 1.75)
+
+The operations above are unchanged; these are added.
+
+- **One proof, chosen by you.** `start_provider_link_with_proof` and `unlink_provider_with_proof` take a
+  `LinkProof`: `LinkProof::password(...)` or `LinkProof::step_up_token(...)`. The SDK never picks one, keeps one
+  or starts a step-up after a `403`.
+- **Step-up.** `list_my_provider_links` says how the account confirms a change (`step_up`, per link
+  `can_step_up`, and `first_password` when it cannot). An account without a password calls
+  `start_provider_link_step_up`, sends the browser to `authorize_url`, and passes `state` and `code` from the
+  return to `complete_provider_link_step_up` on the same client.
+- **Errors.** A `403` is an `AxiamError::Authz` with `error_code()` `step_up_required` or
+  `step_up_unavailable`, `reason_code()` and `server_message()`. Whether an account without a password can set
+  one by 'forgot password' depends on its providers. Show the server's message, or use `first_password`; do not
+  add advice of your own.
+- **Link offers.** A federation sign-in (`sso_complete`, `sso_complete_oauth2`, `sso_complete_handoff`) whose
+  address already has an account is still refused with `409`; `AxiamError::link_offer()` may now carry an offer.
+  `get_provider_link_offer` describes it, `decline_provider_link_offer` deletes it and
+  `accept_provider_link_offer` links it after an ordinary sign-in on the same client, second factor included. An
+  offer does not mean that the account has a password. The SDK never signs in, accepts or declines on its own.
+  If your application has its own callback page instead (the SAML and Apple returns), read `axiam_link_offer`
+  beside `error=account_exists`, comparing `state` first.
+
+```rust
+let Err(refused) = client.sso_complete(params).await else { return Ok(()) };
+let Some(offer) = refused.link_offer().cloned() else { return Err(refused) }; // an ordinary refusal
+let who = client.get_provider_link_offer(&offer).await?;
+// Show who.provider_name and BOTH who.external_name and who.external_account
+// before asking for a password.
+client.login(&who.email, &password).await?; // and verify_mfa if asked
+let linked = client.accept_provider_link_offer(&offer, None).await?;
+```
+
+A `409` with `reason_code()` `signed_in_to_another_account` leaves the offer valid: sign in with the other
+account on the same client. Do not call `logout` first; it clears every cookie, the offer's browser binding
+included. `link_offer_invalid` means the offer is gone: start the provider sign-in again.
+
 `mfa_confirm` and `webauthn_register_finish` take a trailing optional `current_password`
 (§5.2 rule 4): required by the server once the account already has a confirmed factor.
 

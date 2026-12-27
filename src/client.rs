@@ -496,7 +496,7 @@ impl AxiamClientBuilder {
                 oauth: None,
 reason: None,
     set_reason: None,
-    retry_after: None,
+    retry_after: None, refusal: None,
 })?;
 
         // A blank slug is not an identifier, and §5.2.1 rule 2 makes refusing
@@ -525,6 +525,7 @@ reason: None,
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
         if let Some(OrgIdentifier::Slug(slug)) = &self.org
@@ -538,6 +539,7 @@ reason: None,
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
 

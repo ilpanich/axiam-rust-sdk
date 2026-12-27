@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: provider linking, step-up and link offers (CONTRACT §38, contract 1.75)
+
+- `start_provider_link_step_up`, `complete_provider_link_step_up` (`rest::ProviderLinkStepUp`),
+  `start_provider_link_with_proof`, `unlink_provider_with_proof`, `rest::LinkProof` with
+  `LinkProof::password` and `LinkProof::step_up_token`.
+- `get_provider_link_offer` (`rest::ProviderLinkOffer`), `decline_provider_link_offer`,
+  `accept_provider_link_offer`.
+- `AxiamError::error_code`, `server_message`, `link_offer`. `AxiamError::reason_code` now also answers for a
+  `401` that carries one and for a `403` `step_up_required` or `step_up_unavailable`; before, for a `409` only.
+- **Source:** `MyProviderLinks` has `step_up` and `first_password`, `LinkedProvider` has `can_step_up`. A full
+  struct literal or a pattern without `..` must name them.
+- Each new operation is sent once; a `401` starts no refresh.
+
 ### Webhook signature v2 (CONTRACT §13, contract 1.75)
 
 - `verify_webhook` checks the `v2` signature, which covers the delivery id and the event type. With a `v2` present
