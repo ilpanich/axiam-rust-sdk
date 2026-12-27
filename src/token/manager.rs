@@ -265,7 +265,7 @@ impl TokenManager {
         if !inside_refresh() {
             // Past the deadline there is nothing more to wait for.
             let _ = within_deadline(async {
-                let _ = gate.wire.lock().await;
+                drop(gate.wire.lock().await);
                 Ok(())
             })
             .await;
