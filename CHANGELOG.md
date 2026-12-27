@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: X25519 gets the second key share again (CONTRACT §6.2 rule 7)
+
+- The default order is now `X25519MLKEM768`, `SecP256r1MLKEM768`, X25519, `SecP384r1MLKEM1024`,
+  P-256, P-384. With `SecP384r1MLKEM1024` before X25519, rustls sent the second key share to it, so
+  a server without a hybrid group needed a `HelloRetryRequest`.
+
 ### Added: `MyProviderLinks::managed` (CONTRACT §38 rule 19, contract 1.75)
 
 - `true` when a provider manages the account's links; `false` when the server does not send it.

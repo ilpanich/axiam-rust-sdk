@@ -5,8 +5,11 @@
 //! (`grpc::build_channel`) and the AMQP broker connection
 //! (`amqp::connect_amqps`, which `consume`, `reactor_serve` and
 //! `AuthzRequester::connect` dial through) — offers, in this order,
-//! `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, X25519, P-256
-//! and P-384 (§6.2 rules 1 and 7). No group is required: a server that selects
+//! `X25519MLKEM768`, `SecP256r1MLKEM768`, X25519, `SecP384r1MLKEM1024`, P-256
+//! and P-384 (§6.2 rules 1 and 7). X25519 stands before `SecP384r1MLKEM1024`
+//! so that it gets the second key share: rustls sends one for the first
+//! post-quantum group and one for the first group it does not class as one,
+//! and it does not class `SecP384r1MLKEM1024` as post-quantum (0.23.49). No group is required: a server that selects
 //! none of the hybrids gets a classical handshake and nothing fails.
 //!
 //! `prefer_strongest_kex` (on
@@ -196,8 +199,8 @@ mod native {
     const DEFAULT_ORDER: [NamedGroup; 6] = [
         NamedGroup::X25519MLKEM768,
         NamedGroup::secp256r1MLKEM768,
-        NamedGroup::secp384r1MLKEM1024,
         NamedGroup::X25519,
+        NamedGroup::secp384r1MLKEM1024,
         NamedGroup::secp256r1,
         NamedGroup::secp384r1,
     ];
@@ -225,9 +228,9 @@ mod native {
     /// `provider` with its key-exchange groups in this SDK's order: the groups
     /// of rule 7 (or rule 8) first, added from aws-lc-rs where it lacks them
     /// (*ring* has no ML-KEM), then whatever else it offered, less the pure
-    /// ML-KEM groups. rustls sends a key share for the first group only (and
-    /// for its classical half), so the further hybrids cost a `ClientHello`
-    /// nothing but their code points.
+    /// ML-KEM groups. In the default order rustls sends key shares for
+    /// `X25519MLKEM768` and X25519 only, so the further hybrids cost a
+    /// `ClientHello` nothing but their code points.
     ///
     /// A FIPS-mode provider that lacks `X25519MLKEM768` is returned unchanged,
     /// and no group is added to one that has it.
@@ -478,8 +481,8 @@ mod native {
                 vec![
                     "X25519MLKEM768",
                     "SecP256r1MLKEM768",
-                    "SecP384r1MLKEM1024",
                     "x25519",
+                    "SecP384r1MLKEM1024",
                     "secp256r1"
                 ]
             );

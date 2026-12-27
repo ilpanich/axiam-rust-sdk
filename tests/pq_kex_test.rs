@@ -51,8 +51,8 @@ fn order(strongest: bool) -> [NamedGroup; 6] {
 const DEFAULT_ORDER: [NamedGroup; 6] = [
     NamedGroup::X25519MLKEM768,
     NamedGroup::secp256r1MLKEM768,
-    NamedGroup::secp384r1MLKEM1024,
     NamedGroup::X25519,
+    NamedGroup::secp384r1MLKEM1024,
     NamedGroup::secp256r1,
     NamedGroup::secp384r1,
 ];

@@ -2776,8 +2776,8 @@ server completes the handshake.
 
 Every TLS connection this SDK dials itself, with or without a §6.1 client certificate, offers
 these TLS 1.3 key-exchange groups in this order (§6.2 rules 1 and 7):
-**`X25519MLKEM768`**, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, X25519, P-256, P-384. A key share
-is sent for the first (and for its X25519 half, so a classical server answers without a
+**`X25519MLKEM768`**, `SecP256r1MLKEM768`, X25519, `SecP384r1MLKEM1024`, P-256, P-384. A key share
+is sent for the first and for X25519 (so a classical X25519 server answers without a
 `HelloRetryRequest`); the two further hybrids are for a peer limited to the NIST curves, which asks
 for them with a `HelloRetryRequest`. The pure ML-KEM groups are not offered. No group is
 *required*: a server that selects no hybrid gets a classical handshake and nothing fails. AXIAM's
