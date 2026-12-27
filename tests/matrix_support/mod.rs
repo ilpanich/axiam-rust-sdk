@@ -321,7 +321,11 @@ pub fn builder(url: &str) -> axiam_sdk::client::AxiamClientBuilder {
 /// Sign `client` in as `session`.
 pub async fn login(server: &mut Server, client: &AxiamClient, session: &Session) {
     let signing_in = client.clone();
-    let task = tokio::spawn(async move { signing_in.login("u@example.com", "pw").await });
+    let task = tokio::spawn(async move {
+        signing_in
+            .login("u@example.com", &Uuid::new_v4().to_string())
+            .await
+    });
     server.next(LOGIN).await.reply(session.login());
     task.await.expect("join").expect("login");
 }

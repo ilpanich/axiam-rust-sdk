@@ -60,7 +60,12 @@ fn logout(client: &AxiamClient) -> JoinHandle<Result<(), AxiamError>> {
 
 fn sign_in(client: &AxiamClient) -> JoinHandle<Result<(), AxiamError>> {
     let client = client.clone();
-    tokio::spawn(async move { client.login("u@example.com", "pw").await.map(|_| ()) })
+    tokio::spawn(async move {
+        client
+            .login("u@example.com", &Uuid::new_v4().to_string())
+            .await
+            .map(|_| ())
+    })
 }
 
 fn create_group(client: &AxiamClient) -> JoinHandle<Result<(), AxiamError>> {
@@ -1375,7 +1380,11 @@ fn secret(value: &str) -> Sensitive<String> {
 #[tokio::test]
 async fn row_13_password_login() {
     completes_at("/api/v1/auth/login", login_body(), |client| {
-        signing_in!(client, c, c.login("u@example.com", "pw"))
+        signing_in!(
+            client,
+            c,
+            c.login("u@example.com", &Uuid::new_v4().to_string())
+        )
     })
     .await;
 }
@@ -1385,7 +1394,11 @@ async fn row_13_mfa_verification() {
     let mut server = Server::start().await;
     let client = slug_client(&server.url);
     let session = Session::new("a");
-    let task = signing_in!(client, c, c.login("u@example.com", "pw"));
+    let task = signing_in!(
+        client,
+        c,
+        c.login("u@example.com", &Uuid::new_v4().to_string())
+    );
     server.next(LOGIN).await.reply(
         Reply::new(202).body(json!({"mfa_required": true, "challenge_token": "c",
             "available_methods": ["totp"]})),
@@ -1901,7 +1914,11 @@ async fn a_sign_in_sends_nothing_of_the_previous_session() {
     type Start = fn(&AxiamClient) -> SignIn;
     let cases: [(&str, Start); 9] = [
         (LOGIN, |client| {
-            signing_in!(client, c, c.login("u@example.com", "pw"))
+            signing_in!(
+                client,
+                c,
+                c.login("u@example.com", &Uuid::new_v4().to_string())
+            )
         }),
         ("/api/v1/auth/mfa/setup/confirm", |client| {
             signing_in!(client, c, c.mfa_setup_confirm(&secret("s"), "123456"))
@@ -2029,7 +2046,7 @@ async fn opaque_login_is_bare_and_surfaces_the_mfa_setup_branch() {
     request
         .reply(Reply::new(403).body(json!({"mfa_setup_required": true, "setup_token": "setup-1"})));
     let result = task.await.expect("join").expect("the pending setup");
-    assert!(result.mfa_setup_required, "{result:?}");
+    assert!(result.mfa_setup_required, "the setup is pending");
 }
 
 #[tokio::test]

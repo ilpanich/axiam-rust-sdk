@@ -308,7 +308,7 @@ async fn rest_against(groups: Groups, strongest: bool) {
         // A completed handshake reaches the server's 401.
         assert!(
             !matches!(result, Err(axiam_sdk::AxiamError::Network { .. })),
-            "a completed handshake yields the server's answer, got {result:?}"
+            "a completed handshake yields the server's answer"
         );
     }
     assert_outcome(

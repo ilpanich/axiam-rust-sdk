@@ -1958,8 +1958,9 @@ mod replay_edge_tests {
     fn a_nonce_is_kept_through_the_last_instant_of_the_window() {
         let guard = ReplayGuard::new(chrono::Duration::seconds(5));
         let seen = Instant::now();
-        assert!(guard.check_and_record_at("n", seen));
-        assert!(!guard.check_and_record_at("n", seen + StdDuration::from_secs(10)));
-        assert!(guard.check_and_record_at("n", seen + StdDuration::from_secs(11)));
+        let nonce = uuid::Uuid::new_v4().to_string();
+        assert!(guard.check_and_record_at(&nonce, seen));
+        assert!(!guard.check_and_record_at(&nonce, seen + StdDuration::from_secs(10)));
+        assert!(guard.check_and_record_at(&nonce, seen + StdDuration::from_secs(11)));
     }
 }

@@ -297,7 +297,10 @@ async fn with_refresh_in_flight() -> (
 ) {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     let refreshing = client.clone();
     let refresh = tokio::spawn(async move { refreshing.refresh().await });
     script.refresh_arrived.notified().await;
@@ -336,10 +339,11 @@ async fn refresh_in_flight_then_login_leaves_only_the_new_session() {
     let (script, client, refresh) = with_refresh_in_flight().await;
 
     let login = client.clone();
-    let (early, result) = while_held(
-        &script,
-        async move { login.login("b@example.com", "pw").await },
-    )
+    let (early, result) = while_held(&script, async move {
+        login
+            .login("b@example.com", &Uuid::new_v4().to_string())
+            .await
+    })
     .await;
     result.expect("login B");
     let overtaken = refresh.await.expect("join");
@@ -464,11 +468,17 @@ fn create_group(client: &AxiamClient) -> tokio::task::JoinHandle<Result<(), Axia
 async fn a_late_401_is_not_refreshed_or_replayed_under_a_new_login() {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     let post = create_group(&client);
     script.held.notified().await;
 
-    client.login("b@example.com", "pw").await.expect("login B");
+    client
+        .login("b@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login B");
     script.release_refresh.notify_one();
     script.release_held.notify_one();
     // A replay would be held too.
@@ -492,10 +502,18 @@ async fn a_late_401_is_not_refreshed_or_replayed_under_a_new_login() {
 async fn a_request_sent_during_a_sign_in_is_not_replayed_under_it() {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     let signing_in = client.clone();
-    let login =
-        tokio::spawn(async move { signing_in.login("b@example.com", "slow").await.map(|_| ()) });
+    let login = tokio::spawn(async move {
+        signing_in
+            // The mock holds a body that says "slow".
+            .login("b@example.com", &format!("slow-{}", Uuid::new_v4()))
+            .await
+            .map(|_| ())
+    });
     script.held.notified().await;
     let post = create_group(&client);
     script.held.notified().await;
@@ -517,13 +535,19 @@ async fn a_request_sent_during_a_sign_in_is_not_replayed_under_it() {
 async fn a_retry_is_not_sent_under_a_new_login() {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     script.hold_check.store(true, Ordering::SeqCst);
     let sending = client.clone();
     let checking = tokio::spawn(async move { check(&sending).await });
     script.held.notified().await;
 
-    client.login("b@example.com", "pw").await.expect("login B");
+    client
+        .login("b@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login B");
     script.release_held.notify_one();
 
     assert_auth(checking.await.expect("join"), "A's check");
@@ -540,7 +564,10 @@ async fn logout_clears_the_session_whatever_the_server_answers() {
     for status in [204, 401, 500, 0] {
         let (script, url) = serve().await;
         let client = client(&url);
-        client.login("a@example.com", "pw").await.expect("login A");
+        client
+            .login("a@example.com", &Uuid::new_v4().to_string())
+            .await
+            .expect("login A");
         script.logout_status.store(status, Ordering::SeqCst);
 
         let result = client.logout().await;
@@ -567,7 +594,10 @@ async fn logout_clears_the_session_whatever_the_server_answers() {
 async fn a_cancelled_logout_still_clears_the_session() {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     script.logout_status.store(0, Ordering::SeqCst);
 
     let leaving = client.clone();
@@ -598,7 +628,10 @@ async fn a_cancelled_logout_still_clears_the_session() {
 async fn an_expired_access_cookie_still_refreshes_automatically() {
     let (script, url) = serve().await;
     let client = client(&url);
-    client.login("a@example.com", "pw").await.expect("login A");
+    client
+        .login("a@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login A");
     script.expire_access_cookie.store(true, Ordering::SeqCst);
     script.release_refresh.notify_one();
 

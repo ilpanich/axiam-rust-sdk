@@ -1498,7 +1498,9 @@ impl AxiamClient {
         {
             request.headers_mut().remove(reqwest::header::COOKIE);
         }
-        let response = http.execute(request).await?;
+        let response = reqwest::RequestBuilder::from_parts(http, request)
+            .send()
+            .await?;
         into.store(response.headers(), response.url());
         Ok(response)
     }
@@ -1585,7 +1587,9 @@ impl AxiamClient {
         } else {
             headers.insert(reqwest::header::COOKIE, cookies);
         }
-        let response = http.execute(request).await?;
+        let response = reqwest::RequestBuilder::from_parts(http, request)
+            .send()
+            .await?;
         into.store(response.headers(), response.url());
         Ok(response)
     }

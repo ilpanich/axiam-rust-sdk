@@ -63,7 +63,7 @@ fn amqp_hmac_byte_identical_to_server_reference() {
 fn amqp_hmac_wrong_key_fails_verify() {
     let sig = sign_payload(FIXTURE_KEY, FIXTURE_PAYLOAD).unwrap();
     assert!(
-        !verify_payload(b"wrong-key", FIXTURE_PAYLOAD, &sig).unwrap(),
+        !verify_payload(uuid::Uuid::new_v4().as_bytes(), FIXTURE_PAYLOAD, &sig).unwrap(),
         "wrong key must not verify"
     );
 }

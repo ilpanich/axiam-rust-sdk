@@ -563,9 +563,10 @@ mod tests {
     /// "signed" with it proves nothing and is refused.
     #[test]
     fn an_empty_secret_accepts_nothing() {
-        let header = format!("t={TS},v1={}", server_signature("", TS, BODY));
+        let empty = String::new();
+        let header = format!("t={TS},v1={}", server_signature(&empty, TS, BODY));
         let outcome = verify_webhook(
-            &Sensitive::new(String::new()),
+            &Sensitive::new(empty),
             &header,
             BODY,
             &WebhookVerifyOptions::new().now(TS),

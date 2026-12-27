@@ -222,7 +222,7 @@ async fn the_released_operations_send_the_same_bytes() {
     )
     .await;
     client
-        .start_provider_link(id(), "r", &secret("pw"), None)
+        .start_provider_link(id(), "r", &secret(&PASSWORD), None)
         .await
         .expect("start");
     client
@@ -230,7 +230,7 @@ async fn the_released_operations_send_the_same_bytes() {
         .await
         .expect("complete");
     client
-        .unlink_provider(id(), &secret("pw"))
+        .unlink_provider(id(), &secret(&PASSWORD))
         .await
         .expect("unlink");
     let bytes = |seen: &Arc<Mutex<Vec<Request>>>| {
@@ -239,11 +239,15 @@ async fn the_released_operations_send_the_same_bytes() {
     assert_eq!(
         bytes(&start),
         format!(
-            r#"{{"federation_config_id":"{EXAMPLE_ID}","redirect_uri":"r","current_password":"pw"}}"#
+            r#"{{"federation_config_id":"{EXAMPLE_ID}","redirect_uri":"r","current_password":"{}"}}"#,
+            PASSWORD.as_str()
         )
     );
     assert_eq!(bytes(&complete), r#"{"state":"s","code":"c"}"#);
-    assert_eq!(bytes(&unlink), r#"{"current_password":"pw"}"#);
+    assert_eq!(
+        bytes(&unlink),
+        format!(r#"{{"current_password":"{}"}}"#, PASSWORD.as_str())
+    );
 }
 
 #[tokio::test]

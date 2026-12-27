@@ -70,7 +70,10 @@ async fn signed_in() -> (MockServer, AxiamClient, Session) {
     )
     .await;
     let client = slug_client(&server.uri());
-    client.login("u@example.com", "pw").await.expect("login");
+    client
+        .login("u@example.com", &Uuid::new_v4().to_string())
+        .await
+        .expect("login");
     (server, client, session)
 }
 
@@ -113,7 +116,7 @@ async fn sent_once(route: &str, run: impl AsyncFn(&AxiamClient) -> Result<(), Ax
 }
 
 fn password() -> Sensitive<String> {
-    Sensitive::new("wrong".to_string())
+    Sensitive::new(Uuid::new_v4().to_string())
 }
 
 #[tokio::test]
@@ -152,7 +155,7 @@ async fn a_federation_authorize_with_a_password_is_sent_once() {
         let body = OidcAuthorizeRequest {
             config_id: Uuid::new_v4(),
             current_password: Some(password()),
-            nonce: "n".into(),
+            nonce: Uuid::new_v4().to_string(),
             redirect_uri: "https://app.example.test/cb".into(),
             state: None,
         };
@@ -167,7 +170,7 @@ async fn a_federation_callback_with_its_state_is_sent_once() {
         let body = OidcCallbackRequest {
             code: "c".into(),
             config_id: Uuid::new_v4(),
-            nonce: "n".into(),
+            nonce: Uuid::new_v4().to_string(),
             redirect_uri: "https://app.example.test/cb".into(),
             state: "s".into(),
         };
@@ -330,7 +333,7 @@ async fn a_sign_in_is_not_sent_again_by_a_redirect() {
         mount(&server, "POST", "/api/v1/auth/login", moved(status)).await;
         let client = slug_client(&server.uri());
         client
-            .login("u@example.com", "pw")
+            .login("u@example.com", &Uuid::new_v4().to_string())
             .await
             .expect_err("a redirect is not followed");
         assert_eq!(count(&server, "/elsewhere").await, 0, "{status}");
@@ -363,7 +366,10 @@ async fn a_write_and_a_refresh_are_not_redirected() {
         mount(&server, "POST", "/api/v1/groups", moved(status)).await;
         mount(&server, "POST", "/api/v1/auth/refresh", moved(status)).await;
         let client = slug_client(&server.uri());
-        client.login("u@example.com", "pw").await.expect("login");
+        client
+            .login("u@example.com", &Uuid::new_v4().to_string())
+            .await
+            .expect("login");
         let body = CreateGroupRequest {
             name: "g".into(),
             description: "d".into(),
@@ -406,7 +412,11 @@ async fn a_challenge_of_an_older_sign_in_is_not_stored() {
     let client = slug_client(&server.url);
     let older = tokio::spawn({
         let client = client.clone();
-        async move { client.login("a@example.com", "pw").await }
+        async move {
+            client
+                .login("a@example.com", &Uuid::new_v4().to_string())
+                .await
+        }
     });
     let held = server.next(matrix_support::LOGIN).await;
     matrix_support::login(&mut server, &client, &Session::new("b")).await;

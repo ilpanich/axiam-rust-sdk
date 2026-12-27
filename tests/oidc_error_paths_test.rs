@@ -32,6 +32,13 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 /// `AxiamError::Network { source: Some(..) }` arms.
 const DEAD_ENDPOINT_HOST: &str = "http://127.0.0.1:1";
 
+/// The request's nonce, made per run: the ID token must carry the same one.
+fn request_nonce() -> &'static str {
+    static VALUE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+    &VALUE
+}
+
 fn configuration_for(base_url: &str) -> OidcConfiguration {
     serde_json::from_value(oidc_support::discovery_document(base_url))
         .expect("valid discovery document")
@@ -54,7 +61,7 @@ fn exchange_params(configuration: OidcConfiguration) -> OidcExchangeParams {
         code: "the-code".into(),
         code_verifier: Sensitive::new("verifier".into()),
         redirect_uri: oidc_support::REDIRECT_URI.into(),
-        nonce: "test-nonce".into(),
+        nonce: request_nonce().into(),
         tenant_id: None,
         configuration: Some(configuration),
     }
@@ -462,7 +469,7 @@ async fn a_pre_fetched_configuration_skips_discovery_for_every_operation() {
         })
         .mount(&mock_server)
         .await;
-    let tokens = oidc_support::mount_exchange_keys(&mock_server, "test-nonce").await;
+    let tokens = oidc_support::mount_exchange_keys(&mock_server, request_nonce()).await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
         .respond_with(move |_req: &Request| {

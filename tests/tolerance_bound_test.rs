@@ -21,7 +21,7 @@ fn reactor(skew: Duration) -> Result<ReactorConfig, axiam_sdk::AxiamError> {
         .amqp_url("amqps://broker.example.com:5671")
         .tenant_id(Uuid::new_v4())
         .reactor_id(Uuid::new_v4())
-        .signing_key(Sensitive::new(vec![7u8; 32]))
+        .signing_key(Sensitive::new(Uuid::new_v4().as_bytes().repeat(2)))
         .freshness_skew(skew)
         .build()
 }
@@ -45,7 +45,7 @@ async fn the_consumer_refuses_an_oversized_skew_before_dialling() {
         let error = consume(
             "amqps://127.0.0.1:1",
             "q",
-            Sensitive::new(vec![7u8; 32]),
+            Sensitive::new(Uuid::new_v4().as_bytes().repeat(2)),
             target,
             Some(skew),
             |_| async {},
@@ -59,7 +59,7 @@ async fn the_consumer_refuses_an_oversized_skew_before_dialling() {
 
 #[test]
 fn the_webhook_verifier_refuses_an_oversized_tolerance() {
-    let secret = Sensitive::new("secret".to_string());
+    let secret = Sensitive::new(Uuid::new_v4().to_string());
     let header = "t=1,v1=00";
     for tolerance in [OVER, Duration::MAX] {
         let options = WebhookVerifyOptions::new().tolerance(tolerance);

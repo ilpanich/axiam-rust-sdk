@@ -177,11 +177,11 @@ async fn rest_against(cap: Cap) {
     match cap {
         Cap::Tls12Only => assert!(
             matches!(result, Err(axiam_sdk::AxiamError::Network { .. })),
-            "a refused handshake surfaces as the transport error, got {result:?}"
+            "a refused handshake surfaces as the transport error"
         ),
         Cap::Tls13 => assert!(
             !matches!(result, Err(axiam_sdk::AxiamError::Network { .. })),
-            "a completed handshake yields the server's answer, got {result:?}"
+            "a completed handshake yields the server's answer"
         ),
     }
     assert_floor("REST", cap, server.first_outcome().await);

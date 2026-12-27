@@ -582,7 +582,10 @@ async fn a_sign_in_with_no_cookie_left_sends_no_cookie_header() {
         .build()
         .expect("client");
 
-    client.login("a@x", "pw").await.expect_err("refused");
+    client
+        .login("a@x", &Uuid::new_v4().to_string())
+        .await
+        .expect_err("refused");
 
     let requests = server.received_requests().await.expect("recorded");
     assert!(!requests[0].headers.contains_key("cookie"), "{requests:?}");

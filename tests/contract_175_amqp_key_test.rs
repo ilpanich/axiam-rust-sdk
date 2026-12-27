@@ -8,14 +8,19 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use uuid::Uuid;
 
+/// The empty key this file is about.
+fn empty_key() -> Vec<u8> {
+    Vec::new()
+}
+
 #[test]
 fn verifying_with_an_empty_key_fails() {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(b"").unwrap();
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&empty_key()).unwrap();
     mac.update(b"{}");
     let forged = hex::encode(mac.finalize().into_bytes());
-    let error = verify_payload(b"", b"{}", &forged).unwrap_err();
+    let error = verify_payload(&empty_key(), b"{}", &forged).unwrap_err();
     assert!(error.to_string().contains("signing_key"), "{error}");
-    assert!(sign_payload(b"", b"{}").is_err());
+    assert!(sign_payload(&empty_key(), b"{}").is_err());
 }
 
 #[tokio::test]
@@ -24,7 +29,7 @@ async fn a_consumer_with_an_empty_key_is_refused_before_connecting() {
     let error = consume(
         "amqps://127.0.0.1:1/%2f?connection_timeout=2000",
         "queue",
-        Sensitive::new(Vec::new()),
+        Sensitive::new(empty_key()),
         ConsumerTarget {
             tenant_id: &Uuid::new_v4().to_string(),
             event_type: EventType::AuthzRequest,
@@ -44,7 +49,7 @@ fn a_reactor_with_an_empty_key_is_refused_when_built() {
         .amqp_url("amqps://broker.example.com/%2f")
         .tenant_id(Uuid::new_v4())
         .reactor_id(Uuid::new_v4())
-        .signing_key(Sensitive::new(Vec::new()))
+        .signing_key(Sensitive::new(empty_key()))
         .build()
         .unwrap_err();
     assert!(error.to_string().contains("empty"), "{error}");
@@ -57,7 +62,7 @@ fn the_reactor_primitives_refuse_an_empty_key() {
     let body = serde_json::json!({});
     let skew = chrono::Duration::seconds(300);
     assert_eq!(
-        verify_event(&body, b"", chrono::Utc::now(), skew),
+        verify_event(&body, &empty_key(), chrono::Utc::now(), skew),
         Err(EventRejection::EmptySigningKey)
     );
 }
