@@ -57,8 +57,9 @@
 //! new event. The SDK ships no store. Key on the webhook plus
 //! [`WebhookEvent::delivery_id`], which is set only for a result verified with
 //! `v2`; keep it at least as long as the webhook retries and never less than 24
-//! hours; mark it done after the work succeeded; never key on the signature,
-//! `t` or the body. With a `v1` result there is no safe key.
+//! hours; mark it done after the work succeeded; answer a done key with `2xx`
+//! and one still in progress with `503`; never key on the signature, `t` or the
+//! body. With a `v1` result there is no safe key.
 //!
 //! # Example
 //!
@@ -351,22 +352,12 @@ pub fn verify_webhook<'a>(
     let mut v1_values: Vec<&str> = Vec::new();
     let mut v2_values: Vec<&str> = Vec::new();
 
-    for pair in signature_header.split(',') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, value) = match pair.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim()),
-            // A bare token with no `=` is not a `key=value` pair. Reject
-            // rather than silently ignore: a header we cannot fully parse is
-            // not a header we can claim to have checked.
-            None => {
-                return Err(WebhookVerifyError::MalformedHeader {
-                    reason: "expected comma-separated key=value pairs",
-                });
-            }
-        };
+    for element in signature_header.split(',') {
+        // An element without `=` is a key with an empty value; only spaces and
+        // tabs are removed around a key and a value.
+        let (key, value) = element.split_once('=').unwrap_or((element, ""));
+        let blanks: &[char] = &[' ', '\t'];
+        let (key, value) = (key.trim_matches(blanks), value.trim_matches(blanks));
         match key {
             "t" => {
                 if raw_t.is_some() {
@@ -722,10 +713,11 @@ mod tests {
             verify_webhook(&secret(), "   ", BODY, &opts),
             Err(WebhookVerifyError::InvalidTimestamp)
         );
-        assert!(matches!(
+        // An unknown key with an empty value is ignored: what is missing is `t`.
+        assert_eq!(
             verify_webhook(&secret(), "garbage-without-equals", BODY, &opts),
-            Err(WebhookVerifyError::MalformedHeader { .. })
-        ));
+            Err(WebhookVerifyError::InvalidTimestamp)
+        );
         assert!(matches!(
             verify_webhook(&secret(), &format!("t={TS},t={TS}"), BODY, &opts),
             Err(WebhookVerifyError::MalformedHeader { .. })

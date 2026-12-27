@@ -80,7 +80,7 @@ fn named(name: &str) -> Vector {
 #[test]
 fn every_vector_is_decided_as_stated_and_returns_only_signed_values() {
     let all = vectors();
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 40);
     for v in &all {
         let outcome = v.verify();
         assert_eq!(outcome.is_ok(), v.accept, "{}: {outcome:?}", v.name);

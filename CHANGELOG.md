@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the webhook signature header is read as the contract says (CONTRACT §13.3, contract 1.75)
+
+- An element without `=` is a key with an empty value and no longer refuses the header; only spaces
+  and tabs are removed around keys and values. The 40 shared vectors pass.
+- The README deduplication example answers `503` for a delivery still in progress.
+
 ### Changed: only a confirmed logout is success (CONTRACT §9 rule 9, contract 1.75)
 
 - **Upgrade note:** `logout()` now returns an error when the refresh it needs is refused with `401`

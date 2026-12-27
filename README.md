@@ -1630,15 +1630,26 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
         Ok(event) => {
             // Set only when v2 was verified: deduplicate on (this webhook, delivery id).
             let key = event.delivery_id.map(|id| format!("orders-webhook:{id}"));
-            if key.as_deref().is_some_and(already_done) {
-                return HttpResponse::Ok().finish(); // at-least-once retry
+            if let Some(key) = &key {
+                // Atomic set-if-absent with a short lease.
+                if !try_claim(key, Duration::from_secs(30)).await {
+                    // Done: 2xx, without doing the work again. In progress: 503.
+                    return if is_done(key).await {
+                        HttpResponse::Ok().finish()
+                    } else {
+                        HttpResponse::ServiceUnavailable().finish()
+                    };
+                }
             }
             let payload: serde_json::Value = serde_json::from_slice(event.body).unwrap();
             if handle(payload).await.is_err() {
+                if let Some(key) = &key {
+                    release(key).await; // the retry must be able to claim it
+                }
                 return HttpResponse::InternalServerError().finish(); // let it retry
             }
-            if let Some(key) = key {
-                mark_done(key, Duration::from_secs(24 * 3600)); // only after the work succeeded
+            if let Some(key) = &key {
+                mark_done(key, Duration::from_secs(24 * 3600)).await; // only after the work succeeded
             }
             HttpResponse::Ok().finish()
         }
@@ -1656,12 +1667,13 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 > parse.
 
 > **Deduplication.** The SDK ships no store. The key is the webhook plus `delivery_id`, only from a result
-> verified with `v2`. Claim it atomically with a short lease (set-if-absent, for example Redis `SET NX PX`), do
-> the work, then extend the key to at least 24 hours and at least as long as the webhook retries; release it on
-> failure. Checking first and marking afterwards lets two concurrent copies both do the work. A copy refused while
-> the first is running is answered with a non-2xx status, so that the sender retries it if the first fails. Never
-> key on the signature, `t` or the body. With a `v1` result there is no safe key. Give each webhook its own
-> secret.
+> verified with `v2`. A key that is **done** is answered `2xx` without doing the work again. One that is
+> **in progress** is answered `503`, so that the sender tries again. A **new** one is claimed atomically with a
+> short lease (set-if-absent, for example Redis `SET NX PX`), then the work is done, then the key is marked done
+> and kept at least as long as the webhook retries and never under 24 hours; release it on failure. The server
+> retries at most `retry_policy.max_retries` times (5 by default, possibly 0), so the lease must be shorter than
+> the retry time that remains. Never key on the signature, `t` or the body. With a `v1` result there is no safe
+> key. Give each webhook its own secret.
 >
 > **Event type after `v1`.** `event_type` is then the string member `event` of the signed body, and AXIAM's user
 > events have no such member, so expect none. Do not read the `X-Axiam-Event` header in its place: `v1` does not
