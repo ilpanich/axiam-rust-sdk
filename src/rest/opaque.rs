@@ -186,6 +186,16 @@ pub struct OpaqueEnrollment {
     pub registration_record: String,
 }
 
+/// The type the management requests carry, for `CreateUserRequest::opaque`.
+impl From<OpaqueEnrollment> for crate::management::models::OpaqueEnrollment {
+    fn from(enrollment: OpaqueEnrollment) -> Self {
+        Self {
+            opaque_session: enrollment.opaque_session,
+            registration_record: enrollment.registration_record,
+        }
+    }
+}
+
 impl AxiamClient {
     /// `POST /api/v1/auth/opaque/login/start` + `/finish` — OPAQUE login
     /// (CONTRACT.md §23).
@@ -520,5 +530,19 @@ impl AxiamClient {
             tenant_slug,
             org_slug,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_enrolment_converts_to_the_type_the_management_requests_carry() {
+        let model: crate::management::models::OpaqueEnrollment = super::OpaqueEnrollment {
+            opaque_session: "session".to_owned(),
+            registration_record: "0a1b".to_owned(),
+        }
+        .into();
+        assert_eq!(model.opaque_session, "session");
+        assert_eq!(model.registration_record, "0a1b");
     }
 }

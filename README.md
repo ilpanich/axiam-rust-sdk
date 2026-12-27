@@ -2176,6 +2176,12 @@ let enrollment = client.opaque_enrollment("new password").await?;
 // send `enrollment` as the request's `opaque` field
 ```
 
+The typed management API takes its own type for the same two values, so convert it:
+
+```rust,ignore
+request.opaque = Some(enrollment.into()); // CreateUserRequest
+```
+
 One argument, where the SRP verifier this replaces took four. There is no
 `identity`, no group and no KDF: the server names the ciphersuite and the costs
 in its `register/start` response, and the record binds to a credential

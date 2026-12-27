@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `From<OpaqueEnrollment>` for `management::models::OpaqueEnrollment`, the type
+  `CreateUserRequest::opaque` takes: `request.opaque = Some(enrollment.into())`.
+
 ### Fixed: an empty tenant scope is refused, not dropped (CONTRACT §5.2.3 rule 1)
 
 - A role manifest no longer carries an empty `tenant_scope` the server holds as an absent one, which
