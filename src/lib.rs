@@ -80,7 +80,7 @@ mod retry;
 // CONTRACT.md §17 client-side decision memo. Internal — §17.2 makes only the
 // TTL public surface. Off by default; see the module docs for the staleness
 // bound a caller accepts by enabling it.
-/// The per-client cookie store, and the one place a browser build differs.
+// The per-client cookie store, and the one place a browser build differs.
 #[cfg(feature = "rest")]
 pub mod cookies;
 #[cfg(feature = "rest")]
