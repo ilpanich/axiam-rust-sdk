@@ -1352,7 +1352,6 @@ impl AxiamClient {
 
     /// Everything the client holds beside the tokens, replaced along with them.
     fn forget_around(&self, jar: CookieJar) -> CookieJar {
-        jar.carry_binding(&self.cookies(), &self.inner.base_url);
         let previous = std::mem::replace(
             &mut *self
                 .inner
@@ -1412,6 +1411,11 @@ impl AxiamClient {
         state.exp = Some(session.exp);
         state.tenant_id = session.tenant_id;
         let csrf = sign_in.jar.csrf_token(&self.inner.base_url);
+        // A sign-in keeps the binding cookie of one still to be completed; a
+        // logout or a close drops it (§9 rule 9).
+        sign_in
+            .jar
+            .carry_binding(&self.cookies(), &self.inner.base_url);
         self.forget_around(sign_in.jar);
         if let Some(csrf) = csrf {
             self.set_csrf_token(csrf);

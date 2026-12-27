@@ -1068,11 +1068,11 @@ async fn row_17_logout_refreshes_once_then_logs_out() {
 }
 
 #[tokio::test]
-async fn row_17_a_refused_refresh_means_the_session_is_already_over() {
+async fn row_17_a_refused_refresh_is_a_failure_and_no_logout_is_sent() {
     let (mut server, client, _a) = signed_in_with_an_expired_access_cookie().await;
     let leaving = logout(&client);
     server.next(REFRESH).await.reply(Reply::new(401));
-    leaving.await.expect("join").expect("logout succeeds");
+    assert_auth(leaving.await.expect("join"), "the refused refresh");
     assert_eq!(server.count(LOGOUT), 0);
     assert_signed_out(&mut server, &client).await;
 }
@@ -1106,21 +1106,17 @@ async fn row_17_a_logout_answered_401_is_refreshed_once() {
 }
 
 #[tokio::test]
-async fn row_17_logout_waits_for_a_refused_refresh_in_flight() {
-    let mut server = Server::start().await;
-    let client = slug_client(&server.url);
-    login(&mut server, &client, &Session::new("a")).await;
+async fn row_17_only_a_204_is_success() {
+    for status in [200, 202] {
+        let mut server = Server::start().await;
+        let client = slug_client(&server.url);
+        login(&mut server, &client, &Session::new("a")).await;
 
-    let rotating = refresh(&client);
-    let held = server.next(REFRESH).await;
-    let leaving = logout(&client);
-    settle().await;
-    held.reply(Reply::new(401));
-
-    leaving.await.expect("join").expect("the session is over");
-    assert_auth(rotating.await.expect("join"), "the refresh");
-    assert_eq!(server.count(REFRESH), 1);
-    assert_eq!(server.count(LOGOUT), 0);
+        let leaving = logout(&client);
+        server.next(LOGOUT).await.reply(Reply::new(status));
+        assert!(leaving.await.expect("join").is_err(), "{status}");
+        assert_signed_out(&mut server, &client).await;
+    }
 }
 
 /// A refresh on the wire when `logout` runs, answered with `failure`: the
@@ -1152,7 +1148,7 @@ async fn logout_after_a_failed_refresh_in_flight(
 
 #[tokio::test]
 async fn row_17_logout_is_tried_after_a_refresh_in_flight_fails() {
-    for failure in [Reply::new(500), Reply::hanging_up()] {
+    for failure in [Reply::new(401), Reply::new(500), Reply::hanging_up()] {
         logout_after_a_failed_refresh_in_flight(failure, 204)
             .await
             .expect("the server ended the session");
@@ -1166,6 +1162,8 @@ async fn row_17_a_refused_logout_after_a_failed_refresh_reports_the_refresh() {
         matches!(outcome, Err(AxiamError::Network { .. })),
         "{outcome:?}"
     );
+    let outcome = logout_after_a_failed_refresh_in_flight(Reply::new(401), 401).await;
+    assert_auth(outcome, "the refused refresh");
 }
 
 /// A refresh answered `200` that leaves no usable access cookie is no refusal:
@@ -1818,6 +1816,55 @@ async fn a_sign_ins_browser_binding_cookie_reaches_its_completion() {
             .split("; ")
             .any(|c| c == "axiam_fed_bind=bound"),
         "the binding cookie was not sent"
+    );
+    request.reply(Reply::new(401));
+    assert_auth(done.await.expect("join"), "sso_complete");
+}
+
+/// §9 rule 9: a logout clears every cookie, the federation binding cookie too.
+#[tokio::test]
+async fn a_logout_drops_the_binding_cookie() {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+
+    let starting = client.clone();
+    let start = tokio::spawn(async move {
+        starting
+            .sso_start(SsoStartParams {
+                federation_config_id: Uuid::new_v4().to_string(),
+                redirect_uri: "https://app.example.com/cb".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    server
+        .next("/api/v1/auth/federation/oidc/start")
+        .await
+        .reply(
+            Reply::new(200)
+                .cookies(vec!["axiam_fed_bind=bound; Path=/; HttpOnly".into()])
+                .body(json!({"authorize_url": "https://idp.example.com/a", "state": "s", "expires_in_secs": 600})),
+        );
+    start.await.expect("join").expect("sso_start");
+    login(&mut server, &client, &Session::new("a")).await;
+    let leaving = logout(&client);
+    server.next(LOGOUT).await.reply(Reply::new(204));
+    leaving.await.expect("join").expect("logout");
+
+    let completing = client.clone();
+    let done = tokio::spawn(async move {
+        completing
+            .sso_complete(SsoCompleteParams {
+                state: "s".into(),
+                code: "c".into(),
+            })
+            .await
+    });
+    let request = server.next("/api/v1/auth/federation/oidc/callback").await;
+    assert!(
+        !request.cookie.contains("axiam_fed_bind="),
+        "the binding cookie outlived the logout: {}",
+        request.cookie
     );
     request.reply(Reply::new(401));
     assert_auth(done.await.expect("join"), "sso_complete");

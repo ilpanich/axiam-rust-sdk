@@ -742,7 +742,7 @@ impl AxiamClient {
             request = request.maybe_csrf_header(self);
         }
         let sent = AxiamClient::send_on(jar, request).await;
-        gate.wire_ended(matches!(&sent, Ok(answer) if answer.status().as_u16() == 401));
+        gate.wire_ended();
         let response = sent.map_err(|e| AxiamError::Network {
             message: format!("refresh request failed: {e}"),
             source: Some(Box::new(e)),
@@ -788,12 +788,13 @@ impl AxiamClient {
     /// [`AxiamError::Auth`] without a request (§9 rule 9). A refresh already on
     /// the wire is waited for, so that the sign-out presents what it rotated.
     /// With the access token expired, or the sign-out answered `401`, the
-    /// session is refreshed once, for the sign-out alone; a refresh the server
-    /// answers `401` means the session is already over, and that is success.
-    /// When a refresh that was already on the wire fails otherwise, the
-    /// sign-out is still tried once with the access token held. Any other
-    /// refusal, a timeout or a transport failure is returned: the server may
-    /// then still hold the session. A caller that stops waiting (a timeout,
+    /// session is refreshed once, for the sign-out alone. When a refresh that
+    /// was already on the wire fails, a `401` included, the sign-out is still
+    /// tried once with the access token held. Only a `204` of the sign-out is
+    /// success. Any refusal (a `401` of the sign-out's own refresh too, which
+    /// does not prove that the session is over), a timeout or a transport
+    /// failure is returned: the server may then still hold the session, so do
+    /// not tell the person that they are signed out. A caller that stops waiting (a timeout,
     /// a dropped future) does not stop the sign-out.
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
@@ -845,14 +846,11 @@ impl AxiamClient {
         let _wire = ending.gate.wire.lock().await;
         let mut refreshed = ending.gate.wires() > ending.wires;
         if refreshed {
-            if ending.gate.refused() {
-                return Ok(());
-            }
-            // It failed otherwise: the server may still hold the session, so
-            // the sign-out is tried once with the access token held.
+            // It failed: the server may still hold the session, so the
+            // sign-out is tried once with the access token held.
             if let Some(failure) = ending.gate.failure_since(ending.seen) {
                 return match self.send_logout(&ending).await {
-                    Ok(response) if response.status().is_success() => Ok(()),
+                    Ok(response) if response.status().as_u16() == 204 => Ok(()),
                     _ => Err(failure),
                 };
             }
@@ -862,9 +860,7 @@ impl AxiamClient {
             && let Some(ids) = ending.ids
         {
             refreshed = true;
-            if let Err(failure) = self.refresh_wire(&ending.jar, ids, &ending.gate).await {
-                return session_over_if_refused(&ending.gate, failure);
-            }
+            self.refresh_wire(&ending.jar, ids, &ending.gate).await?;
         }
 
         let mut response = self.send_logout(&ending).await?;
@@ -873,13 +869,11 @@ impl AxiamClient {
             && ending.jar.refresh_token(&self.url(REFRESH_PATH)).is_some()
             && let Some(ids) = ending.ids
         {
-            if let Err(failure) = self.refresh_wire(&ending.jar, ids, &ending.gate).await {
-                return session_over_if_refused(&ending.gate, failure);
-            }
+            self.refresh_wire(&ending.jar, ids, &ending.gate).await?;
             response = self.send_logout(&ending).await?;
         }
 
-        if !response.status().is_success() {
+        if response.status().as_u16() != 204 {
             return Err(map_error_response(response.status().as_u16(), response).await);
         }
         Ok(())
@@ -1097,11 +1091,6 @@ struct Ending {
     /// Refresh requests that had ended before the logout.
     wires: u64,
     ids: Option<RefreshRequestBody>,
-}
-
-/// A refresh the server answered `401` means it already ended the session.
-fn session_over_if_refused(gate: &SessionGate, failure: AxiamError) -> Result<(), AxiamError> {
-    if gate.refused() { Ok(()) } else { Err(failure) }
 }
 
 /// Map a non-2xx REST response to an [`AxiamError`] per CONTRACT.md §2,

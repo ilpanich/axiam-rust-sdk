@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: only a confirmed logout is success (CONTRACT §9 rule 9, contract 1.75)
+
+- **Upgrade note:** `logout()` now returns an error when the refresh it needs is refused with `401`
+  (before: success), and for any answer of the logout other than `204`. The client is cleared either
+  way. After an error, do not tell the person that they are signed out.
+- A refresh already on the wire that is answered `401` no longer ends the call: the logout is sent
+  once with the access token held.
+- A logout and `close()` no longer keep the federation browser-binding cookie; a new sign-in still
+  does.
+
 ### Added: provider linking, step-up and link offers (CONTRACT §38, contract 1.75)
 
 - `start_provider_link_step_up`, `complete_provider_link_step_up` (`rest::ProviderLinkStepUp`),

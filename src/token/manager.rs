@@ -65,8 +65,6 @@ struct Outcome {
     failure: Option<AxiamError>,
     /// Refresh requests of the REST client that were sent and have ended.
     wires: u64,
-    /// The server answered one of them `401`.
-    refused: bool,
 }
 
 impl TokenState {
@@ -123,22 +121,14 @@ impl SessionGate {
     /// Record the end of a refresh request that was sent. One that was never
     /// sent is not recorded: it says nothing about the session.
     #[cfg_attr(not(feature = "rest"), allow(dead_code))]
-    pub(crate) fn wire_ended(&self, refused: bool) {
-        let mut outcome = self.outcome();
-        outcome.wires += 1;
-        outcome.refused |= refused;
+    pub(crate) fn wire_ended(&self) {
+        self.outcome().wires += 1;
     }
 
     /// How many refresh requests have ended.
     #[cfg_attr(not(feature = "rest"), allow(dead_code))]
     pub(crate) fn wires(&self) -> u64 {
         self.outcome().wires
-    }
-
-    /// Whether the server refused to refresh this session, which ends it.
-    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
-    pub(crate) fn refused(&self) -> bool {
-        self.outcome().refused
     }
 
     /// The failure of a call that settled after the first `seen`, if the last

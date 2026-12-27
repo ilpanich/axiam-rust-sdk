@@ -65,7 +65,8 @@ impl CookieJar {
     }
 
     /// Take over the federation browser-binding cookie of `from`: it belongs
-    /// to a sign-in still to be completed, not to the session being replaced.
+    /// to a sign-in still to be completed, not to the session a new sign-in
+    /// replaces. A logout does not take it over.
     pub(crate) fn carry_binding(&self, from: &CookieJar, base_url: &url::Url) {
         for (name, attributes) in [
             ("__Host-axiam_fed_bind", "; Path=/; Secure"),
