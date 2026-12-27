@@ -74,7 +74,7 @@
 //!   (`inherit: false`). From contract 1.75 one role may be bound to a subject
 //!   on several resources, and a subject holds it at most once per scope; see
 //!   [`RoleBinding`] for how a move, a changed `inherit` and `tenant_scope`
-//!   are handled. That needs an AXIAM server that implements contract 1.75.
+//!   are handled. That needs AXIAM 1.8.0 or later.
 //! * [`ServiceAccountSpec`] — reconciled by name, which the server does not
 //!   keep unique, so an ambiguous name fails `plan`. A `Create` returns the
 //!   one-time `client_secret` on its outcome,
@@ -1237,8 +1237,8 @@ impl<'c> Manifest<'c> {
                         message.push_str("; the assignment remains, and applying again removes it");
                     } else if several && e.is_conflict() {
                         message.push_str(
-                            "; one role on several scopes needs an AXIAM server that implements \
-                             contract 1.75",
+                            "; one role on several scopes needs AXIAM \
+                             1.8.0 or later",
                         );
                     }
                     out.push((action, Outcome::Failed(message)));

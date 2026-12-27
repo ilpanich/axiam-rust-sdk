@@ -1604,7 +1604,7 @@ v2 = HMAC-SHA-512(secret, "axiam-webhook-v2\n<t>\n<X-Axiam-Delivery>\n<X-Axiam-E
 the new and the previous secret until the grace window ends, so a version may occur twice. `verify_webhook`
 compares in constant time and applies a two-sided 300-second freshness window (CONTRACT.md §13).
 
-Pass the `X-Axiam-Delivery` and `X-Axiam-Event` headers. When your AXIAM server is 1.75 or later, switch on
+Pass the `X-Axiam-Delivery` and `X-Axiam-Event` headers. When your server is AXIAM 1.8.0 or later, switch on
 `require_v2`: without it, somebody who captured a delivery can strip the new signature and replay the body for up
 to five minutes under another delivery id.
 
@@ -1621,7 +1621,7 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
         .event_type(header("X-Axiam-Event"))
         .delivery_id(header("X-Axiam-Delivery"))
         .timestamp_header(header("X-Axiam-Timestamp"))
-        .require_v2(true); // server 1.75 or later
+        .require_v2(true); // AXIAM 1.8.0 or later
 
     // `body` is the UNPARSED request body — see the warning below.
     match verify_webhook(&secret, header("X-Axiam-Signature"), &body, &opts) {
@@ -1664,7 +1664,7 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 > **Event type after `v1`.** `event_type` is then the string member `event` of the signed body, and AXIAM's user
 > events have no such member, so expect none. Do not read the `X-Axiam-Event` header in its place: `v1` does not
 > sign it, and somebody who captured a delivery could change it (for example `user.created` to `user.deleted`).
-> Upgrade the server to 1.75 first; then `v2` signs the type.
+> Upgrade the server to AXIAM 1.8.0 first; then `v2` signs the type.
 
 The `tolerance` (default 300 s) and a `now` injection seam for tests are both on
 `WebhookVerifyOptions`.
@@ -2388,7 +2388,7 @@ differ, `plan` fails and you make that assignment with `client.roles().assign_to
 that does not hold the role yet gets no `tenant_scope`, which in an organization's scope reaches
 **every tenant of the organization**.
 
-**This needs an AXIAM server that implements contract 1.75.** An older server answers `409` to
+**This needs AXIAM 1.8.0 or later.** An older server answers `409` to
 a second scope; `apply` stops there with nothing changed, and every further `apply` does the
 same.
 

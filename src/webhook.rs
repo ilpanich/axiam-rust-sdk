@@ -20,8 +20,8 @@
 //! hex-encoded lowercase, keyed with the secret's UTF-8 bytes; `<t>` is
 //! byte-identical to the `t=` field. `v2` covers the delivery id and the event
 //! type; `v1` covers neither. After a secret change the server signs with the
-//! new and the previous secret, so a version may occur twice. A server older
-//! than contract 1.75 sends `v1` only.
+//! new and the previous secret, so a version may occur twice. A server older than
+//! AXIAM 1.8.0 sends `v1` only.
 //!
 //! # `v2` decides when it can be checked (contract 1.75)
 //!
@@ -29,7 +29,7 @@
 //! [`WebhookVerifyOptions::event_type`]. If the signature header has a `v2` and
 //! both were given, only `v2` is checked: a mismatch fails even where a `v1`
 //! matches. Switch on [`WebhookVerifyOptions::require_v2`] once your server is
-//! at 1.75: without it, somebody who captured a delivery can strip the new
+//! AXIAM 1.8.0 or later: without it, somebody who captured a delivery can strip the new
 //! signature and replay the body for up to five minutes under another delivery
 //! id.
 //!
@@ -77,7 +77,7 @@
 //! let opts = WebhookVerifyOptions::new()
 //!     .event_type(event_header)
 //!     .delivery_id(delivery_header)
-//!     .require_v2(true); // server 1.75 or later
+//!     .require_v2(true); // AXIAM 1.8.0 or later
 //!
 //! match verify_webhook(&secret, signature_header, raw_body, &opts) {
 //!     Ok(event) => {
@@ -277,7 +277,7 @@ impl<'a> WebhookVerifyOptions<'a> {
     /// Refuse a delivery that cannot be checked with `v2`: no `v2` in the
     /// header, or [`delivery_id`](Self::delivery_id) or
     /// [`event_type`](Self::event_type) not given (CONTRACT.md §13.3 rule 9).
-    /// Off by default; recommended once the server is at 1.75.
+    /// Off by default; recommended once the server is AXIAM 1.8.0 or later.
     pub fn require_v2(mut self, require: bool) -> Self {
         self.require_v2 = require;
         self

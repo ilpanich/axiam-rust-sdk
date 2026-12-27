@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New: `WebhookVerifyOptions::require_v2` (off by default) refuses a delivery that cannot be checked with `v2`;
   `WebhookSignatureVersion`; `WebhookEvent::signature_version`.
 - **Behaviour changes:** `WebhookEvent::delivery_id` is `None` unless the result was verified with `v2`, so it is
-  `None` for every delivery of a server older than 1.75; do not deduplicate on a `v1` result. After `v1`,
+  `None` for every delivery of a server older than AXIAM 1.8.0; do not deduplicate on a `v1` result. After `v1`,
   `event_type` is the body's `event` member, not the header. `t` must be digits only, and a stale delivery is now
   reported as `Stale` before its signature is checked.
 - Upgrade order: the server, then the SDK, pass the two headers, then switch `require_v2` on.
@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed: a manifest `apply` treats a `404` on an unassign as removed
 
-- A 1.75 server answers `404` when a role is unassigned on a scope the subject does not hold it on. `manifest().apply`
+- AXIAM 1.8.0 or later answers `404` when a role is unassigned on a scope the subject does not hold it on. `manifest().apply`
   counts that as removed (for a `Remove` and for the first half of an `Update`, which then restores nothing) and goes
   on; other errors are reported as before. A direct `roles().unassign_from_*` call still fails with a not-found error.
 - Only AXIAM's own `404` counts: the body must be a JSON object whose `error` is `not_found`. A proxy's or ingress's
@@ -68,7 +68,7 @@ Read these before upgrading; several calls that used to succeed now fail.
   struct literal needs it, or `..Default::default()`.
 - **Management manifests.** `apply` now removes an assignment the manifest does not list, for a
   subject and a role it names together. Run `plan` first and read it (`Change::Remove`). Moving an
-  assignment needs an AXIAM server that implements contract 1.75; an older server refuses the move
+  assignment needs AXIAM 1.8.0 or later; an older server refuses the move
   and the old assignment stays.
 - **SSF receivers need a synchronised clock.** A SET older than the replay window, or more than
   300 seconds ahead, is refused, and a custom `ReplayStore` is asked to remember a `jti` for the

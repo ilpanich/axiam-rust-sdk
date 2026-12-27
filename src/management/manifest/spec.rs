@@ -346,8 +346,8 @@ impl GrantSpec {
 /// An assignment is keyed on `(subject, role, resource)`, a tenant-wide one
 /// (a plain role) being a scope of its own. A subject may bind one role at
 /// several resources, or once plain and once or more scoped; the same subject,
-/// role and resource twice is refused before any request. This needs an AXIAM
-/// server that implements contract 1.75: an older one answers `409` to a
+/// role and resource twice is refused before any request. This needs AXIAM
+/// 1.8.0 or later: an older one answers `409` to a
 /// second scope, and `apply` stops there with nothing changed.
 ///
 /// # The list is complete

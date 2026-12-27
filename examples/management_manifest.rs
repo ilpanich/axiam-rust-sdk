@@ -42,7 +42,7 @@ async fn main() -> Result<(), AxiamError> {
         grant contractor, deny write;
 
         group staff = "Staff", "Everyone on the team";
-        // One role on several scopes (contract 1.75, needs a 1.75 server).
+        // One role on several scopes (contract 1.75, needs AXIAM 1.8.0 or later).
         // For a role named here, this list is complete: `apply` removes an
         // assignment of it to `staff` on any other scope.
         assign role editor, to group staff, at documents;

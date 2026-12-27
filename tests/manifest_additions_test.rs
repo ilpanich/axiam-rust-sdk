@@ -59,7 +59,7 @@ struct State {
     unassign_already_gone: bool,
     /// With a `404`: a body that is not AXIAM's own.
     not_found_body: Option<String>,
-    /// Key assignments on (subject, role) alone, as a server before 1.75 did.
+    /// Key assignments on (subject, role) alone, as a server older than AXIAM 1.8.0 did.
     pre_175: bool,
 }
 
@@ -656,7 +656,7 @@ async fn a_refused_unassign_leaves_both_and_says_so() {
     assert_eq!(m.tenant.state().assignments.len(), 2);
 }
 
-/// A server older than 1.75 refuses the second scope: nothing changes, and the
+/// A server older than AXIAM 1.8.0 refuses the second scope: nothing changes, and the
 /// error says what is needed.
 #[tokio::test]
 async fn an_older_server_refuses_a_move_and_keeps_the_old_assignment() {
@@ -664,7 +664,7 @@ async fn an_older_server_refuses_a_move_and_keeps_the_old_assignment() {
     m.tenant.state().pre_175 = true;
     let report = m.client.manifest().apply(&m.manifest).await.unwrap();
     let failure = format!("{:?}", report.failure());
-    assert!(failure.contains("1.75"), "{failure}");
+    assert!(failure.contains("AXIAM 1.8.0 or later"), "{failure}");
     let state = m.tenant.state();
     assert_eq!(state.assignments.len(), 1);
     assert_eq!(state.assignments[0].resource_id, Some(m.old_site));
