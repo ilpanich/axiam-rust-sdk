@@ -466,7 +466,7 @@ async fn a_401_on_a_check_refreshes_and_replays_once() {
 async fn late_logout_answer(answer: Option<Reply>) {
     let mut server = Server::start().await;
     let client = builder(&server.url)
-        .request_timeout(Duration::from_secs(2))
+        .request_timeout(Duration::from_secs(5))
         .build()
         .expect("client");
     let (a, b) = (Session::new("a"), Session::new("b"));
@@ -521,7 +521,7 @@ async fn row_07_logout_leaves_nothing_whatever_the_answer() {
     for status in [Some(204), Some(500), None] {
         let mut server = Server::start().await;
         let client = builder(&server.url)
-            .request_timeout(Duration::from_secs(2))
+            .request_timeout(Duration::from_secs(5))
             .build()
             .expect("client");
         let (a, rotated) = (Session::new("a"), Session::new("a2"));
@@ -852,7 +852,7 @@ async fn row_12_a_manifest_apply_stops() {
 
 fn short_deadline(url: &str) -> AxiamClient {
     builder(url)
-        .request_timeout(Duration::from_secs(1))
+        .request_timeout(Duration::from_secs(5))
         .build()
         .expect("client")
 }

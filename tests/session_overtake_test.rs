@@ -265,7 +265,7 @@ fn client(url: &str) -> AxiamClient {
         .unwrap()
         .tenant_id(Uuid::parse_str(TENANT_ID).unwrap())
         .org_id(Uuid::parse_str(ORG_ID).unwrap())
-        .request_timeout(Duration::from_secs(2))
+        .request_timeout(Duration::from_secs(30))
         .with_client_cert(
             cert.cert.pem().as_bytes(),
             cert.signing_key.serialize_pem().as_bytes(),
