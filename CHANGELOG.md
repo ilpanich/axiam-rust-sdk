@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the rest of contract 1.75
+
+- `TokenExchangeParams::client_ip`: the end user's address as your backend saw it, sent as
+  `axiam_client_ip` (§15.2 rule 11). It is a statement, not evidence.
+- `client.oauth2_clients().revoke_registration_token` ends an initial access token that was not
+  used (a used one is a conflict), and `RegistrationTokenResponse::revoked_at`.
+- `AccountLockReport::previous_status`. After an unlock, do not assume the account is `Active`.
+- `manages_accounts` on federation configurations and `allowed_client_ids` and `single_use` in the
+  token exchange block; a server up to 1.7.1 does not send them and they read as `false`, `[]`,
+  `false`.
+- **Upgrade note:** code that builds `TokenExchangeParams` or one of the changed models with a
+  struct literal must set the new fields, or end it with `..TokenExchangeParams::new(..)` /
+  `..Default::default()` where the type has it.
+- Vendored `CONTRACT.md`, `openapi.json` and `management-registry.json` are the final 1.75
+  (207 operations).
+
 ### Fixed: X25519 gets the second key share again (CONTRACT §6.2 rule 7)
 
 - The default order is now `X25519MLKEM768`, `SecP256r1MLKEM768`, X25519, `SecP384r1MLKEM1024`,

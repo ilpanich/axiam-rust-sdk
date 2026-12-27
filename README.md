@@ -69,6 +69,10 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
+This SDK conforms to **contract 1.75** (§34.19), which adds to 1.74 the rules the changelog lists: only
+a `204` is a logout, the webhook header rules, `client_ip` on a token exchange,
+`oauth2_clients().revoke_registration_token`, and provider step-up, link offers and managed links.
+
 This SDK conforms to **contract 1.74**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
 §21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36, §37 and §38 (browser link), with §32.7 and
 §33.2 signed (including §6.1 mTLS, the §10.1 minimum
@@ -79,7 +83,7 @@ including the four public "Sign in with X" entry points, on the same host object
 The MUST-level §16 (retry policy) and §18 (deterministic shutdown) are implemented and so
 are not named — a MUST is not something an SDK opts into.
 
-§27 is implemented **in full**, both halves: the 206-operation imperative surface *and*
+§27 is implemented **in full**, both halves: the 207-operation imperative surface *and*
 the §27.6 declarative manifest with its §27.7 `manifest!` form. The contract asks an SDK
 that ships only one half to say which; this one ships both. (The manifest has no kind for
 the four namespaces contract 1.54–1.57 added, by the contract's design; `network` from contract
@@ -1235,6 +1239,9 @@ let exchanged = client
   named. There is deliberately no `Option`: a field that can hold "no answer"
   forces the SDK to have one ready, and any answer it picks is the guess §15.7
   forbids. `TokenExchangeParams::new` takes it alongside the subject token.
+- **`client_ip`** is the end user's address as your backend saw it, sent as `axiam_client_ip`
+  (§15.2 rule 11). It is a statement, not evidence: the server records it and decides nothing
+  from it.
 - **No actor token.** Delegation across a trust boundary is unsupported in v1;
   sending one is `invalid_request`, which the SDK will not work around by
   dropping it and re-sending.
@@ -2208,7 +2215,7 @@ why the ~870 lines of group arithmetic the SRP implementation needed are gone.
 Everything above assumes a populated tenant. `login` signs a user in, `check_access` asks
 about a resource, `verify_webhook` checks a delivery signature — and none of them can
 create the user, declare the resource or register the webhook. `client.management` is the
-part that can: **206 operations across 29 namespaces**, generated from
+part that can: **207 operations across 29 namespaces**, generated from
 `management-registry.json`, which is the whole server API minus what other contract
 sections own and minus organization creation and deletion (§27.0 keeps those out of reach
 of a client library on purpose).
@@ -2305,7 +2312,9 @@ bit-for-bit — so a value reused across several calls needs an explicit `.clone
 tenant is ordinary or its organization's own scope, and is `None` on a row written before
 that scope existed. `MtlsTrustAnchorResponse::trusted_anchors` is `None` when nothing was
 reloaded — which is *not* zero: "the listener trusts no CAs" and "there was no listener to
-ask" are different states, and only one is a problem. `Certificate::bound_service_account_id`
+ask" are different states, and only one is a problem. `restart_required` can be `true` beside
+a number (another listener could not be reloaded), so do not derive one from the other;
+`message` explains. `Certificate::bound_service_account_id`
 is resolved by `certificates().list()` and is `None` on `get`; the SDK does not issue a
 second request to fill it in.
 
@@ -2316,7 +2325,7 @@ the whole `list` — taking down every record on the page over one field of one 
 
 ### Declarative manifests (§27.6, §27.7)
 
-Calling 206 operations one at a time is rarely what an application wants. What it does at
+Calling 207 operations one at a time is rarely what an application wants. What it does at
 start-up, in a migration, or in a test fixture is assert a shape:
 
 ```rust
@@ -2403,8 +2412,9 @@ A role the subject's `roles` do not name is left alone, and a subject with no ro
 nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
 leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
 next `apply` removes. A binding on a resource the same manifest is about to create matches no
-existing assignment. A `404` on an unassign means the assignment is already gone: `apply` counts it
-as removed and goes on, while a direct `roles().unassign_from_*` call still fails.
+existing assignment. AXIAM's own `404` on an unassign (`error` is `not_found`) means the assignment
+is already gone: `apply` counts it as removed and goes on. Any other `404`, a gateway's for example,
+fails the step. A direct `roles().unassign_from_*` call still fails.
 
 A new assignment carries the `tenant_scope` of the ones the subject already holds; where those
 differ, `plan` fails and you make that assignment with `client.roles().assign_to_*`. A subject
@@ -2564,7 +2574,11 @@ rules in each method's documentation.
 use axiam_sdk::Sensitive;
 use axiam_sdk::management::models;
 
-// §30 — moving the connection (url, start_tls, bind_dn, trust_anchors_pem) needs the
+// §30 — the attribute mapped to `user_attribute_map.external_id` binds an account to its
+// directory entry, so it must be one users cannot write on their own entry (keep the
+// defaults, `entryUUID` / `objectGUID`).
+//
+// Moving the connection (url, start_tls, bind_dn, trust_anchors_pem) needs the
 // secret again; the SDK keeps no copy.
 client.directory().update(&models::UpdateDirectoryConfig {
     url: Some("ldaps://dc2.corp.example".into()),

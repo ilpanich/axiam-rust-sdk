@@ -88,6 +88,9 @@ pub struct AccountLockReport {
     /// when that address belonged to another account of the tenant: the account
     /// then kept `current_email`, which the lock marked unverified.
     pub previous_address_restored: bool,
+    /// `previous_status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<UserStatus>,
     /// When the report was filed (the link was used).
     pub reported_at: String,
     /// The reviewer's note.
@@ -923,13 +926,14 @@ pub enum CibaRequestSigningAlg {
 pub struct CimdPolicy {
     /// Permit an `http://` `client_id` and an `http://` fetch.
     ///
-    /// **Development only, and it does more than its name says.** AXIAM's shared
-    /// SSRF guard couples the scheme rule to the address rule — the same seam
-    /// that lets an integration test point a fetch at a loopback mock server — so
-    /// a tenant that allows `http` also allows the first hop to resolve to a
-    /// private address. Redirect hops are validated strictly whatever this says,
-    /// and a public deployment that sets it has removed the control that makes
-    /// `169.254.169.254` unreachable.
+    /// **Development only**, and without effect unless the server also sets
+    /// `AXIAM__OAUTH2__CIMD_ALLOW_HTTP=true` (off by default).
+    ///
+    /// Where both are on it does more than its name says. AXIAM's shared SSRF
+    /// guard couples the scheme rule to the address rule, so the first hop may
+    /// also resolve to a private or loopback address. Cloud metadata endpoints
+    /// (`169.254.169.254` among them) stay refused, and redirect hops are
+    /// validated strictly whatever this says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     /// Refuse a document whose `token_endpoint_auth_method` is `none`.
@@ -1276,6 +1280,12 @@ pub struct CreateFederationConfigRequest {
     /// PEM-encoded X.509 certificate for verifying SAML assertions or OIDC
     /// signatures (CQ-B40/REQ-14 AC-5). Required for SAML configs.
     pub idp_signing_cert_pem: Option<String>,
+    /// The provider manages its accounts: a person whose account is linked to it
+    /// adds and removes no provider link themselves (`403`, `reason_code`
+    /// `managed_by_provider`), and gets no first password by reset mail. Default
+    /// `false`. For an organization's own provider. Holds while the provider is
+    /// disabled; a change is audited (`federation.manages_accounts_changed`).
+    pub manages_accounts: Option<bool>,
     /// OIDC discovery URL or SAML metadata URL.
     pub metadata_url: Option<String>,
     /// `native_login`.
@@ -1337,6 +1347,8 @@ pub(crate) struct CreateFederationConfigRequestWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) idp_signing_cert_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manages_accounts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) native_login: Option<NativeLoginTrustRequest>,
@@ -1374,6 +1386,7 @@ impl From<&CreateFederationConfigRequest> for CreateFederationConfigRequestWire 
             client_secret: crate::management::error::expose_for_wire(&v.client_secret),
             idp_metadata_signing_cert_pem: v.idp_metadata_signing_cert_pem.clone(),
             idp_signing_cert_pem: v.idp_signing_cert_pem.clone(),
+            manages_accounts: v.manages_accounts,
             metadata_url: v.metadata_url.clone(),
             native_login: v.native_login.clone(),
             protocol: v.protocol.clone(),
@@ -1950,7 +1963,8 @@ pub struct CreateWebhookRequest {
     pub events: Vec<String>,
     /// `retry_policy`.
     pub retry_policy: Option<RetryPolicy>,
-    /// HMAC-SHA256 shared secret for signing payloads.
+    /// Shared secret deliveries are signed with (HMAC-SHA256 for `v1`, HMAC-
+    /// SHA-512 for `v2`).
     ///
     /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
     /// to read it.
@@ -2305,6 +2319,10 @@ pub struct FederationConfigResponse {
     /// `null` when the metadata is not signature-checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idp_metadata_signing_cert_pem: Option<String>,
+    /// Whether the provider manages its accounts: the people linked to it change
+    /// none of their provider links themselves (default `false`).
+    #[serde(default)]
+    pub manages_accounts: bool,
     /// `metadata_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_url: Option<String>,
@@ -2873,7 +2891,8 @@ pub struct ImportCaCertificateRequest {
     /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
     /// to read it.
     pub private_key_pem: Option<Sensitive<String>>,
-    /// PEM-encoded CA certificate.
+    /// PEM-encoded CA certificate: exactly one. A second PEM block is refused,
+    /// and AXIAM stores the certificate alone, without any text around it.
     pub public_cert_pem: String,
 }
 
@@ -3167,13 +3186,15 @@ pub struct MtlsTrustAnchorResponse {
     pub mtls_trust_anchor: bool,
     /// Whether the change still needs a restart to take effect.
     ///
-    /// `false` when the live listener accepted the new anchor set — the ordinary
-    /// case on a TLS deployment. `true` only when there was no listener to reload
-    /// into (plaintext, or `client_auth = off`), where the flag is stored and
-    /// applies at the next start.
+    /// `false` when the live listeners were reloaded — the ordinary case on a TLS
+    /// deployment. `true` when there was no listener to reload into (plaintext),
+    /// where the flag is stored and applies at the next start, or when the reload
+    /// of a listener, HTTPS or gRPC, failed, which the server tries again by
+    /// itself.
     pub restart_required: bool,
-    /// How many CAs the listener now trusts for client authentication, when it
-    /// was reloaded. `None` when nothing was reloaded.
+    /// How many CAs the HTTPS listener (without one, the gRPC listener) now
+    /// trusts for client authentication, when it was reloaded: those of the
+    /// operator's own bundle where it reads one. `None` when it was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_anchors: Option<i64>,
 }
@@ -3735,7 +3756,8 @@ pub struct OidcAuthorizeRequest {
     /// Accepted for compatibility and **ignored** (U-bundle review L4): the
     /// server generates the `state`, writes it into the authorization URL and
     /// returns it in the response. A caller-chosen value would let whoever chose
-    /// it plant a link attempt another session completes.
+    /// it plant a link attempt another session completes. **Deprecated**: do not
+    /// send it.
     pub state: Option<String>,
 }
 
@@ -4571,6 +4593,11 @@ pub struct RegistrationTokenResponse {
     pub id: Uuid,
     /// The operator-facing label.
     pub name: String,
+    /// When it was revoked before it was used; `null` if it was not. Its
+    /// `expires_at` is the same moment then, so the next cleanup run removes it
+    /// from the list, as it does an expired token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
     /// The tenant a registration on this token lands in.
     pub tenant_id: Uuid,
     /// When it was spent, if it was.
@@ -6539,6 +6566,13 @@ pub struct TokenExchangeTrustRequest {
     /// `enabled`; there is deliberately no accept-all value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_audiences: Option<Vec<String>>,
+    /// The OAuth2 clients (`client_id`) that may exchange this provider's tokens.
+    /// Empty means any client registered for the exchange grant. At most 64
+    /// entries, none blank, each a client of this tenant. **Omitted on an update,
+    /// the stored list is kept**, unlike the other members; send `\[\]` to clear
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_client_ids: Option<Vec<String>>,
     /// Off unless explicitly enabled. Configuring a provider for *login* is not
     /// agreement to accept its tokens as API credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6553,6 +6587,10 @@ pub struct TokenExchangeTrustRequest {
     /// value with no entry contributes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_map: Option<serde_json::Value>,
+    /// Accept each token of this provider for one exchange only. `false` by
+    /// default. **Omitted on an update, the stored value is kept.**
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_use: Option<bool>,
     /// `linked_only` (default) or `jit_provision`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_mapping: Option<String>,
@@ -6564,6 +6602,9 @@ pub struct TokenExchangeTrustRequest {
 pub struct TokenExchangeTrustResponse {
     /// `accepted_audiences`.
     pub accepted_audiences: Vec<String>,
+    /// Empty: any client registered for the exchange grant.
+    #[serde(default)]
+    pub allowed_client_ids: Vec<String>,
     /// `enabled`.
     pub enabled: bool,
     /// `max_lifetime_secs`.
@@ -6573,6 +6614,9 @@ pub struct TokenExchangeTrustResponse {
     pub max_token_age_secs: i64,
     /// `scope_map`.
     pub scope_map: serde_json::Value,
+    /// `single_use`.
+    #[serde(default)]
+    pub single_use: bool,
     /// `subject_mapping`.
     pub subject_mapping: String,
 }
@@ -6663,12 +6707,15 @@ pub struct UnlockRequest {
 /// What the unlock did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnlockResponse {
-    /// The account's status after the unlock (`Active` unless it was in a state
-    /// other than `Locked`, which the unlock leaves alone).
+    /// The account's status after the unlock: `Active`, unless the account was
+    /// `Inactive` or `Locked` before the report, or has been given a status other
+    /// than `Locked` since, which the unlock leaves alone. `Inactive` while an
+    /// erasure of the account is pending.
     pub account_status: UserStatus,
     /// Whether a password-reset mail was enqueued to the address `outcome` chose.
     /// `false` for an account whose password is not AXIAM's (directory or
-    /// federated) and when the daily reset limit refused it.
+    /// federated), for one the unlock leaves disabled (`account_status` is
+    /// `Inactive`), and when the daily reset limit refused it.
     pub password_reset_sent: bool,
     /// The resolved report.
     pub report: AccountLockReport,
@@ -6883,6 +6930,9 @@ pub struct UpdateFederationConfigRequest {
     /// is left unchanged); `Some(None)` is an explicit `null` (on a request: it
     /// clears the value; §27.4 rule 5).
     pub idp_signing_cert_pem: Option<Option<String>>,
+    /// The provider manages its accounts; see the create request. Omitted leaves
+    /// it.
+    pub manages_accounts: Option<bool>,
     /// OIDC discovery or SAML metadata URL. Explicit `null` clears it; omitted
     /// leaves it.
     ///
@@ -6979,6 +7029,8 @@ pub(crate) struct UpdateFederationConfigRequestWire {
         deserialize_with = "crate::management::checks::explicit_null"
     )]
     pub(crate) idp_signing_cert_pem: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manages_accounts: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7035,6 +7087,7 @@ impl From<&UpdateFederationConfigRequest> for UpdateFederationConfigRequestWire 
             enabled: v.enabled,
             idp_metadata_signing_cert_pem: v.idp_metadata_signing_cert_pem.clone(),
             idp_signing_cert_pem: v.idp_signing_cert_pem.clone(),
+            manages_accounts: v.manages_accounts,
             metadata_url: v.metadata_url.clone(),
             native_login: v.native_login.clone(),
             provider: v.provider.clone(),
@@ -7426,13 +7479,20 @@ pub struct UpdateWebhookRequest {
     pub events: Option<Vec<String>>,
     /// `retry_policy`.
     pub retry_policy: Option<RetryPolicy>,
-    /// New HMAC-SHA256 shared secret (D-02 secret rotation). Encrypted server-
-    /// side with AES-256-GCM before storage; omit to leave the existing secret
-    /// untouched.
+    /// New shared secret (D-02 secret rotation). Encrypted server-side with
+    /// AES-256-GCM before storage; omit to leave the existing secret untouched.
+    /// The replaced secret keeps signing beside the new one for
+    /// `secret_grace_secs`. Sending the current secret again changes nothing,
+    /// except that with a `secret_grace_secs` of `0` it ends an open window.
     ///
     /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
     /// to read it.
     pub secret: Option<Sensitive<String>>,
+    /// How long the replaced secret keeps signing, in seconds: 0 to 604800 (seven
+    /// days), 86400 (a day) when left out. `0` ends it at once, for a receiver
+    /// that is no longer trusted; with the current secret, `0` ends the window an
+    /// earlier change opened, and changes no secret. Only together with `secret`.
+    pub secret_grace_secs: Option<i32>,
     /// `url`.
     pub url: Option<String>,
 }
@@ -7451,6 +7511,8 @@ pub(crate) struct UpdateWebhookRequestWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_grace_secs: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) url: Option<String>,
 }
 
@@ -7464,12 +7526,17 @@ impl From<&UpdateWebhookRequest> for UpdateWebhookRequestWire {
                 .secret
                 .as_ref()
                 .map(crate::management::error::expose_for_wire),
+            secret_grace_secs: v.secret_grace_secs,
             url: v.url.clone(),
         }
     }
 }
 
 /// Which directory attribute feeds each AXIAM user field.
+///
+/// `external_id` is what binds an AXIAM account to its directory entry, so
+/// map it only to an attribute that users cannot write on their own entry
+/// (the default is `entryUUID` / `objectGUID`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserAttributeMap {
     /// The attribute holding the human-readable name.
@@ -7701,6 +7768,10 @@ pub struct WebhookResponse {
     pub events: Vec<String>,
     /// `id`.
     pub id: Uuid,
+    /// Until when the secret that was replaced last keeps signing deliveries
+    /// beside the current one; `null` when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<String>,
     /// `retry_policy`.
     pub retry_policy: RetryPolicy,
     /// `tenant_id`.

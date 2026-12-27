@@ -208,6 +208,7 @@ fn saml_config() -> models::CreateFederationConfigRequest {
         client_secret: Sensitive::new(format!("fed-{}", Uuid::new_v4().simple())),
         idp_metadata_signing_cert_pem: None,
         idp_signing_cert_pem: None,
+        manages_accounts: None,
         metadata_url: Some("https://idp.example.test/metadata".into()),
         native_login: None,
         protocol: "Saml".into(),

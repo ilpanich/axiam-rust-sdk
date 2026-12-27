@@ -74,14 +74,32 @@ OMIT_WHEN_EMPTY = {"tenant_scope"}
 # not about booleans.
 DEFAULT_TRUE_WHEN_ABSENT = {"inherit"}
 
-# The same, for a required boolean whose absence means `false`.
+# What the contract says a schema means and the spec's description does not.
+SCHEMA_NOTES = {
+    "UserAttributeMap": (
+        "`external_id` is what binds an AXIAM account to its directory entry, so map it only "
+        "to an attribute that users cannot write on their own entry (the default is "
+        "`entryUUID` / `objectGUID`)."
+    ),
+}
+
+# The same, for a required member whose absence means `false` or an empty list.
 #
 # CONTRACT.md §27.15 note 6: `FederationConfigResponse.allow_sha1_signatures`
 # is always sent by a 1.0.0 server, and "a response that lacks it, from an older
 # server, decodes as `false`" -- the SHA-1 acceptance that server never offered.
 # Failing the decode instead would take `federation.list_configs` down against
 # every server that predates the field.
-DEFAULT_FALSE_WHEN_ABSENT = {"allow_sha1_signatures"}
+#
+# Contract 1.75 (§27.17 (p)): `manages_accounts`, and `allowed_client_ids` and
+# `single_use` of the token exchange block, which a server up to 1.7.1 does not
+# send.
+DEFAULT_FALSE_WHEN_ABSENT = {
+    "allow_sha1_signatures",
+    "manages_accounts",
+    "allowed_client_ids",
+    "single_use",
+}
 
 
 # Request members the registry's OpenAPI types as `format: uuid` and this SDK
@@ -1050,6 +1068,8 @@ def emit_struct(
         fields.append((ident, rename, ty, pname in secrets, pschema.get("description")))
 
     all_optional = all(ty.startswith("Option<") for _, _, ty, _, _ in fields)
+    if name in SCHEMA_NOTES:
+        desc = f"{desc or ''}\n\n{SCHEMA_NOTES[name]}".strip()
     lines = doc_lines(desc or f"`{rname}` (generated from openapi.json).")
     if name in EXACTLY_ONE_BODIES:
         lines.extend(doc_lines("\n" + EXACTLY_ONE_BODIES[name]))
@@ -1079,7 +1099,7 @@ def emit_struct(
             lines.append(skip_attr(ident, ty, "    "))
         elif ty == "bool" and ident in DEFAULT_TRUE_WHEN_ABSENT:
             lines.append('    #[serde(default = "default_true")]')
-        elif ty == "bool" and ident in DEFAULT_FALSE_WHEN_ABSENT:
+        elif (ty == "bool" or ty.startswith("Vec<")) and ident in DEFAULT_FALSE_WHEN_ABSENT:
             lines.append("    #[serde(default)]")
         lines.append(f"    pub {ident}: {ty},")
     lines.append("}\n")

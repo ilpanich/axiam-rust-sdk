@@ -195,4 +195,21 @@ impl<'c> Oauth2Clients<'c> {
             .management_send::<_, Vec<models::RegistrationTokenResponse>>(call, None::<&()>)
             .await
     }
+
+    /// `DELETE /api/v1/oauth2-clients/registration-tokens/{token_id}`
+    /// Not retried on failure (§27.4 rule 8): every write on this surface is
+    /// issued exactly once, including the ones that look idempotent.
+    pub async fn revoke_registration_token(&self, token_id: Uuid) -> Result<(), AxiamError> {
+        let query: Vec<(&'static str, String)> = Vec::new();
+        let call = Call {
+            operation: "oauth2_clients.revoke_registration_token",
+            verb: Verb::Delete,
+            path_template: "/api/v1/oauth2-clients/registration-tokens/{token_id}",
+            path: format!("/api/v1/oauth2-clients/registration-tokens/{token_id}"),
+            query: &query,
+        };
+        self.client
+            .management_send_no_content(call, None::<&()>)
+            .await
+    }
 }
