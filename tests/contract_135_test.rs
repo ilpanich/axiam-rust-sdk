@@ -404,7 +404,7 @@ async fn opaque_enrollment_for_self_refuses_before_a_login() {
 /// that collects into a `Vec` produces for "no tenants named", so both
 /// spellings of absent must serialize the same way: by not appearing.
 #[test]
-fn an_empty_tenant_scope_is_dropped_from_the_body() {
+fn the_serialiser_never_writes_an_empty_tenant_scope() {
     use axiam_sdk::management::models::AssignRoleToUserRequest;
 
     let omitted = AssignRoleToUserRequest {
@@ -435,12 +435,16 @@ fn an_empty_tenant_scope_is_dropped_from_the_body() {
 #[tokio::test]
 async fn an_empty_tenant_scope_is_refused_by_the_operation() {
     let mock_server = MockServer::start().await;
-    let client = AxiamClient::builder()
-        .base_url(mock_server.uri())
-        .expect("base_url")
-        .tenant_id(Uuid::new_v4())
-        .build()
-        .expect("client");
+    mount_jwks(&mock_server).await;
+    let tenant_id = Uuid::new_v4();
+    mount_login(&mock_server, json!({}), tenant_id, Uuid::new_v4()).await;
+    // Signed in, so that a request without the member would be sent.
+    let client = build_client(&mock_server.uri());
+    client
+        .login("alice@example.com", &fixture_password())
+        .await
+        .expect("login succeeds");
+    let signed_in = mock_server.received_requests().await.unwrap().len();
     let id = Uuid::new_v4();
     let none = Some(Vec::new());
     let roles = client.roles();
@@ -483,7 +487,10 @@ async fn an_empty_tenant_scope_is_refused_by_the_operation() {
         let refused = result.expect_err("refused");
         assert!(refused.to_string().contains("tenant_scope"), "{refused}");
     }
-    assert!(mock_server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        mock_server.received_requests().await.unwrap().len(),
+        signed_in
+    );
 }
 
 /// Rule 2. The other half: a scope the caller *did* name must actually be
@@ -555,4 +562,28 @@ fn unassign_from_service_account_keeps_its_resource_id() {
         window.contains(r#"query.push(("resource_id""#),
         "resource_id must be forwarded as a query parameter when supplied"
     );
+}
+
+/// With nothing to send, a sign-in carries no `Cookie` header at all, not an empty one.
+#[tokio::test]
+async fn a_sign_in_with_no_cookie_left_sends_no_cookie_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header("set-cookie", "axiam_access=a; Path=/"),
+        )
+        .mount(&server)
+        .await;
+    let client = AxiamClient::builder()
+        .base_url(server.uri())
+        .expect("base_url")
+        .tenant_id(Uuid::new_v4())
+        .build()
+        .expect("client");
+
+    client.login("a@x", "pw").await.expect_err("refused");
+
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(!requests[0].headers.contains_key("cookie"), "{requests:?}");
 }

@@ -918,6 +918,26 @@ async fn differing_tenant_scopes_refuse_a_new_scope_only() {
     assert_eq!(bindings(&plan), vec![Change::NoChange; 2]);
 }
 
+/// An empty `tenant_scope` the server holds cannot be carried: as absent it would
+/// reach every tenant, and as `[]` it would be refused. `plan` says so first.
+#[tokio::test]
+async fn an_empty_tenant_scope_the_server_holds_is_never_carried_as_absent() {
+    let m = a_move().await;
+    m.tenant.state().assignments[0].tenant_scope = Some(Vec::new());
+    let at = mark(&m.server).await;
+
+    let text = m
+        .client
+        .manifest()
+        .apply(&m.manifest)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(text.contains("empty tenant_scope"), "{text}");
+    assert!(writes_since(&m.server, at).await.is_empty());
+}
+
 /// A resource the same manifest creates has no id yet: the binding on it is a
 /// `Create`, and the tenant-wide assignment it replaces a `Remove`.
 #[tokio::test]

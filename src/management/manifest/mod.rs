@@ -1070,6 +1070,9 @@ fn plan_bindings(
             }
             let (change, step) = match existing {
                 Some(h) if h.inherit == binding.inherit() => (Change::NoChange, Step::Noop),
+                Some(h) if h.tenant_scope.as_ref().is_some_and(Vec::is_empty) => {
+                    return Err(empty_scope_held(noun, subject_label, role));
+                }
                 Some(h) => (
                     Change::Update,
                     Step::RebindRole {
@@ -1089,6 +1092,9 @@ fn plan_bindings(
                              tenant_scope (CONTRACT.md §27.6.1)"
                         ))
                     })?;
+                    if tenant_scope.as_ref().is_some_and(Vec::is_empty) {
+                        return Err(empty_scope_held(noun, subject_label, role));
+                    }
                     if let Some(tenants) = &tenant_scope {
                         summary.push_str(&format!(" with tenant_scope {tenants:?}"));
                     }
@@ -1149,19 +1155,25 @@ fn plan_bindings(
     Ok(steps)
 }
 
+/// An assignment the server holds with an empty `tenant_scope` cannot be made again: left out,
+/// the list would reach every tenant (CONTRACT.md §5.2.3 rule 1).
+fn empty_scope_held(noun: &str, subject: &str, role: &str) -> AxiamError {
+    AxiamError::network(format!(
+        "manifest is not reconcilable: {noun} {subject:?} holds role {role:?} with an empty \
+         tenant_scope, which a new assignment cannot carry (CONTRACT.md §5.2.3 rule 1)"
+    ))
+}
+
 /// The `tenant_scope` a new assignment carries over from the ones already held:
 /// theirs when they all name the same set of tenants, absent when there is
 /// none, and `None` when they differ and there is no right value.
 fn shared_tenant_scope(held: &[&Held]) -> Option<Option<Vec<Uuid>>> {
     let mut scopes = held.iter().map(|h| {
-        h.tenant_scope
-            .clone()
-            .filter(|tenants| !tenants.is_empty())
-            .map(|mut tenants| {
-                tenants.sort_unstable();
-                tenants.dedup();
-                tenants
-            })
+        h.tenant_scope.clone().map(|mut tenants| {
+            tenants.sort_unstable();
+            tenants.dedup();
+            tenants
+        })
     });
     let first = scopes.next().unwrap_or_default();
     scopes.all(|other| other == first).then_some(first)

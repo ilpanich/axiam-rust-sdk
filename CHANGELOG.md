@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: an empty tenant scope is refused, not dropped (CONTRACT §5.2.3 rule 1)
+
+- A role manifest no longer carries an empty `tenant_scope` the server holds as an absent one, which
+  would reach every tenant: the plan fails before any write.
+- A sign-in or a request without session cookies no longer sends an empty `Cookie` header.
+
 ### Fixed: a sign-in sends nothing of the previous session (CONTRACT §9 rule 10)
 
 - A sign-in request, the start of an OPAQUE login included, no longer carries the previous session's

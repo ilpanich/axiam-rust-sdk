@@ -1490,6 +1490,14 @@ impl AxiamClient {
                 .headers_mut()
                 .insert(reqwest::header::COOKIE, cookies);
         }
+        // A caller sets the header empty to keep the jar's cookies out; it is not sent.
+        if request
+            .headers()
+            .get(reqwest::header::COOKIE)
+            .is_some_and(|value| value.is_empty())
+        {
+            request.headers_mut().remove(reqwest::header::COOKIE);
+        }
         let response = http.execute(request).await?;
         into.store(response.headers(), response.url());
         Ok(response)
@@ -1572,8 +1580,11 @@ impl AxiamClient {
         let headers = request.headers_mut();
         headers.remove(reqwest::header::AUTHORIZATION);
         headers.remove("x-csrf-token");
-        // Set even when empty, so nothing else fills it in.
-        headers.insert(reqwest::header::COOKIE, cookies);
+        if cookies.is_empty() {
+            headers.remove(reqwest::header::COOKIE);
+        } else {
+            headers.insert(reqwest::header::COOKIE, cookies);
+        }
         let response = http.execute(request).await?;
         into.store(response.headers(), response.url());
         Ok(response)
