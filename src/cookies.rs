@@ -88,6 +88,27 @@ impl CookieJar {
         self.inner.cookies(url)
     }
 
+    /// The `Cookie` header for a sign-in to `url`: what [`Self::header`] holds
+    /// without the session's own three cookies.
+    pub(crate) fn header_without_session(&self, url: &url::Url) -> reqwest::header::HeaderValue {
+        let held = self.header(url);
+        let kept: Vec<&str> = held
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| {
+                let name = pair.split('=').next().unwrap_or_default();
+                !pair.is_empty() && ![COOKIE_ACCESS, COOKIE_REFRESH, COOKIE_CSRF].contains(&name)
+            })
+            .collect();
+        let mut header = reqwest::header::HeaderValue::from_str(&kept.join("; "))
+            .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static(""));
+        header.set_sensitive(true);
+        header
+    }
+
     /// Keep the cookies a response from `url` set.
     pub(crate) fn store(&self, headers: &reqwest::header::HeaderMap, url: &url::Url) {
         use reqwest::cookie::CookieStore;

@@ -256,7 +256,7 @@ impl AxiamClient {
                 ke1,
             });
         let response = self
-            .send_current(request)
+            .send_bare(request, crate::cookies::CookieJar::new())
             .await
             .map_err(|e| AxiamError::Network {
                 message: format!("OPAQUE login/start request failed: {e}"),
@@ -326,6 +326,8 @@ impl AxiamClient {
                     wire.available_methods,
                 ))
             }
+            // §23.2: the same 200/202/403 union as `login`.
+            403 => self.mfa_setup_outcome(&sign_in, response).await,
             status => Err(super::auth::map_error_response(status, response).await),
         }
     }

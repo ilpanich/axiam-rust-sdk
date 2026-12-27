@@ -19,6 +19,9 @@
 #![cfg(feature = "rest")]
 
 use axiam_sdk::client::AxiamClient;
+use axiam_sdk::management::models::{
+    AssignRoleToGroupRequest, AssignRoleToServiceAccountRequest, AssignRoleToUserRequest,
+};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -425,6 +428,62 @@ fn an_empty_tenant_scope_is_dropped_from_the_body() {
              refuses an empty one with 400"
         );
     }
+}
+
+/// The assignment operations themselves refuse an empty list: leaving it out
+/// would assign the role for every tenant. No request is sent.
+#[tokio::test]
+async fn an_empty_tenant_scope_is_refused_by_the_operation() {
+    let mock_server = MockServer::start().await;
+    let client = AxiamClient::builder()
+        .base_url(mock_server.uri())
+        .expect("base_url")
+        .tenant_id(Uuid::new_v4())
+        .build()
+        .expect("client");
+    let id = Uuid::new_v4();
+    let none = Some(Vec::new());
+    let roles = client.roles();
+    let results = [
+        roles
+            .assign_to_user(
+                id,
+                &AssignRoleToUserRequest {
+                    user_id: id,
+                    resource_id: None,
+                    inherit: None,
+                    tenant_scope: none.clone(),
+                },
+            )
+            .await,
+        roles
+            .assign_to_group(
+                id,
+                &AssignRoleToGroupRequest {
+                    group_id: id,
+                    resource_id: None,
+                    inherit: None,
+                    tenant_scope: none.clone(),
+                },
+            )
+            .await,
+        roles
+            .assign_to_service_account(
+                id,
+                &AssignRoleToServiceAccountRequest {
+                    service_account_id: id,
+                    resource_id: None,
+                    inherit: None,
+                    tenant_scope: none,
+                },
+            )
+            .await,
+    ];
+    for result in results {
+        let refused = result.expect_err("refused");
+        assert!(refused.to_string().contains("tenant_scope"), "{refused}");
+    }
+    assert!(mock_server.received_requests().await.unwrap().is_empty());
 }
 
 /// Rule 2. The other half: a scope the caller *did* name must actually be

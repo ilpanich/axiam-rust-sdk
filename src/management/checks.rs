@@ -73,6 +73,47 @@ pub(crate) fn certificate_key_algorithm_is_known(
     key_algorithm_is_known("certificates.generate", &body.key_algorithm)
 }
 
+/// §5.2.3 rule 1: the server refuses `tenant_scope: []`, and leaving the member
+/// out instead would assign the role for every tenant of the organization.
+fn tenant_scope_not_empty(
+    operation: &'static str,
+    tenant_scope: Option<&[uuid::Uuid]>,
+) -> Result<(), AxiamError> {
+    if tenant_scope.is_some_and(<[_]>::is_empty) {
+        return Err(local_refusal(
+            operation,
+            "tenant_scope",
+            "an empty list names no tenant; leave it `None` to assign for every tenant the \
+             role reaches (CONTRACT.md §5.2.3)",
+        ));
+    }
+    Ok(())
+}
+
+/// `roles.assign_to_user`: see [`tenant_scope_not_empty`].
+pub(crate) fn user_tenant_scope_not_empty(
+    body: &models::AssignRoleToUserRequest,
+) -> Result<(), AxiamError> {
+    tenant_scope_not_empty("roles.assign_to_user", body.tenant_scope.as_deref())
+}
+
+/// `roles.assign_to_group`: see [`tenant_scope_not_empty`].
+pub(crate) fn group_tenant_scope_not_empty(
+    body: &models::AssignRoleToGroupRequest,
+) -> Result<(), AxiamError> {
+    tenant_scope_not_empty("roles.assign_to_group", body.tenant_scope.as_deref())
+}
+
+/// `roles.assign_to_service_account`: see [`tenant_scope_not_empty`].
+pub(crate) fn service_account_tenant_scope_not_empty(
+    body: &models::AssignRoleToServiceAccountRequest,
+) -> Result<(), AxiamError> {
+    tenant_scope_not_empty(
+        "roles.assign_to_service_account",
+        body.tenant_scope.as_deref(),
+    )
+}
+
 impl models::ParseSamlSpMetadata {
     /// A request for the server to fetch the SP's metadata from `url`
     /// (`https` only, through its SSRF guard).

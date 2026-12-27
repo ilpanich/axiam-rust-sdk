@@ -1440,14 +1440,26 @@ impl AxiamClient {
         challenge: crate::Sensitive<String>,
     ) -> Result<(), AxiamError> {
         let state = self.inner.token_manager.lock();
-        self.still_wanted(&state, sign_in)?;
+        self.still_current(&state, sign_in)?;
+        self.set_pending_mfa_challenge(challenge);
+        Ok(())
+    }
+
+    /// Refuse an answer that opens no session yet (a challenge, or the pending
+    /// MFA setup) when it arrives after `logout`, `close` or a newer sign-in.
+    pub(crate) fn ensure_wanted(&self, sign_in: &SignIn) -> Result<(), AxiamError> {
+        let state = self.inner.token_manager.lock();
+        self.still_current(&state, sign_in)
+    }
+
+    fn still_current(&self, state: &TokenState, sign_in: &SignIn) -> Result<(), AxiamError> {
+        self.still_wanted(state, sign_in)?;
         if state.superseded(sign_in.start) {
             return Err(AxiamError::auth(
                 "a sign-in started after this one has already signed this client in; this \
                  challenge was not kept",
             ));
         }
-        self.set_pending_mfa_challenge(challenge);
         Ok(())
     }
 
@@ -1542,7 +1554,39 @@ impl AxiamClient {
         sign_in: &SignIn,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        Self::exchange(request, self.cookies(), sign_in.jar.clone()).await
+        self.send_bare(request, sign_in.jar.clone()).await
+    }
+
+    /// Send a request that carries nothing of the current session (§9 rule
+    /// 10): no session cookie, no CSRF header, no bearer. The federation
+    /// binding cookie, which belongs to a sign-in in progress, stays.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn send_bare(
+        &self,
+        request: reqwest::RequestBuilder,
+        into: CookieJar,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let (http, request) = request.build_split();
+        let mut request = request?;
+        let cookies = self.cookies().header_without_session(request.url());
+        let headers = request.headers_mut();
+        headers.remove(reqwest::header::AUTHORIZATION);
+        headers.remove("x-csrf-token");
+        // Set even when empty, so nothing else fills it in.
+        headers.insert(reqwest::header::COOKIE, cookies);
+        let response = http.execute(request).await?;
+        into.store(response.headers(), response.url());
+        Ok(response)
+    }
+
+    /// The browser keeps the cookies and attaches them itself.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn send_bare(
+        &self,
+        request: reqwest::RequestBuilder,
+        _into: CookieJar,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        request.send().await
     }
 
     /// The cookies of the session numbered `epoch`, unless it was replaced or

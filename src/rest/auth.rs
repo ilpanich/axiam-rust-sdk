@@ -550,26 +550,33 @@ impl AxiamClient {
                     wire.available_methods,
                 ))
             }
-            403 => {
-                // CONTRACT.md §25.2 rule 1: a `403` carrying
-                // `mfa_setup_required` is an OUTCOME, not a refusal.
-                //
-                // Matched on the body's own discriminant rather than the
-                // status alone: a genuine authorization refusal is also a
-                // `403`, and only one of the two carries a `setup_token`. The
-                // body is read as text first so a non-matching `403` still
-                // reaches the taxonomy mapper with its message intact.
-                let body = response.text().await.unwrap_or_default();
-                if let Ok(wire) = serde_json::from_str::<MfaSetupRequiredResponseWire>(&body)
-                    && wire.mfa_setup_required
-                    && !wire.setup_token.is_empty()
-                {
-                    return Ok(LoginResult::mfa_setup_required(wire.setup_token));
-                }
-                Err(AxiamError::from_http_status(403, body))
-            }
+            403 => self.mfa_setup_outcome(&sign_in, response).await,
             status => Err(map_error_response(status, response).await),
         }
+    }
+
+    /// A sign-in's `403`. CONTRACT.md §25.2 rule 1: one carrying
+    /// `mfa_setup_required` is an OUTCOME, not a refusal.
+    ///
+    /// Matched on the body's own discriminant rather than the status alone: a
+    /// genuine authorization refusal is also a `403`, and only one of the two
+    /// carries a `setup_token`. The body is read as text first so a
+    /// non-matching `403` still reaches the taxonomy mapper with its message
+    /// intact.
+    pub(super) async fn mfa_setup_outcome(
+        &self,
+        sign_in: &crate::client::SignIn,
+        response: reqwest::Response,
+    ) -> Result<LoginResult, AxiamError> {
+        let body = response.text().await.unwrap_or_default();
+        if let Ok(wire) = serde_json::from_str::<MfaSetupRequiredResponseWire>(&body)
+            && wire.mfa_setup_required
+            && !wire.setup_token.is_empty()
+        {
+            self.ensure_wanted(sign_in)?;
+            return Ok(LoginResult::mfa_setup_required(wire.setup_token));
+        }
+        Err(AxiamError::from_http_status(403, body))
     }
 
     /// `POST /api/v1/auth/mfa/verify` (CONTRACT.md §1).

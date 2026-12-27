@@ -144,6 +144,7 @@ pub struct Request {
     pub path: String,
     pub cookie: String,
     pub csrf: String,
+    pub authorization: String,
     pub body: String,
     answer: oneshot::Sender<Reply>,
 }
@@ -265,6 +266,7 @@ async fn serve(
             path,
             cookie: header("cookie"),
             csrf: header("x-csrf-token"),
+            authorization: header("authorization"),
             body,
             answer,
         };

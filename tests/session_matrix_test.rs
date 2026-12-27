@@ -1869,3 +1869,192 @@ async fn a_logout_drops_the_binding_cookie() {
     request.reply(Reply::new(401));
     assert_auth(done.await.expect("join"), "sso_complete");
 }
+
+// ---------------------------------------------------------------------------
+// §9 rule 10: a sign-in carries nothing of the session before it
+// ---------------------------------------------------------------------------
+
+/// A client signed in as A, holding the federation binding cookie as well.
+async fn signed_in_with_binding(server: &mut Server) -> AxiamClient {
+    let client = slug_client(&server.url);
+    let a = Session::new("a");
+    let mut cookies = a.cookies();
+    cookies.push("axiam_fed_bind=bind-1; Path=/; HttpOnly".to_string());
+    let task = sign_in(&client);
+    server
+        .next(LOGIN)
+        .await
+        .reply(Reply::new(200).cookies(cookies).body(a.login_body()));
+    task.await.expect("join").expect("login");
+    client
+}
+
+#[track_caller]
+fn assert_bare(request: &Request) {
+    assert_eq!(request.cookie, "axiam_fed_bind=bind-1", "{}", request.path);
+    assert_eq!(request.csrf, "", "{}", request.path);
+    assert_eq!(request.authorization, "", "{}", request.path);
+}
+
+#[tokio::test]
+async fn a_sign_in_sends_nothing_of_the_previous_session() {
+    type Start = fn(&AxiamClient) -> SignIn;
+    let cases: [(&str, Start); 9] = [
+        (LOGIN, |client| {
+            signing_in!(client, c, c.login("u@example.com", "pw"))
+        }),
+        ("/api/v1/auth/mfa/setup/confirm", |client| {
+            signing_in!(client, c, c.mfa_setup_confirm(&secret("s"), "123456"))
+        }),
+        ("/api/v1/auth/webauthn/authenticate/finish", |client| {
+            signing_in!(
+                client,
+                c,
+                c.webauthn_authenticate_finish(&secret("s"), json!({}))
+            )
+        }),
+        (
+            "/api/v1/auth/webauthn/authenticate/discoverable/finish",
+            |client| {
+                signing_in!(
+                    client,
+                    c,
+                    c.webauthn_discoverable_finish(&secret("s"), json!({}))
+                )
+            },
+        ),
+        ("/api/v1/auth/webauthn/setup/register/finish", |client| {
+            signing_in!(
+                client,
+                c,
+                c.webauthn_setup_register_finish(&secret("t"), &secret("s"), "key", json!({}))
+            )
+        }),
+        ("/api/v1/auth/federation/oidc/callback", |client| {
+            signing_in!(
+                client,
+                c,
+                c.sso_complete(SsoCompleteParams {
+                    state: "s".into(),
+                    code: "c".into(),
+                })
+            )
+        }),
+        ("/api/v1/auth/federation/oauth2/callback", |client| {
+            signing_in!(
+                client,
+                c,
+                c.sso_complete_oauth2(SsoCompleteOauth2Params {
+                    state: "s".into(),
+                    code: "c".into(),
+                })
+            )
+        }),
+        ("/api/v1/auth/federation/handoff", |client| {
+            signing_in!(
+                client,
+                c,
+                c.sso_complete_handoff(SsoCompleteHandoffParams { code: "c".into() })
+            )
+        }),
+        // The MFA verification that follows a challenge.
+        ("/api/v1/auth/mfa/verify", |client| {
+            signing_in!(client, c, c.verify_mfa("123456"))
+        }),
+    ];
+    for (path, start) in cases {
+        let mut server = Server::start().await;
+        let client = signed_in_with_binding(&mut server).await;
+        if path == "/api/v1/auth/mfa/verify" {
+            let task = sign_in(&client);
+            let request = server.next(LOGIN).await;
+            assert_bare(&request);
+            request.reply(
+                Reply::new(202).body(json!({"mfa_required": true, "challenge_token": "c",
+                    "available_methods": ["totp"]})),
+            );
+            task.await.expect("join").expect("challenge");
+        }
+        let task = start(&client);
+        let request = server.next(path).await;
+        assert_bare(&request);
+        request.reply(Reply::new(401));
+        assert!(task.await.expect("join").is_err(), "{path}");
+    }
+}
+
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn opaque_login_is_bare_and_surfaces_the_mfa_setup_branch() {
+    use axiam_opaque::testing;
+    let mut server = Server::start().await;
+    let client = signed_in_with_binding(&mut server).await;
+    let ksf = json!({"ksf": "argon2id", "memory_kib": 8192, "iterations": 1, "parallelism": 1});
+    let with_ksf = |mut body: serde_json::Value| {
+        body.as_object_mut()
+            .unwrap()
+            .extend(ksf.as_object().unwrap().clone());
+        Reply::new(200).body(body)
+    };
+    let field = |body: &str, name: &str| {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()[name]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let enrolling = client.clone();
+    let task = tokio::spawn(async move { enrolling.opaque_enrollment("pw").await });
+    let request = server.next("/api/v1/auth/opaque/register/start").await;
+    let (setup, response) =
+        testing::server_registration_start(&field(&request.body, "registration_request"));
+    request.reply(with_ksf(json!({"opaque_session": "r",
+        "registration_response": response, "suite": "ristretto255_sha512"})));
+    let record = task
+        .await
+        .expect("join")
+        .expect("enrol")
+        .registration_record;
+
+    let asking = client.clone();
+    let task = tokio::spawn(async move { asking.login_opaque("alice", "pw").await });
+    let request = server.next("/api/v1/auth/opaque/login/start").await;
+    assert_bare(&request);
+    let ke2 = testing::server_login_start(&setup, &record, &field(&request.body, "ke1"));
+    request.reply(with_ksf(
+        json!({"opaque_session": "l", "ke2": ke2, "suite": "ristretto255_sha512"}),
+    ));
+    let request = server.next("/api/v1/auth/opaque/login/finish").await;
+    assert_bare(&request);
+    request
+        .reply(Reply::new(403).body(json!({"mfa_setup_required": true, "setup_token": "setup-1"})));
+    let result = task.await.expect("join").expect("the pending setup");
+    assert!(result.mfa_setup_required, "{result:?}");
+}
+
+#[tokio::test]
+async fn a_late_challenge_is_refused() {
+    let replies: [fn() -> Reply; 2] = [
+        || Reply::new(202).body(json!({"challenge_token": "c", "available_methods": ["totp"]})),
+        || Reply::new(403).body(json!({"mfa_setup_required": true, "setup_token": "setup-1"})),
+    ];
+    for reply in replies {
+        for logged_out in [true, false] {
+            let mut server = Server::start().await;
+            let client = slug_client(&server.url);
+            login(&mut server, &client, &Session::new("a")).await;
+
+            let late = sign_in(&client);
+            let held = server.next(LOGIN).await;
+            if logged_out {
+                let leaving = logout(&client);
+                server.next(LOGOUT).await.reply(Reply::new(204));
+                leaving.await.expect("join").expect("logout");
+            } else {
+                login(&mut server, &client, &Session::new("b")).await;
+            }
+            held.reply(reply());
+            assert_auth(late.await.expect("join"), "the late answer");
+        }
+    }
+}

@@ -321,6 +321,10 @@ PRECHECKS: dict[str, str] = {
     "ca_certificates.generate": "ca_key_algorithm_is_known",
     "ca_certificates.generate_signing_ca": "signing_ca_key_algorithm_is_known",
     "certificates.generate": "certificate_key_algorithm_is_known",
+    # Contract §5.2.3 rule 1: an empty tenant_scope is refused, never dropped.
+    "roles.assign_to_user": "user_tenant_scope_not_empty",
+    "roles.assign_to_group": "group_tenant_scope_not_empty",
+    "roles.assign_to_service_account": "service_account_tenant_scope_not_empty",
 }
 
 # The body the generated surface test sends to an operation with a PRECHECK —

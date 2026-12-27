@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: a sign-in sends nothing of the previous session (CONTRACT §9 rule 10)
+
+- A sign-in request, the start of an OPAQUE login included, no longer carries the previous session's
+  access cookie, CSRF cookie or header, or bearer. The federation binding cookie is still sent.
+
+### Fixed: a late pending-MFA-setup answer is refused
+
+- The `403 mfa_setup_required` answer of a sign-in that `logout`, `close` or a newer sign-in overtook
+  is now an `AxiamError::Auth`, as a late MFA challenge already was.
+
+### Fixed: `login_opaque` surfaces the pending MFA setup (§23.2)
+
+- **Upgrade note:** a `403 mfa_setup_required` from the OPAQUE login is now the same `LoginResult`
+  with `mfa_setup_required` that `login` returns, not an authorization error. Check it before
+  treating a result as signed in, as for `login`.
+
+### Fixed: an empty tenant scope is refused, not dropped (CONTRACT §5.2.3)
+
+- **Upgrade note:** `roles().assign_to_user`, `assign_to_group` and `assign_to_service_account` with
+  `tenant_scope: Some(vec![])` now return a local validation error and send nothing. Before, the
+  member was left out, which assigns the role for every tenant it reaches. Use `None` for that.
+
 ### Added: the rest of contract 1.75
 
 - `TokenExchangeParams::client_ip`: the end user's address as your backend saw it, sent as
@@ -145,8 +167,7 @@ Read these before upgrading; several calls that used to succeed now fail.
   which it still returns as the error. Before, the client stayed signed in. Authenticated calls then
   fail with `AxiamError::Auth` without a request until the next sign-in.
 - **`logout` may wait and may send a refresh.** It waits for a REST refresh on the wire, and with an
-  expired access token or a `401` it refreshes once before logging out; a refresh refused with `401`
-  counts as success. If a refresh already on the wire fails otherwise, the sign-out is still tried
+  expired access token or a `401` it refreshes once before logging out. If a refresh already on the wire fails otherwise, the sign-out is still tried
   once with the access token held. A refresh answer that cannot be used is no longer taken for a
   refusal: `logout` reports it.
 - **`check_access`, `can` and `batch_check` now refresh on a `401`** and are sent once more
