@@ -319,6 +319,7 @@ impl AxiamExtractorError {
                 action: None,
                 resource_id: None,
                 reason_code: None,
+                refusal: None,
             },
             challenge: None,
             misconfigured: false,
@@ -394,6 +395,8 @@ enum CredentialSource {
 /// all, and one carrying a non-Bearer scheme, are both "no authentication
 /// information" under RFC 6750 §3 (mirrors the TypeScript reference port's
 /// `extractCredential`, which returns nothing for either case alike).
+// The error is the response of a refused request, built once: not worth a box.
+#[allow(clippy::result_large_err)]
 fn extract_token(
     req: &HttpRequest,
     no_credential_challenge: Option<String>,

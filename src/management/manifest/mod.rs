@@ -1243,6 +1243,16 @@ impl<'c> Manifest<'c> {
                     }
                     out.push((action, Outcome::Failed(message)));
                 }
+                Err(StepError::NothingHeld(e)) => {
+                    stopped = true;
+                    out.push((
+                        action,
+                        Outcome::Failed(format!(
+                            "{e}; the previous assignment was already gone; the subject holds no \
+                             such binding"
+                        )),
+                    ));
+                }
                 Err(StepError::Rebind(failure)) => {
                     let RebindFailure { error, restore } = *failure;
                     stopped = true;
@@ -1543,7 +1553,7 @@ impl<'c> Manifest<'c> {
                 {
                     // Nothing was removed by this run: nothing to restore.
                     if !removed {
-                        return Err(StepError::Plain(error));
+                        return Err(StepError::NothingHeld(error));
                     }
                     // §27.6.1 item 2: the subject now holds no such role. Put
                     // the previous binding back, and report both results.
@@ -1657,10 +1667,11 @@ impl<'c> Manifest<'c> {
         }
     }
 
-    /// [`Self::unassign`] for `apply` (contract 1.75, S2-R6): a `404` says the
-    /// assignment the plan wanted gone is not there, so the step is done and
-    /// this answers `false`. Every other error is returned. The `404`'s error
-    /// code is `not_found` whatever is missing and its message is not for
+    /// [`Self::unassign`] for `apply` (contract 1.75, S2-R6): AXIAM's own
+    /// `404` says the assignment the plan wanted gone is not there, so the step
+    /// is done and this answers `false`. Every other error is returned, a `404`
+    /// without the `not_found` body (a proxy's or an ingress's) included. Its
+    /// error code is `not_found` whatever is missing and its message is not for
     /// branching (§36.4), so an unknown role or subject is not told apart;
     /// either way nothing is left to remove.
     async fn unassign_for_plan(
@@ -1672,7 +1683,9 @@ impl<'c> Manifest<'c> {
     ) -> Result<bool, AxiamError> {
         match self.unassign(kind, role_id, subject_id, resource_id).await {
             Ok(()) => Ok(true),
-            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) if error.is_not_found() && error.error_code() == Some("not_found") => {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -1719,6 +1732,9 @@ enum Done {
 /// How a step failed.
 enum StepError {
     Plain(AxiamError),
+    /// A binding `Update` whose unassign found nothing to remove and whose
+    /// assign then failed.
+    NothingHeld(AxiamError),
     /// A binding `Update` whose re-assignment failed, and what restoring the
     /// previous binding did. Boxed: two errors side by side would make every
     /// step's `Result` carry them inline (clippy `result_large_err`).

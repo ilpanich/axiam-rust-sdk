@@ -1654,9 +1654,17 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 > parse.
 
 > **Deduplication.** The SDK ships no store. The key is the webhook plus `delivery_id`, only from a result
-> verified with `v2`; keep it at least as long as the webhook retries and never less than 24 hours; mark it done
-> after the work succeeded. Never key on the signature, `t` or the body. With a `v1` result there is no safe key.
-> Give each webhook its own secret.
+> verified with `v2`. Claim it atomically with a short lease (set-if-absent, for example Redis `SET NX PX`), do
+> the work, then extend the key to at least 24 hours and at least as long as the webhook retries; release it on
+> failure. Checking first and marking afterwards lets two concurrent copies both do the work. A copy refused while
+> the first is running is answered with a non-2xx status, so that the sender retries it if the first fails. Never
+> key on the signature, `t` or the body. With a `v1` result there is no safe key. Give each webhook its own
+> secret.
+>
+> **Event type after `v1`.** `event_type` is then the string member `event` of the signed body, and AXIAM's user
+> events have no such member, so expect none. Do not read the `X-Axiam-Event` header in its place: `v1` does not
+> sign it, and somebody who captured a delivery could change it (for example `user.created` to `user.deleted`).
+> Upgrade the server to 1.75 first; then `v2` signs the type.
 
 The `tolerance` (default 300 s) and a `now` injection seam for tests are both on
 `WebhookVerifyOptions`.

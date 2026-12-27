@@ -52,6 +52,24 @@ pub enum AuthzKind {
     Conflict,
 }
 
+/// The members of a refused REST call's body that a caller may branch on or
+/// show (contract 1.75). Boxed inside the variant to keep the error small.
+#[derive(Debug, Clone, Default)]
+pub struct Refusal {
+    error_code: Option<String>,
+}
+
+impl Refusal {
+    fn parse(body: &str) -> Option<Box<Refusal>> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let member = |name: &str| value.get(name)?.as_str().map(str::to_string);
+        let refusal = Refusal {
+            error_code: member("error"),
+        };
+        refusal.error_code.is_some().then(|| Box::new(refusal))
+    }
+}
+
 /// The unified error type returned by all fallible operations in this SDK.
 ///
 /// # Stability of the variant *fields*
@@ -140,6 +158,9 @@ pub enum AxiamError {
         /// `409` whose server predates the member. Read it with
         /// [`AxiamError::reason_code`]; branch on it, never on `message`.
         reason_code: Option<Box<str>>,
+        /// What else a refused REST call's body said (contract 1.75). Read it
+        /// with [`AxiamError::error_code`].
+        refusal: Option<Box<Refusal>>,
     },
 
     /// Transport-level failure: connection refused, timeout, TLS error, DNS
@@ -186,12 +207,14 @@ impl AxiamError {
                 action,
                 resource_id,
                 reason_code,
+                refusal,
             } => Self::Authz {
                 kind: *kind,
                 message: message.clone(),
                 action: action.clone(),
                 resource_id: resource_id.clone(),
                 reason_code: reason_code.clone(),
+                refusal: refusal.clone(),
             },
             Self::Network { message, .. } => Self::Network {
                 message: message.clone(),
@@ -244,6 +267,19 @@ impl AxiamError {
             action,
             resource_id,
             reason_code: None,
+            refusal: None,
+        }
+    }
+
+    /// The `NotFound` refusal of a `404`, keeping what its body said.
+    pub(crate) fn not_found(message: String, body: &str) -> AxiamError {
+        AxiamError::Authz {
+            kind: AuthzKind::NotFound,
+            message,
+            action: None,
+            resource_id: None,
+            reason_code: None,
+            refusal: Refusal::parse(body),
         }
     }
 
@@ -303,7 +339,9 @@ impl AxiamError {
             },
             403 | 409 => {
                 let (action, resource_id, reason_code) = parse_authz_body_fields(&message);
+                let refusal = Refusal::parse(&message);
                 AxiamError::Authz {
+                    refusal,
                     // §2 maps 403 and 409 to the same type; §27.4 rule 7
                     // keeps that mapping and splits only the discriminant.
                     kind: if status == 409 {
@@ -364,6 +402,7 @@ impl AxiamError {
                 action: None,
                 resource_id: None,
                 reason_code: None,
+                refusal: None,
             },
             _ => AxiamError::Network {
                 message,
@@ -395,6 +434,15 @@ impl AxiamError {
     pub fn oauth_error_code(&self) -> Option<&str> {
         match self {
             AxiamError::Auth { oauth, .. } => oauth.as_ref().map(|o| o.error.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The `error` member of a refused REST call's body (contract 1.75), when
+    /// it had one. AXIAM's own `404` carries `not_found`.
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            AxiamError::Authz { refusal, .. } => refusal.as_ref()?.error_code.as_deref(),
             _ => None,
         }
     }
@@ -530,12 +578,14 @@ impl AxiamError {
                 action,
                 resource_id,
                 reason_code,
+                refusal,
             } => AxiamError::Authz {
                 kind: *kind,
                 message: message.clone(),
                 action: action.clone(),
                 resource_id: resource_id.clone(),
                 reason_code: reason_code.clone(),
+                refusal: refusal.clone(),
             },
             AxiamError::Network { message, .. } => AxiamError::Network {
                 message: message.clone(),

@@ -57,6 +57,8 @@ struct State {
     refuse_unassign_at: Option<Uuid>,
     /// Every unassign finds the assignment already gone: `404` (contract 1.75).
     unassign_already_gone: bool,
+    /// With a `404`: a body that is not AXIAM's own.
+    not_found_body: Option<String>,
     /// Key assignments on (subject, role) alone, as a server before 1.75 did.
     pre_175: bool,
 }
@@ -281,7 +283,11 @@ impl Respond for Tenant {
                     !(a.role == role && a.subject == subject && a.resource_id == resource)
                 });
                 if s.assignments.len() == before || s.unassign_already_gone {
-                    ResponseTemplate::new(404)
+                    ResponseTemplate::new(404).set_body_string(
+                        s.not_found_body
+                            .clone()
+                            .unwrap_or_else(|| r#"{"error":"not_found","message":"gone"}"#.into()),
+                    )
                 } else {
                     ResponseTemplate::new(204)
                 }
@@ -759,6 +765,60 @@ async fn an_update_whose_assign_fails_after_a_404_restores_nothing() {
         report.steps
     );
     assert!(m.tenant.state().assignments.is_empty());
+}
+
+// Review F1: only AXIAM's own 404 (a JSON object whose "error" is "not_found")
+// says the assignment is gone. A proxy's or an ingress's 404 removed nothing.
+#[tokio::test]
+async fn a_foreign_404_does_not_count_as_removed() {
+    for page in [
+        "<html>default backend - 404</html>",
+        "",
+        r#"{"error":"no_route"}"#,
+        r#"["not_found"]"#,
+        r#"{"error":404}"#,
+    ] {
+        for flip in [false, true] {
+            let m = a_move().await;
+            {
+                let mut state = m.tenant.state();
+                state.unassign_already_gone = true;
+                state.not_found_body = Some(page.to_string());
+            }
+            let manifest = if flip { flipped() } else { m.manifest.clone() };
+            let at = mark(&m.server).await;
+            let report = m.client.manifest().apply(&manifest).await.unwrap();
+            assert!(!report.is_complete(), "{flip} {page}");
+            let posts = writes_since(&m.server, at)
+                .await
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count();
+            assert_eq!(posts, usize::from(!flip), "{flip} {page}");
+        }
+    }
+}
+
+// Review F7: after a 404 the run removed nothing, so a failed assign leaves the
+// subject with neither binding, and the failure says so.
+#[tokio::test]
+async fn a_failed_assign_after_a_404_says_neither_binding_is_held() {
+    let m = a_move().await;
+    {
+        let mut state = m.tenant.state();
+        state.unassign_already_gone = true;
+        state.refuse_assign_at = Some(m.old_site);
+    }
+    let report = m.client.manifest().apply(&flipped()).await.unwrap();
+    let Outcome::Failed(message) = &report.steps.last().unwrap().1 else {
+        panic!("{:?}", report.steps);
+    };
+    assert!(
+        message.contains(
+            "the previous assignment was already gone; the subject holds no such binding"
+        ),
+        "{message}"
+    );
 }
 
 #[tokio::test]

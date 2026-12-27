@@ -152,11 +152,9 @@ pub(crate) fn from_management_status(
         // a resource in another tenant *on purpose* — a distinguishable
         // "exists but not yours" is an enumeration oracle — so "absent" and
         // "not yours" are one outcome, and `AuthzError` is where it belongs.
-        404 => AxiamError::authz_kind(
-            AuthzKind::NotFound,
+        404 => AxiamError::not_found(
             format!("{operation}: not found (or not visible to this tenant): {body}"),
-            None,
-            None,
+            &body,
         ),
         400 | 422 => {
             let fields = parse_field_errors(&body);
