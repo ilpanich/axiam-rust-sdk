@@ -1827,6 +1827,15 @@ The operations above are unchanged; these are added.
   `step_up_unavailable`, `reason_code()` and `server_message()`. Whether an account without a password can set
   one by 'forgot password' depends on its providers. Show the server's message, or use `first_password`; do not
   add advice of your own.
+  What a person can do next depends on the reason code: `sign_in_too_old`, sign out at the provider and try
+  again; `sign_in_time_missing` or `provider_cannot_prove_sign_in`, another linked provider or a password (set
+  with an administrator's help); `managed_by_provider`, only an administrator. A step-up return may carry
+  `error` instead of `code` (`another_identity`, `sign_in_time_missing`, `sign_in_too_old`, `provider_error` or
+  the provider's own): an open set. A refused completion uses up its `state`, and a step-up start for an account
+  that has a password is answered `400`.
+- **Managed accounts.** `MyProviderLinks::managed` is `true` when a provider manages the account: it changes
+  none of its links itself, and the server says so with `403` `managed_by_provider`. Show the server's message
+  and offer no other way. The SDK refuses nothing locally: an administrator's invitation still works.
 - **Link offers.** A federation sign-in (`sso_complete`, `sso_complete_oauth2`, `sso_complete_handoff`) whose
   address already has an account is still refused with `409`; `AxiamError::link_offer()` may now carry an offer.
   `get_provider_link_offer` describes it, `decline_provider_link_offer` deletes it and

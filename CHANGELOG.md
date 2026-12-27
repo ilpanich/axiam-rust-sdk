@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: `MyProviderLinks::managed` (CONTRACT §38 rule 19, contract 1.75)
+
+- `true` when a provider manages the account's links; `false` when the server does not send it.
+- **Upgrade note:** code that builds a `MyProviderLinks` with a struct literal must set the field.
+
 ### Changed: the webhook signature header is read as the contract says (CONTRACT §13.3, contract 1.75)
 
 - An element without `=` is a key with an empty value and no longer refuses the header; only spaces

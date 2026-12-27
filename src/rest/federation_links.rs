@@ -100,6 +100,13 @@ pub struct MyProviderLinks {
     /// `verify_email_first`, `administrator` or a route added later).
     #[serde(default)]
     pub first_password: Option<String>,
+    /// `true` when a provider manages the accounts it signs in: the account
+    /// changes none of its links itself, and those calls are refused with
+    /// reason code `managed_by_provider`. Only an administrator can change
+    /// them (an invitation still works, so nothing is refused locally).
+    /// `false` from a server that does not send it.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// The answer of [`AxiamClient::start_provider_link`].

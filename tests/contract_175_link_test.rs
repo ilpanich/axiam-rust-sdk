@@ -294,6 +294,7 @@ async fn the_listing_decodes_with_and_without_the_new_members() {
     let old = client.list_my_provider_links().await.expect("list");
     assert_eq!((old.step_up, old.first_password), (None, None));
     assert_eq!(old.links[0].can_step_up, None);
+    assert!(!old.managed);
 
     for (step_up, first, can) in [
         ("password", "reset_mail", true),
@@ -418,6 +419,55 @@ async fn a_refusal_is_sent_once_and_names_its_reason() {
             }
         }
     }
+}
+
+/// §38.5 test 11.
+#[tokio::test]
+async fn an_account_whose_links_a_provider_manages() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    mount(
+        &server,
+        "GET",
+        LINKS,
+        ok(json!({"links": [], "providers": [], "managed": true})),
+    )
+    .await;
+    assert!(client.list_my_provider_links().await.expect("list").managed);
+
+    for (operation, verb, route) in [
+        (2, "POST", format!("{LINKS}/start")),
+        (3, "DELETE", format!("{LINKS}/{EXAMPLE_ID}")),
+        (6, "POST", format!("{LINKS}/offer/complete")),
+    ] {
+        server.reset().await;
+        let body = json!({"error": "step_up_unavailable", "message": "said",
+                          "reason_code": "managed_by_provider"});
+        mount(
+            &server,
+            verb,
+            &route,
+            ResponseTemplate::new(403).set_body_json(body),
+        )
+        .await;
+
+        let err = call(&client, operation).await.expect_err("refused");
+
+        assert!(matches!(err, AxiamError::Authz { .. }), "{err:?}");
+        assert_eq!(err.error_code(), Some("step_up_unavailable"));
+        assert_eq!(err.reason_code(), Some("managed_by_provider"));
+        assert_eq!(err.server_message(), Some("said"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    // Nothing is refused locally: an administrator's invitation still works.
+    server.reset().await;
+    let start = mount(&server, "POST", &format!("{LINKS}/start"), ok(start_json())).await;
+    client
+        .start_provider_link(id(), "r", &secret("pw"), Some(&secret("invitation")))
+        .await
+        .expect("an invitation is still sent");
+    assert_eq!(last_body(&start)["invitation_token"], json!("invitation"));
 }
 
 async fn sign_in(client: &AxiamClient, operation: usize) -> Result<(), AxiamError> {
