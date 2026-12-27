@@ -720,7 +720,7 @@ impl AxiamClient {
                 // What outlived §16's retries is a transport failure, a 5xx or
                 // a bodiless 408 / 429: transient for the loop.
                 PollFailure {
-                    err: ended.err,
+                    err: *ended.err,
                     step: Step::Transient,
                 }
             })??;

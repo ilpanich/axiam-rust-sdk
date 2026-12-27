@@ -165,9 +165,9 @@ fn insufficient_scope_vector(scope: &str) -> String {
 
 async fn extract(
     req: &HttpRequest,
-) -> Result<AxiamUser, axiam_sdk::middleware::actix::AxiamExtractorError> {
+) -> Result<AxiamUser, Box<axiam_sdk::middleware::actix::AxiamExtractorError>> {
     let mut payload = Payload::None;
-    AxiamUser::from_request(req, &mut payload).await
+    Ok(AxiamUser::from_request(req, &mut payload).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +186,7 @@ async fn a_request_with_no_authorization_header_answers_vector_1_body_unchanged(
     let err = extract(&req).await.expect_err("no credential");
 
     assert_eq!(err.error_response().status(), 401);
-    let challenge = www_authenticate(&err).expect("challenge present");
+    let challenge = www_authenticate(&*err).expect("challenge present");
     assert_eq!(challenge, no_credential_vector());
     // No `error` parameter: RFC 6750 §3 says a resource server SHOULD NOT
     // name an error code when the request carried no authentication
@@ -216,7 +216,7 @@ async fn a_request_with_an_expired_token_answers_vector_2_and_says_nothing_else_
     let err = extract(&req).await.expect_err("expired token");
 
     assert_eq!(err.error_response().status(), 401);
-    let challenge = www_authenticate(&err).expect("challenge present");
+    let challenge = www_authenticate(&*err).expect("challenge present");
     assert_eq!(challenge, invalid_token_vector());
     // §28.4 and §28.8: no `error_description`, and nothing derived from the
     // token — every distinction a 401 draws for an unauthenticated stranger
@@ -537,7 +537,7 @@ async fn refuses_a_token_minted_for_another_resource_server() {
     let err = extract(&req).await.expect_err("wrong audience");
 
     assert_eq!(err.error_response().status(), 401);
-    assert_eq!(www_authenticate(&err).unwrap(), invalid_token_vector());
+    assert_eq!(www_authenticate(&*err).unwrap(), invalid_token_vector());
 }
 
 #[tokio::test]
@@ -557,7 +557,7 @@ async fn refuses_a_general_purpose_axiam_user_token_identically() {
     let err = extract(&req).await.expect_err("wrong audience");
 
     assert_eq!(err.error_response().status(), 401);
-    assert_eq!(www_authenticate(&err).unwrap(), invalid_token_vector());
+    assert_eq!(www_authenticate(&*err).unwrap(), invalid_token_vector());
 }
 
 #[tokio::test]
@@ -619,7 +619,7 @@ async fn emits_no_www_authenticate_on_any_response_when_resource_metadata_url_is
     // a bare `Bearer` challenge unconditionally would pass every other test
     // in this file.
     assert_eq!(unauthenticated.error_response().status(), 401);
-    assert!(www_authenticate(&unauthenticated).is_none());
+    assert!(www_authenticate(&*unauthenticated).is_none());
     let body_bytes = actix_web::body::to_bytes(unauthenticated.error_response().into_body())
         .await
         .unwrap();

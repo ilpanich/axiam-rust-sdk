@@ -260,7 +260,8 @@ fn device_expired() -> AxiamError {
 
 /// A failed poll and the `Retry-After` it carried, if any.
 struct PollFailure {
-    err: AxiamError,
+    /// Boxed to keep `Err` small.
+    err: Box<AxiamError>,
     retry_after: Option<std::time::Duration>,
     /// The HTTP status of the answer; `None` for a failure with no answer
     /// (transport, discovery, local).
@@ -270,7 +271,7 @@ struct PollFailure {
 impl From<AxiamError> for PollFailure {
     fn from(err: AxiamError) -> Self {
         Self {
-            err,
+            err: Box::new(err),
             retry_after: None,
             status: None,
         }
@@ -452,7 +453,9 @@ impl AxiamClient {
     ///
     /// Most callers want [`Self::device_login`] instead.
     pub async fn device_poll(&self, params: DevicePollParams) -> Result<OidcTokenSet, AxiamError> {
-        self.device_poll_step(params, None).await.map_err(|f| f.err)
+        self.device_poll_step(params, None)
+            .await
+            .map_err(|f| *f.err)
     }
 
     /// [`Self::device_poll`], keeping the `Retry-After` of a failed poll for
@@ -563,7 +566,7 @@ impl AxiamClient {
                         });
                     }
                     return Ok(Err(PollFailure {
-                        err: oauth2_error_or_fallback(response).await,
+                        err: Box::new(oauth2_error_or_fallback(response).await),
                         retry_after,
                         status: Some(status),
                     }));
@@ -765,7 +768,7 @@ impl AxiamClient {
                             retry_after_secs = retry_after.map_or(0, |d| d.as_secs());
                             continue;
                         }
-                        return Err(e);
+                        return Err(*e);
                     }
                 },
             }

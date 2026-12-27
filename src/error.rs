@@ -793,94 +793,6 @@ fn parse_authz_body_fields(body: &str) -> (Option<String>, Option<String>, Optio
 #[allow(dead_code)]
 fn _assert_no_token_in_display<T: fmt::Display>(_: &T) {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Exercises the otherwise-uncalled `_assert_no_token_in_display` helper
-    // itself (it exists purely to document the redaction invariant at the
-    // type level — no other code path ever calls it).
-    #[test]
-    fn assert_no_token_in_display_accepts_any_display_error_variant() {
-        let auth = AxiamError::auth("msg");
-        _assert_no_token_in_display(&auth);
-    }
-
-    #[test]
-    fn public_constructors_build_the_documented_variants() {
-        assert!(matches!(AxiamError::auth("a"), AxiamError::Auth { .. }));
-        assert!(matches!(
-            AxiamError::authz("b", Some("users:get".into()), None),
-            AxiamError::Authz {
-                action: Some(_),
-                resource_id: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            AxiamError::network("c"),
-            AxiamError::Network { source: None, .. }
-        ));
-        let chained = AxiamError::network_with_source("d", Box::new(std::fmt::Error));
-        assert!(StdError::source(&chained).is_some());
-    }
-
-    /// CONTRACT.md §9 rule 2: waiters receive the leader's outcome. The
-    /// taxonomy variant, the `oauth` payload, the `reason` code and the
-    /// rendered `Display` must all survive the trip.
-    #[test]
-    fn clone_for_waiter_preserves_variant_oauth_payload_and_reason() {
-        let oauth = AxiamError::oauth_protocol_error("invalid_grant", "refresh token revoked");
-        let cloned = oauth.clone_for_waiter();
-        assert!(matches!(cloned, AxiamError::Auth { .. }));
-        assert_eq!(
-            cloned.as_oauth_protocol_error().map(|o| o.error.as_str()),
-            Some("invalid_grant")
-        );
-        assert_eq!(
-            cloned
-                .as_oauth_protocol_error()
-                .map(|o| o.error_description.as_str()),
-            Some("refresh token revoked")
-        );
-        assert_eq!(cloned.to_string(), oauth.to_string());
-
-        let id_token = AxiamError::id_token_invalid(IdTokenFailureReason::NonceMismatch, "nope");
-        let cloned = id_token.clone_for_waiter();
-        assert_eq!(
-            cloned.id_token_failure_reason(),
-            Some(IdTokenFailureReason::NonceMismatch)
-        );
-        assert_eq!(cloned.to_string(), id_token.to_string());
-    }
-
-    #[test]
-    fn clone_for_waiter_keeps_authz_fields_and_drops_only_the_network_source() {
-        let authz = AxiamError::from_http_status(
-            403,
-            r#"{"action":"users:get","resource_id":"r-1"}"#.to_string(),
-        );
-        let cloned = authz.clone_for_waiter();
-        match cloned {
-            AxiamError::Authz {
-                ref action,
-                ref resource_id,
-                ..
-            } => {
-                assert_eq!(action.as_deref(), Some("users:get"));
-                assert_eq!(resource_id.as_deref(), Some("r-1"));
-            }
-            other => panic!("expected Authz, got {other:?}"),
-        }
-
-        let network = AxiamError::network_with_source("boom", Box::new(std::fmt::Error));
-        let cloned = network.clone_for_waiter();
-        assert!(matches!(cloned, AxiamError::Network { source: None, .. }));
-        // Display is unchanged: the format string reads only `message`.
-        assert_eq!(cloned.to_string(), network.to_string());
-    }
-}
-
 /// Why the CONTRACT.md §32.7 receiver helper refused a Security Event Token,
 /// one code per step of its verification order. Surfaced via
 /// [`AxiamError::set_failure_reason`].
@@ -966,5 +878,93 @@ impl AxiamError {
             AxiamError::Auth { set_reason, .. } => *set_reason,
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercises the otherwise-uncalled `_assert_no_token_in_display` helper
+    // itself (it exists purely to document the redaction invariant at the
+    // type level — no other code path ever calls it).
+    #[test]
+    fn assert_no_token_in_display_accepts_any_display_error_variant() {
+        let auth = AxiamError::auth("msg");
+        _assert_no_token_in_display(&auth);
+    }
+
+    #[test]
+    fn public_constructors_build_the_documented_variants() {
+        assert!(matches!(AxiamError::auth("a"), AxiamError::Auth { .. }));
+        assert!(matches!(
+            AxiamError::authz("b", Some("users:get".into()), None),
+            AxiamError::Authz {
+                action: Some(_),
+                resource_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            AxiamError::network("c"),
+            AxiamError::Network { source: None, .. }
+        ));
+        let chained = AxiamError::network_with_source("d", Box::new(std::fmt::Error));
+        assert!(StdError::source(&chained).is_some());
+    }
+
+    /// CONTRACT.md §9 rule 2: waiters receive the leader's outcome. The
+    /// taxonomy variant, the `oauth` payload, the `reason` code and the
+    /// rendered `Display` must all survive the trip.
+    #[test]
+    fn clone_for_waiter_preserves_variant_oauth_payload_and_reason() {
+        let oauth = AxiamError::oauth_protocol_error("invalid_grant", "refresh token revoked");
+        let cloned = oauth.clone_for_waiter();
+        assert!(matches!(cloned, AxiamError::Auth { .. }));
+        assert_eq!(
+            cloned.as_oauth_protocol_error().map(|o| o.error.as_str()),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            cloned
+                .as_oauth_protocol_error()
+                .map(|o| o.error_description.as_str()),
+            Some("refresh token revoked")
+        );
+        assert_eq!(cloned.to_string(), oauth.to_string());
+
+        let id_token = AxiamError::id_token_invalid(IdTokenFailureReason::NonceMismatch, "nope");
+        let cloned = id_token.clone_for_waiter();
+        assert_eq!(
+            cloned.id_token_failure_reason(),
+            Some(IdTokenFailureReason::NonceMismatch)
+        );
+        assert_eq!(cloned.to_string(), id_token.to_string());
+    }
+
+    #[test]
+    fn clone_for_waiter_keeps_authz_fields_and_drops_only_the_network_source() {
+        let authz = AxiamError::from_http_status(
+            403,
+            r#"{"action":"users:get","resource_id":"r-1"}"#.to_string(),
+        );
+        let cloned = authz.clone_for_waiter();
+        match cloned {
+            AxiamError::Authz {
+                ref action,
+                ref resource_id,
+                ..
+            } => {
+                assert_eq!(action.as_deref(), Some("users:get"));
+                assert_eq!(resource_id.as_deref(), Some("r-1"));
+            }
+            other => panic!("expected Authz, got {other:?}"),
+        }
+
+        let network = AxiamError::network_with_source("boom", Box::new(std::fmt::Error));
+        let cloned = network.clone_for_waiter();
+        assert!(matches!(cloned, AxiamError::Network { source: None, .. }));
+        // Display is unchanged: the format string reads only `message`.
+        assert_eq!(cloned.to_string(), network.to_string());
     }
 }
