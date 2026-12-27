@@ -343,9 +343,9 @@ impl AxiamError {
     /// parsed as the server's structured error body
     /// (`{"error":"authorization_denied","message":"...","action":"...",
     /// "resource_id":"..."}`) to populate `action`/`resource_id` when the
-    /// server included them. `message` itself is left exactly as passed in
-    /// (raw body text) — only `action`/`resource_id` are pulled out of the
-    /// same body.
+    /// server included them. `message` itself is left as passed in (raw body
+    /// text), except that the `link_offer` of a `409`, a secret, is replaced
+    /// with `[SENSITIVE]` in it.
     pub fn from_http_status(status: u16, message: impl Into<String>) -> AxiamError {
         let message = message.into();
         match status {
@@ -737,6 +737,18 @@ impl fmt::Display for IdTokenFailureReason {
     }
 }
 
+/// The `link_offer` of an error body, and the body with it redacted.
+fn take_link_offer(body: &str) -> Option<(String, String)> {
+    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let member = value.get_mut("link_offer")?;
+    let offer = member
+        .as_str()
+        .filter(|offer| !offer.is_empty())?
+        .to_string();
+    *member = serde_json::Value::from("[SENSITIVE]");
+    Some((offer, value.to_string()))
+}
+
 /// Best-effort extraction of `action`/`resource_id` out of a REST error
 /// body for the `Authz` variant (CONTRACT.md §2: "SHOULD carry the denied
 /// `action` and `resource_id` if available from the response body"). The
@@ -750,18 +762,6 @@ impl fmt::Display for IdTokenFailureReason {
 ///
 /// The third member is the `reason_code` of a `409` (CONTRACT.md §36.4,
 /// contract 1.62); the caller keeps it only for that status.
-/// The `link_offer` of an error body, and the body with it redacted.
-fn take_link_offer(body: &str) -> Option<(String, String)> {
-    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let member = value.get_mut("link_offer")?;
-    let offer = member
-        .as_str()
-        .filter(|offer| !offer.is_empty())?
-        .to_string();
-    *member = serde_json::Value::from("[SENSITIVE]");
-    Some((offer, value.to_string()))
-}
-
 fn parse_authz_body_fields(body: &str) -> (Option<String>, Option<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     struct AuthzErrorBody {
