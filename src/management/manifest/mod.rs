@@ -1596,10 +1596,6 @@ impl<'c> Manifest<'c> {
         Ok(Done::Plain)
     }
 
-    /// `roles.assign_to_*`, for whichever kind of subject.
-    ///
-    /// `inherit` reaches the wire only as `false` (§27.13 S-10 rule 1), so an
-    /// inheritable assignment's body stays byte-for-byte a pre-1.51 body.
     /// §27.6.1 item 2, the `Update` of a binding: unassign, assign, and on a
     /// failed assign restore what was there. Run through `run_detached`.
     async fn rebind(
@@ -1654,6 +1650,10 @@ impl<'c> Manifest<'c> {
         Ok(())
     }
 
+    /// `roles.assign_to_*`, for whichever kind of subject.
+    ///
+    /// `inherit` reaches the wire only as `false` (§27.13 S-10 rule 1), so an
+    /// inheritable assignment's body stays byte-for-byte a pre-1.51 body.
     async fn assign(
         &self,
         kind: Subject,
