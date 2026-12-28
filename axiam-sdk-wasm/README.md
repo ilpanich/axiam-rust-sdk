@@ -181,6 +181,12 @@ after a reload, a session whose access token has expired cannot be renewed, and
 `restoreSession()` gives `undefined` for it. The person signs in again. On the
 API's own origin, for example behind a reverse proxy, there is no such limit.
 
+That person only **looks** signed out. The session is still alive on the server,
+its refresh cookie is still in the browser, and this page cannot end it: it has no
+CSRF token to sign out with. On a shared computer this matters. Where you show the
+sign-in form on another origin, also offer a link to the sign-out on AXIAM's own
+origin (AXIAM's web interface, or the sign-out page you run there).
+
 ## OPAQUE in a browser: the honest limit
 
 `loginOpaque` keeps the password inside the wasm module. A TLS-terminating proxy,
