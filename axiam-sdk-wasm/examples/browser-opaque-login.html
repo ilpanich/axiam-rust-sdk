@@ -9,10 +9,10 @@
       python3 -m http.server 8080
       # then open http://localhost:8080/examples/browser-opaque-login.html
 
-  Point AXIAM_BASE at an AXIAM whose CORS configuration allows this origin WITH
-  credentials, or serve this page same-origin with the API. Without that, the
-  session cookies never arrive and every call 401s — which looks like a broken
-  login and is a CORS problem.
+  Set the base URL to an AXIAM on the same site (here: also on localhost) whose
+  CORS list has this origin, or serve this page from the origin of the API.
+  Without that the browser refuses the answers, which looks like a broken login
+  and is a CORS problem.
 -->
 <!doctype html>
 <meta charset="utf-8">
@@ -48,6 +48,8 @@
 <input id="pass" type="password">
 
 <button id="go">Sign in</button>
+<button id="restore">Restore session</button>
+<button id="out">Sign out</button>
 <div id="log">Ready.</div>
 
 <script type="module">
@@ -58,12 +60,39 @@
   await init();
   document.getElementById("log").textContent = `axiam-sdk ${sdkVersion()} loaded.`;
 
-  document.getElementById("go").addEventListener("click", async () => {
-    const client = new AxiamWasmClient(
+  // One client per page: the browser has one set of session cookies.
+  let client;
+  const connect = () => {
+    client ??= new AxiamWasmClient(
       document.getElementById("base").value,
       document.getElementById("org").value,
       document.getElementById("tenant").value,
     );
+    return client;
+  };
+
+  // After a page reload the browser still holds the session; the client is new.
+  document.getElementById("restore").addEventListener("click", async () => {
+    try {
+      const user = await connect().restoreSession();
+      log(user ? `still signed in as ${user.username}` : "nobody is signed in");
+    } catch (err) {
+      log("could not ask the server: " + err.message);
+    }
+  });
+
+  document.getElementById("out").addEventListener("click", async () => {
+    try {
+      await connect().logout();
+      log("signed out");
+    } catch (err) {
+      // The server may still hold the session: never report this as a sign-out.
+      log("the sign-out could not be confirmed, try again: " + err.message);
+    }
+  });
+
+  document.getElementById("go").addEventListener("click", async () => {
+    const client = connect();
     const user = document.getElementById("user").value;
     const pass = document.getElementById("pass").value;
 
@@ -75,33 +104,41 @@
       // run during a migration.
       log("attempting OPAQUE…  (Argon2id runs here; the pause is the point)");
       result = await client.loginOpaque(user, pass);
-      log("signed in over OPAQUE — the password never left this page");
     } catch (err) {
       const message = String(err?.message ?? err);
 
       // The tenant does not offer OPAQUE. This is a property of the tenant, not a
       // credential failure, so fall back rather than telling the user their
       // password is wrong.
-      if (message.includes("does not offer Secure Remote Password")) {
+      if (message.includes("does not offer OPAQUE")) {
         log("tenant has OPAQUE disabled — falling back to password login");
-        result = await client.login(user, pass);
-        log("signed in with a password");
-      } else if (message.includes("failed to prove")) {
-        // The endpoint that answered does not hold this account's verifier, so
-        // it is not the server it claims to be. Do NOT retry over the password
-        // path: that would hand the same endpoint the plaintext it just failed
-        // to prove it deserves.
-        log("ABORTED: the server could not prove its identity. Not retrying.");
-        return;
+        try {
+          result = await client.login(user, pass);
+        } catch (refused) {
+          log("sign-in failed: " + refused.message);
+          return;
+        }
       } else {
+        // A wrong password and a server that does not hold this account's record
+        // look the same, by design. Do NOT retry over the password path: that
+        // would hand the plaintext to an endpoint that proved nothing.
         log("sign-in failed: " + message);
         return;
       }
     }
 
+    if (result.mfaSetupRequired) {
+      log("this tenant requires a second factor; set one up first");
+      return;
+    }
     if (result.mfaRequired) {
       const code = prompt(`MFA required (${result.availableMethods.join(", ")}). Code?`);
-      result = await client.verifyMfa(code ?? "");
+      try {
+        result = await client.verifyMfa(code ?? "");
+      } catch (refused) {
+        log("sign-in failed: " + refused.message);
+        return;
+      }
       log("MFA accepted");
     }
 

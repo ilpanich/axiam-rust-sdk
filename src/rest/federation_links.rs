@@ -542,7 +542,7 @@ impl AxiamClient {
         operation: &'static str,
         path: &str,
         offer: &Sensitive<String>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.ensure_open()?;
         let body = OfferBody {
             offer: offer.expose(),
@@ -578,7 +578,7 @@ impl AxiamClient {
         method: Method,
         path: String,
         body: Option<&B>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.ensure_not_logged_out()?;
         // Only the list is a read; it is refreshed and replayed like one.
         let read = method == Method::GET;

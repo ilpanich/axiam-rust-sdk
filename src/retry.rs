@@ -78,7 +78,15 @@ pub(crate) struct TokioSleeper;
 
 impl Sleeper for TokioSleeper {
     fn sleep(&self, d: Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(tokio::time::sleep(d))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Box::pin(tokio::time::sleep(d))
+        }
+        // The tokio timer needs a runtime, which a browser has not: it panics.
+        #[cfg(target_arch = "wasm32")]
+        {
+            Box::pin(crate::wire::after(d))
+        }
     }
 }
 

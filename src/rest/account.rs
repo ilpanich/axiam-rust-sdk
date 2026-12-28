@@ -524,7 +524,7 @@ impl AxiamClient {
         &self,
         path: &str,
         body: &B,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.send_current(self.account_request(path, body))
             .await
             .map_err(|e| AxiamError::Network {
@@ -551,7 +551,7 @@ impl AxiamClient {
             .json(body)
     }
 
-    async fn mfa_enrollment(response: reqwest::Response) -> Result<MfaEnrollment, AxiamError> {
+    async fn mfa_enrollment(response: crate::wire::Response) -> Result<MfaEnrollment, AxiamError> {
         match response.status().as_u16() {
             200 => {
                 let wire: MfaEnrollWire = response.json().await.map_err(deser_err)?;
@@ -564,7 +564,7 @@ impl AxiamClient {
         }
     }
 
-    async fn expect_success(response: reqwest::Response) -> Result<(), AxiamError> {
+    async fn expect_success(response: crate::wire::Response) -> Result<(), AxiamError> {
         match response.status().as_u16() {
             200 | 202 | 204 => Ok(()),
             status => Err(map_error_response(status, response).await),

@@ -523,7 +523,9 @@ impl AxiamClient {
         Self::read_challenge(response).await
     }
 
-    async fn read_challenge(response: reqwest::Response) -> Result<WebauthnChallenge, AxiamError> {
+    async fn read_challenge(
+        response: crate::wire::Response,
+    ) -> Result<WebauthnChallenge, AxiamError> {
         match response.status().as_u16() {
             200 => {
                 let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
@@ -590,7 +592,7 @@ impl AxiamClient {
         &self,
         path: &str,
         body: &B,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.send_current(self.webauthn_request(path, body))
             .await
             .map_err(|e| AxiamError::Network {
@@ -640,7 +642,7 @@ impl AxiamClient {
         path: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let request = self
             .http()
             .post(self.url(path))

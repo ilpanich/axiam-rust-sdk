@@ -1,20 +1,5 @@
 //! `axiam-sdk-wasm` — the AXIAM Rust SDK, in a browser.
 //!
-//! # Known issue: sign-in and session renewal do not work in a browser
-//!
-//! In this version the SDK looks for the session cookie, which browsers hide
-//! from page code. Use the TypeScript SDK (`axiam-sdk` on npm) for browser
-//! applications until this is fixed
-//! ([#180](https://github.com/ilpanich/axiam-rust-sdk/issues/180)).
-//!
-//! * `login`, `loginOpaque` and `verifyMfa` reject even when the server
-//!   accepted the sign-in; the browser then holds the session cookies. `login`
-//!   and `loginOpaque` still return the `mfaRequired` result.
-//! * `refresh` rejects without sending a request.
-//! * `logout` rejects without sending a request, so the session is not ended.
-//! * `checkAccess`, `can` and `batchCheck` send no `X-CSRF-Token` header, which
-//!   the AXIAM server requires on a request authenticated by cookie.
-//!
 //! # What this is
 //!
 //! A `wasm-bindgen` façade over [`axiam_sdk`]. It holds no protocol logic: every
@@ -34,7 +19,8 @@
 //! * **mTLS and custom CA roots.** The browser chooses the client certificate
 //!   and owns the trust store. `axiam-sdk` returns a typed error for both
 //!   rather than accepting the call and ignoring it.
-//! * **Request timeouts and redirect policy.** `fetch` exposes neither.
+//! * **A configurable request timeout.** `fetch` has none; a request of a
+//!   session is given up after 30 seconds.
 //!
 //! Everything else — login (password and OPAQUE), MFA, refresh, logout,
 //! `check_access`/`can`/`batch_check`, the decision memo, local JWKS
@@ -45,10 +31,21 @@
 //!
 //! Tokens arrive as `HttpOnly` cookies and the browser stores them. That is
 //! *stronger* than the native SDK's in-process jar, which `HttpOnly` cannot
-//! protect: page script, including this module, genuinely cannot read them.
-//! Requests must therefore be same-origin with the AXIAM API, or the API must
-//! send CORS headers permitting credentials — a cross-origin `fetch` without
-//! `credentials` will not carry the session and every call will 401.
+//! protect: page script, including this module, genuinely cannot read them. The
+//! client therefore learns who signed in from the server's answer, and after a
+//! page reload from `restoreSession`.
+//!
+//! Every request is made with credentials, and every request that changes
+//! something carries the `X-CSRF-Token` the server asks for. A redirect of such
+//! a request is an error: it would take the CSRF token to wherever it points.
+//!
+//! The page may be on the origin of the AXIAM API or on another origin **of the
+//! same site** (`app.example.com` and `iam.example.com`) that is on the server's
+//! CORS list. On another site the browser attaches no session cookie, because
+//! they are `SameSite=Strict`.
+//!
+//! Use one client per page: the browser has one set of session cookies, whatever
+//! number of clients there are.
 //!
 //! # OPAQUE in a browser: the honest limit
 //!
@@ -97,6 +94,10 @@ fn to_js_value<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
 #[serde(rename_all = "camelCase")]
 struct JsLoginResult {
     mfa_required: bool,
+    /// The tenant requires a second factor and the account has none: nobody is
+    /// signed in, and this package cannot enrol one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mfa_setup_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     challenge_token: Option<String>,
     available_methods: Vec<String>,
@@ -110,12 +111,26 @@ impl From<axiam_sdk::rest::auth::LoginResult> for JsLoginResult {
     fn from(result: axiam_sdk::rest::auth::LoginResult) -> Self {
         Self {
             mfa_required: result.mfa_required,
+            mfa_setup_required: result.mfa_setup_required,
             challenge_token: result.challenge_token.map(|t| t.expose().clone()),
             available_methods: result.available_methods,
             session_id: result.session_id.map(|id| id.to_string()),
             expires_in: result.expires_in,
         }
     }
+}
+
+/// Whose session the browser holds, in the shape JavaScript expects.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSessionUser {
+    user_id: String,
+    username: String,
+    email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    org_id: Option<String>,
 }
 
 /// An authorization decision, in the shape JavaScript expects.
@@ -184,6 +199,52 @@ impl AxiamWasmClient {
         Ok(Self { inner })
     }
 
+    /// Build a client against `base_url`, scoped by the UUIDs of the
+    /// organization and the tenant.
+    ///
+    /// A session whose access token has expired is renewed with these ids. A
+    /// client built from slugs learns them from a sign-in, so after a page
+    /// reload only a client built here can renew one; `restoreSession` returns
+    /// them as `orgId` and `tenantId`, for the page to keep.
+    #[wasm_bindgen(js_name = withIds)]
+    pub fn with_ids(base_url: &str, org_id: &str, tenant_id: &str) -> Result<AxiamWasmClient, JsValue> {
+        install_panic_hook();
+        let inner = AxiamClient::builder()
+            .base_url(base_url)
+            .map_err(to_js)?
+            .org_id(parse_uuid("orgId", org_id)?)
+            .tenant_id(parse_uuid("tenantId", tenant_id)?)
+            .build()
+            .map_err(to_js)?;
+        Ok(Self { inner })
+    }
+
+    /// Take up the session the browser holds, after a page reload.
+    ///
+    /// Resolves to `{ userId, username, email, tenantId, orgId }`, or to
+    /// `undefined` when nobody is signed in: then show the sign-in form. A
+    /// session whose access token has expired is renewed first where that is
+    /// possible, on the API's own origin and with a client built by
+    /// `withIds`; otherwise it is `undefined` too.
+    ///
+    /// On another origin of the same site, `checkAccess`, `refresh` and `logout`
+    /// are refused after a reload until the next sign-in: the page cannot read
+    /// the CSRF cookie of the API, and the server sends the value only with a
+    /// sign-in or a refresh.
+    #[wasm_bindgen(js_name = restoreSession)]
+    pub async fn restore_session(&self) -> Result<JsValue, JsValue> {
+        let Some(user) = self.inner.restore_session().await.map_err(to_js)? else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        to_js_value(&JsSessionUser {
+            user_id: user.user_id.to_string(),
+            username: user.username,
+            email: user.email,
+            tenant_id: user.tenant_id.map(|id| id.to_string()),
+            org_id: user.org_id.map(|id| id.to_string()),
+        })
+    }
+
     /// `POST /api/v1/auth/login` — password login.
     ///
     /// Prefer [`Self::loginOpaque`] where the tenant offers it: this method puts
@@ -245,6 +306,11 @@ impl AxiamWasmClient {
     }
 
     /// `POST /api/v1/auth/logout`.
+    ///
+    /// Always reaches the server, also after a page reload or a sign-in that was
+    /// rejected here, because the browser may hold a session all the same. When
+    /// it rejects, the server may still hold the session: do not tell the person
+    /// that they are signed out. It can be called again.
     #[wasm_bindgen(js_name = logout)]
     pub async fn logout(&self) -> Result<(), JsValue> {
         self.inner.logout().await.map_err(to_js)
@@ -380,6 +446,12 @@ pub fn sdk_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+fn parse_uuid(name: &str, value: &str) -> Result<uuid::Uuid, JsValue> {
+    value
+        .parse()
+        .map_err(|_| js_sys::Error::new(&format!("{name} must be a UUID, got {value:?}")).into())
+}
+
 /// Parse a resource UUID, with a message that names the offending value.
 ///
 /// A bad resource id is a caller mistake, and saying so is much more useful
@@ -387,12 +459,7 @@ pub fn sdk_version() -> String {
 /// as "you lack permission" and sends the reader looking at roles instead of at
 /// their own string.
 fn parse_resource(resource: &str) -> Result<uuid::Uuid, JsValue> {
-    resource.parse().map_err(|_| {
-        js_sys::Error::new(&format!(
-            "resource must be a UUID, got {resource:?}"
-        ))
-        .into()
-    })
+    parse_uuid("resource", resource)
 }
 
 /// Run a complete OPAQUE registration and login inside this module, for

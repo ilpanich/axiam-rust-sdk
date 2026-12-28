@@ -347,7 +347,10 @@ pub struct SsoCompleteResult {
 /// `OAuth2ErrorResponse`-shaped body becomes [`AxiamError::oauth_protocol_error`]
 /// (CONTRACT.md §12.3 rule 3); anything else falls back to the generic
 /// [`AxiamError::from_http_status`] mapping.
-pub(crate) async fn oauth2_error_or_fallback(response: reqwest::Response) -> AxiamError {
+pub(crate) async fn oauth2_error_or_fallback(
+    response: impl Into<crate::wire::Response>,
+) -> AxiamError {
+    let response = response.into();
     let status = response.status().as_u16();
     // CONTRACT.md §12.1 rule 3: a `3xx` answer to an `/oauth2/*` POST is a
     // `NetworkError`, whatever its body says. The status is checked *before*
@@ -387,7 +390,10 @@ pub(crate) async fn oauth2_error_or_fallback(response: reqwest::Response) -> Axi
     AxiamError::from_http_status(status, text)
 }
 
-pub(crate) fn network_err(context: &str, e: reqwest::Error) -> AxiamError {
+pub(crate) fn network_err(
+    context: &str,
+    e: impl std::error::Error + Send + Sync + 'static,
+) -> AxiamError {
     AxiamError::Network {
         message: format!("{context}: {e}"),
         source: Some(Box::new(e)),
@@ -783,7 +789,7 @@ impl AxiamClient {
         op: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)
@@ -799,7 +805,7 @@ impl AxiamClient {
         op: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let request = self
             .http()
             .post(url)

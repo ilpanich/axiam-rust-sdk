@@ -458,7 +458,7 @@ impl AxiamClient {
         path: &str,
         pat: &Sensitive<String>,
         body: Option<&B>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)

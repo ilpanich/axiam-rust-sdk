@@ -325,8 +325,8 @@ operations (`mfa_enroll`, `resend_own_verification`, `webauthn_register_start`,
 A request that carries your current password or a single-use proof (a TOTP code, a WebAuthn
 `state_token`, a provider-link or federation `state`, a reset, verification, setup, export or
 cancellation token) is sent once: its `401` is returned and starts no refresh. A redirect is
-followed only for a `GET`, and only within the origin of the base URL; in a browser, redirects are
-the browser's.
+followed only for a `GET`, and only within the origin of the base URL; in a browser, a `GET` follows
+the redirects the browser does, without a CSRF token.
 
 With the credential of `authenticate_device`, `logout()` discards it, sends nothing and succeeds:
 that token names no session. An application that holds a refresh token from CIBA or the device
@@ -341,7 +341,8 @@ logout is still sent once with the access token held. Only a `204` of the logout
 other answer, and a refused refresh of its own, is returned as the error. **After a failed
 `logout()` do not tell the person that they are signed out**: say that the sign-out could not be
 confirmed. In a browser the `httpOnly` cookies belong to the
-browser; only the server's answer expires them.
+browser; only the server's answer expires them. The browser build therefore sends the logout even
+when the client knows of no session.
 
 ### Telemetry hooks (§19)
 
@@ -2755,6 +2756,10 @@ The browser build is REST + OPAQUE only: gRPC and AMQP need sockets, and mTLS an
 custom CA roots belong to the browser rather than to page script (both return a
 typed error rather than being silently ignored). See that package's README for
 the full list and for the CORS requirement that comes with `HttpOnly` cookies.
+
+It never sees a token: the browser keeps the cookies, and who signed in is what
+the server answers. `AxiamClient::restore_session` (this build only) takes up the
+session the browser holds after a page reload.
 
 It is also the one build of this SDK that can run a **WebAuthn ceremony**
 (§24.6b): `navigator.credentials` is reachable there through `web-sys`, where the

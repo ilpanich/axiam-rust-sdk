@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Re-vendored `openapi.json` and `management-registry.json`. The spec gains the browser-only
   `POST /oauth2/authorize/logout`, AXIAM's own sign-out confirmation, which no SDK operation calls.
   The SDK's API and `CONTRACT.md` (1.75) are unchanged.
+### Fixed
+
+- **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
+  session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
+  the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
+  who signed in from the server's answer, sends `X-CSRF-Token` on every request that changes
+  something, the authorization checks included, and makes its requests with credentials. A logout is
+  always sent. The page may be on another origin of the same site that is on the server's CORS list.
+  Native builds are unchanged.
+- **Browser build**: a request that changes something does not follow a redirect, a request of a
+  session is given up after 30 seconds, and a retry after a `503` or `429` no longer panics.
+- The browser example fell back to a password login only for an error text that no longer exists.
+
+### Added
+
+- **Browser build**: `restoreSession()` takes up the session after a page reload, and
+  `AxiamWasmClient.withIds(baseUrl, orgId, tenantId)` builds a client that can renew an expired one
+  then (`AxiamClient::restore_session` and `SessionUser` in the crate, `wasm32` only). The result of
+  a sign-in has `mfaSetupRequired` when the tenant demands a second factor the account does not have.
 
 ## [1.8.0] - 2026-12-28
 

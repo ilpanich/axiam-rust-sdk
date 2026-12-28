@@ -12,6 +12,7 @@ use crate::AxiamError;
 use crate::Sensitive;
 use crate::client::{AxiamClient, NewSession, OrgIdentifier, SignIn, TenantIdentifier};
 use crate::cookies::CookieJar;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::token::jwks::Claims;
 use crate::token::manager::SessionGate;
 use crate::token::refresh_guard::RefreshedTokens;
@@ -20,6 +21,8 @@ const LOGIN_PATH: &str = "/api/v1/auth/login";
 const MFA_VERIFY_PATH: &str = "/api/v1/auth/mfa/verify";
 pub(crate) const REFRESH_PATH: &str = "/api/v1/auth/refresh";
 const LOGOUT_PATH: &str = "/api/v1/auth/logout";
+#[cfg(target_arch = "wasm32")]
+const ME_PATH: &str = "/api/v1/auth/me";
 const DEVICE_PATH: &str = "/api/v1/auth/device";
 
 // ---------------------------------------------------------------------------
@@ -89,6 +92,7 @@ struct RefreshRequestBody {
     org_id: Uuid,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Serialize)]
 struct LogoutRequestBody {
     session_id: Uuid,
@@ -152,6 +156,12 @@ impl LoginUserInfoWire {
 
 /// `200 OK` body from `/api/v1/auth/login`, `/api/v1/auth/mfa/verify`, and
 /// (fields overlap) `/api/v1/auth/refresh`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Deserialize)]
+struct MeWire {
+    user: LoginUserInfoWire,
+}
+
 #[derive(Debug, Deserialize)]
 struct LoginSuccessResponseWire {
     user: LoginUserInfoWire,
@@ -168,6 +178,7 @@ struct MfaRequiredResponseWire {
     available_methods: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Deserialize)]
 struct RefreshSuccessResponseWire {
     expires_in: u64,
@@ -437,11 +448,12 @@ impl LoginResult {
 /// session the same way (addendum judgment call 16) and must run the identical
 /// sync rather than a partial copy of it — see
 /// [`AxiamClient::sso_complete`](crate::client::AxiamClient::sso_complete).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn absorb_session_cookies(
     client: &AxiamClient,
     sign_in: SignIn,
     user: Option<&LoginUserInfoWire>,
-) -> Result<Claims, AxiamError> {
+) -> Result<(), AxiamError> {
     let access = sign_in
         .jar
         .access_token(client.base_url())
@@ -469,16 +481,50 @@ pub(crate) async fn absorb_session_cookies(
         sign_in,
         NewSession {
             access,
-            exp: claims.exp,
+            exp: Some(claims.exp),
             tenant_id,
             org_id,
             principal_tenant_id: user.and_then(|u| u.principal_tenant_id.or(u.tenant_id)),
             principal_scope: user.map(LoginUserInfoWire::principal_scope),
             bearer: false,
         },
-    )?;
+    )
+}
 
-    Ok(claims)
+/// The browser form: page code cannot read the token, so who signed in is what
+/// the server says, in the sign-in's answer or at `GET /api/v1/auth/me`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn absorb_session_cookies(
+    client: &AxiamClient,
+    sign_in: SignIn,
+    user: Option<&LoginUserInfoWire>,
+) -> Result<(), AxiamError> {
+    let asked;
+    let user = match user {
+        Some(user) => user,
+        None => {
+            asked = client.ask_who(&sign_in.jar).await?;
+            &asked
+        }
+    };
+    let access = sign_in
+        .jar
+        .access_token(client.base_url())
+        .ok_or_else(|| AxiamError::auth("the browser holds no session"))?;
+    // A refresh names the tenant the principal belongs to, not the one it acts on.
+    let home = user.principal_tenant_id.or(user.tenant_id);
+    client.adopt(
+        sign_in,
+        NewSession {
+            access,
+            exp: None,
+            tenant_id: home,
+            org_id: user.org_id,
+            principal_tenant_id: home,
+            principal_scope: Some(user.principal_scope()),
+            bearer: false,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -491,7 +537,7 @@ impl AxiamClient {
     /// tenant and scope, and build the [`LoginResult`].
     async fn complete_login_success(
         &self,
-        response: reqwest::Response,
+        response: crate::wire::Response,
         sign_in: SignIn,
     ) -> Result<LoginResult, AxiamError> {
         let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
@@ -566,7 +612,7 @@ impl AxiamClient {
     pub(super) async fn mfa_setup_outcome(
         &self,
         sign_in: &crate::client::SignIn,
-        response: reqwest::Response,
+        response: crate::wire::Response,
     ) -> Result<LoginResult, AxiamError> {
         let body = response.text().await.unwrap_or_default();
         if let Ok(wire) = serde_json::from_str::<MfaSetupRequiredResponseWire>(&body)
@@ -678,6 +724,8 @@ impl AxiamClient {
         let refresh = call.run(observed_value, move |_refresh_token_unused| async move {
             #[cfg(test)]
             before_send::wait().await;
+            #[cfg(target_arch = "wasm32")]
+            let _turn = client.cookie_turn().await;
             // The last step before the request leaves (§9 rule 10).
             client.cookies_of(epoch)?;
             client.refresh_wire(&jar, ids, &gate).await
@@ -719,7 +767,14 @@ impl AxiamClient {
                 retry_after: None,
                 refusal: None,
             })?;
-        let org_id = self.resolved_org_id().ok_or_else(|| AxiamError::Auth {
+        let org_id = self.resolved_org_id();
+        // After a page reload the configuration may be all there is.
+        #[cfg(target_arch = "wasm32")]
+        let org_id = org_id.or(match self.org_identifier() {
+            Some(OrgIdentifier::Id(id)) => Some(*id),
+            _ => None,
+        });
+        let org_id = org_id.ok_or_else(|| AxiamError::Auth {
             message: "org_id could not be resolved; login() must succeed before refresh()".into(),
             oauth: None,
             reason: None,
@@ -756,6 +811,17 @@ impl AxiamClient {
         })?;
 
         match response.status().as_u16() {
+            // The browser has taken the new cookies; nothing in the body matters.
+            #[cfg(target_arch = "wasm32")]
+            200 => Ok(RefreshedTokens {
+                access: jar
+                    .access_token(self.base_url())
+                    .ok_or_else(|| AxiamError::auth("the browser holds no session"))?,
+                refresh: jar.refresh_token(&self.url(REFRESH_PATH)),
+                exp: None,
+                tenant_id: None,
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
             200 => {
                 let wire: RefreshSuccessResponseWire = response.json().await.map_err(deser_err)?;
                 let access = jar
@@ -803,6 +869,11 @@ impl AxiamClient {
     /// failure is returned: the server may then still hold the session, so do
     /// not tell the person that they are signed out. A caller that stops waiting (a timeout,
     /// a dropped future) does not stop the sign-out.
+    ///
+    /// In the browser build the sign-out is sent even when this client knows of
+    /// no session: the browser may hold one, from before a page reload or from a
+    /// sign-in that was reported as failed. It takes its turn after a sign-in or
+    /// a refresh already on the wire, and before a sign-in started after it.
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
@@ -815,7 +886,13 @@ impl AxiamClient {
             let wires = state.gate.wires();
             let csrf = self.csrf_token();
             let (detached, jar) = self.end_session(&mut state);
-            let Some(access) = detached.access else {
+            #[cfg(target_arch = "wasm32")]
+            let access = detached
+                .access
+                .or_else(|| jar.access_token(self.base_url()));
+            #[cfg(not(target_arch = "wasm32"))]
+            let access = detached.access;
+            let Some(access) = access else {
                 return Err(AxiamError::Auth {
                     message: "no active session to log out".into(),
                     oauth: None,
@@ -844,7 +921,27 @@ impl AxiamClient {
             }
         };
         let client = self.clone();
-        crate::detached::run_detached(async move { client.end_server_session(ending).await }).await
+        #[cfg(not(target_arch = "wasm32"))]
+        let turn = std::future::ready(());
+        // Polled once here, so that this logout is in the queue before anything
+        // that is called after it.
+        #[cfg(target_arch = "wasm32")]
+        let turn = {
+            let waiting = self.clone();
+            let mut turn = Box::pin(async move { waiting.cookie_turn().await });
+            let first = std::future::poll_fn(|cx| std::task::Poll::Ready(turn.as_mut().poll(cx)));
+            match first.await {
+                std::task::Poll::Ready(held) => {
+                    Box::pin(std::future::ready(held)) as std::pin::Pin<Box<dyn Future<Output = _>>>
+                }
+                std::task::Poll::Pending => turn,
+            }
+        };
+        crate::detached::run_detached(async move {
+            let _turn = turn.await;
+            client.end_server_session(ending).await
+        })
+        .await
     }
 
     /// The wire half of [`Self::logout`], on what it took away.
@@ -883,14 +980,44 @@ impl AxiamClient {
         if response.status().as_u16() != 204 {
             return Err(map_error_response(response.status().as_u16(), response).await);
         }
+        #[cfg(target_arch = "wasm32")]
+        ending.jar.clear();
         Ok(())
     }
 
-    async fn send_logout(&self, ending: &Ending) -> Result<reqwest::Response, AxiamError> {
-        // The server keys logout off the session id embedded in the caller's
-        // own JWT (`jti`), cross-validated server-side against the
-        // authenticated user. Read without verifying it: it is this client's
-        // own token going back, and it may have expired.
+    async fn send_logout(&self, ending: &Ending) -> Result<crate::wire::Response, AxiamError> {
+        // Without a session id the server ends the session of the token it gets.
+        #[cfg(target_arch = "wasm32")]
+        let body = serde_json::json!({});
+        #[cfg(not(target_arch = "wasm32"))]
+        let body = self.logout_body(ending)?;
+
+        let mut request = self
+            .http()
+            .post(self.url(LOGOUT_PATH))
+            .tenant_headers_of(self)
+            .json(&body);
+        if let Some(csrf) = ending
+            .jar
+            .csrf_token(self.base_url())
+            .or_else(|| ending.csrf.clone())
+        {
+            request = request.header("X-CSRF-Token", csrf);
+        }
+        AxiamClient::send_on(&ending.jar, request)
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("logout request failed: {e}"),
+                source: Some(Box::new(e)),
+            })
+    }
+
+    /// The server keys logout off the session id embedded in the caller's
+    /// own JWT (`jti`), cross-validated server-side against the
+    /// authenticated user. Read without verifying it: it is this client's
+    /// own token going back, and it may have expired.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn logout_body(&self, ending: &Ending) -> Result<LogoutRequestBody, AxiamError> {
         let access = ending
             .jar
             .access_token(self.base_url())
@@ -908,24 +1035,73 @@ impl AxiamClient {
                 refusal: None,
             })?;
 
-        let mut request = self
-            .http()
-            .post(self.url(LOGOUT_PATH))
-            .tenant_headers_of(self)
-            .json(&LogoutRequestBody { session_id });
-        if let Some(csrf) = ending
-            .jar
-            .csrf_token(self.base_url())
-            .or_else(|| ending.csrf.clone())
+        Ok(LogoutRequestBody { session_id })
+    }
+
+    /// Take up the session the browser holds, after a page reload: ask
+    /// `GET /api/v1/auth/me` who is signed in. Browser build only.
+    ///
+    /// `None` when nobody is. With the access token expired, the session is
+    /// refreshed first; that needs the organization's and the tenant's UUIDs
+    /// (a client built from slugs learns them from a sign-in, so not after a
+    /// reload) and the CSRF token, which is readable only on the origin of the
+    /// API. Without them an expired session is `None` too.
+    ///
+    /// On another origin this restores a session for reading alone: until the
+    /// next sign-in there is no CSRF token to send, and the server refuses a
+    /// `POST` without one.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn restore_session(&self) -> Result<Option<SessionUser>, AxiamError> {
+        let sign_in = self.sign_in()?;
+        let turn = self.cookie_turn().await;
+        sign_in.turn.replace(Some(turn));
+        let mut answer = self.ask_who(&sign_in.jar).await;
+        if matches!(answer, Err(AxiamError::Auth { .. }))
+            && let Ok(ids) = self.refresh_ids().await
+            && sign_in.jar.csrf_token(self.base_url()).is_some()
         {
-            request = request.header("X-CSRF-Token", csrf);
+            answer = match self
+                .refresh_wire(&sign_in.jar, ids, &SessionGate::default())
+                .await
+            {
+                Ok(_) => self.ask_who(&sign_in.jar).await,
+                Err(refused) => Err(refused),
+            };
         }
-        AxiamClient::send_on(&ending.jar, request)
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("logout request failed: {e}"),
-                source: Some(Box::new(e)),
-            })
+        let user = match answer {
+            Ok(user) => user,
+            Err(AxiamError::Auth { .. }) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        self.decision_memo().clear();
+        absorb_session_cookies(self, sign_in, Some(&user)).await?;
+        Ok(Some(SessionUser {
+            user_id: user.id,
+            username: user.username,
+            email: user.email,
+            tenant_id: user.principal_tenant_id.or(user.tenant_id),
+            org_id: user.org_id,
+        }))
+    }
+
+    /// `GET /api/v1/auth/me` on the browser's cookies: whose session it holds.
+    #[cfg(target_arch = "wasm32")]
+    async fn ask_who(&self, jar: &CookieJar) -> Result<LoginUserInfoWire, AxiamError> {
+        let request = self
+            .http_read()
+            .get(self.url(ME_PATH))
+            .header("X-Tenant-ID", self.tenant_header_value());
+        let response =
+            AxiamClient::send_on(jar, request)
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("session request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?;
+        match response.status().as_u16() {
+            200 => Ok(response.json::<MeWire>().await.map_err(deser_err)?.user),
+            status => Err(map_error_response(status, response).await),
+        }
     }
 
     /// `POST /api/v1/auth/device` — log in as the service account bound to
@@ -1037,7 +1213,7 @@ impl AxiamClient {
             sign_in,
             NewSession {
                 access: access.clone_inner(),
-                exp: claims.exp,
+                exp: Some(claims.exp),
                 tenant_id: Uuid::parse_str(&claims.tenant_id).ok(),
                 org_id: claims
                     .org_id
@@ -1089,6 +1265,7 @@ impl AxiamClient {
 /// What [`AxiamClient::logout`] took away from the client, to end it at the
 /// server.
 struct Ending {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     access: Sensitive<String>,
     jar: CookieJar,
     csrf: Option<String>,
@@ -1100,18 +1277,40 @@ struct Ending {
     ids: Option<RefreshRequestBody>,
 }
 
+/// Who the browser's session belongs to; see [`AxiamClient::restore_session`].
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SessionUser {
+    /// The user's id.
+    pub user_id: Uuid,
+    /// The user's name.
+    pub username: String,
+    /// The user's address.
+    pub email: String,
+    /// The tenant the user belongs to.
+    pub tenant_id: Option<Uuid>,
+    /// The organization of that tenant.
+    pub org_id: Option<Uuid>,
+}
+
 /// Map a non-2xx REST response to an [`AxiamError`] per CONTRACT.md §2,
 /// pulling a human-readable message out of the body if present (never a
 /// raw token — these responses never carry one).
-pub(crate) async fn map_error_response(status: u16, response: reqwest::Response) -> AxiamError {
+pub(crate) async fn map_error_response(
+    status: u16,
+    response: impl Into<crate::wire::Response>,
+) -> AxiamError {
     let message = response
+        .into()
         .text()
         .await
         .unwrap_or_else(|_| "no response body".to_string());
     AxiamError::from_http_status(status, message)
 }
 
-pub(crate) fn deser_err(e: reqwest::Error) -> AxiamError {
+pub(crate) fn deser_err(e: impl Into<crate::wire::Error>) -> AxiamError {
+    let e = e.into();
     AxiamError::Network {
         message: format!("failed to parse response body: {e}"),
         source: Some(Box::new(e)),
@@ -1271,7 +1470,7 @@ mod never_sent_tests {
                 sign_in,
                 NewSession {
                     access: Sensitive::new(access),
-                    exp: 9_999_999_999,
+                    exp: Some(9_999_999_999),
                     tenant_id: Some(Uuid::nil()),
                     org_id: Some(Uuid::nil()),
                     principal_tenant_id: None,
