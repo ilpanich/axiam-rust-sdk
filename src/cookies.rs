@@ -23,8 +23,8 @@
 //! mark of its own where the native build holds the access token.
 //!
 //! The one value it needs back is the CSRF token, which is not secret (§3). The
-//! server sends it as the `X-CSRF-Token` response header of a sign-in and of a
-//! refresh; the jar keeps the last one, in memory. On the API's own origin the
+//! server sends it as the `X-CSRF-Token` response header of a sign-in, of a
+//! refresh and of `GET /api/v1/auth/me`; the jar keeps the last one, in memory. On the API's own origin the
 //! `axiam_csrf` cookie is readable and comes first: it survives a page reload,
 //! and another tab may have renewed the session. Across origins there is only
 //! the header.
@@ -157,7 +157,15 @@ impl CookieJar {
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Default)]
 pub struct CookieJar {
-    csrf: Arc<std::sync::Mutex<Option<String>>>,
+    held: Arc<std::sync::Mutex<Held>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct Held {
+    csrf: Option<String>,
+    /// Who signed in here, as far as this client knows.
+    user: Option<uuid::Uuid>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -180,9 +188,19 @@ impl CookieJar {
         Some(session_mark())
     }
 
-    /// Forget the CSRF token.
+    /// Forget the CSRF token and the user.
     pub(crate) fn clear(&self) {
-        *self.csrf() = None;
+        *self.held() = Held::default();
+    }
+
+    /// Note whose session the browser holds; `None` when that is not known.
+    pub(crate) fn set_user(&self, user: Option<uuid::Uuid>) {
+        self.held().user = user;
+    }
+
+    /// Whether a session of `user` can be the one this client signed in.
+    pub(crate) fn is_of(&self, user: uuid::Uuid) -> bool {
+        self.held().user.is_none_or(|held| held == user)
     }
 
     /// Keep the CSRF token of an answer that carries one.
@@ -191,17 +209,17 @@ impl CookieJar {
             .get("x-csrf-token")
             .and_then(|value| value.to_str().ok())
         {
-            *self.csrf() = Some(token.to_owned());
+            self.held().csrf = Some(token.to_owned());
         }
     }
 
     /// The CSRF token to echo to `base_url`, if one is known.
     pub(crate) fn csrf_token(&self, base_url: &url::Url) -> Option<String> {
-        crate::wire::page_cookie(base_url, COOKIE_CSRF).or_else(|| self.csrf().clone())
+        crate::wire::page_cookie(base_url, COOKIE_CSRF).or_else(|| self.held().csrf.clone())
     }
 
-    fn csrf(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.csrf
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

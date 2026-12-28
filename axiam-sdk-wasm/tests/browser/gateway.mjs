@@ -56,7 +56,7 @@ export async function startGateway({ upstream, pkgDir, port = 0 }) {
       withRefresh: cookie('axiam_refresh') !== undefined,
     };
     if (!preflight) log.push(entry);
-    const at = preflight ? -1 : planned.findIndex((plan) => entry.call.endsWith(plan.path));
+    const at = planned.findIndex((plan) => plan.preflight === preflight && entry.call.endsWith(plan.path));
     const plan = at < 0 ? undefined : planned.splice(at, 1)[0];
     let answer = plan?.respond
       ? { headers: {}, body: '', ...plan.respond }
@@ -79,15 +79,16 @@ export async function startGateway({ upstream, pkgDir, port = 0 }) {
     calls: (part) => log.filter((entry) => entry.call.includes(part)),
     /**
      * Act on the next request to `path`: `respond` answers in the server's place, `replaceBody`
-     * changes the body of its answer, `hold` keeps the answer back until `release()`.
+     * changes the body of its answer, `hold` keeps the answer back until `release()`. With
+     * `preflight`, the next preflight instead.
      */
-    next(path, { hold = false, ...how } = {}) {
+    next(path, { hold = false, preflight = false, ...how } = {}) {
       let arrived;
       let release;
       const seen = new Promise((resolve) => (arrived = resolve));
       const held = new Promise((resolve) => (release = resolve));
       if (!hold) release();
-      planned.push({ path, arrived, held, ...how });
+      planned.push({ path, preflight, arrived, held, ...how });
       return { seen, release };
     },
     reset() {

@@ -95,6 +95,7 @@ mod browser {
     enum Body {
         Fetched(web_sys::Response, #[allow(dead_code)] Deadline),
         Reqwest(reqwest::Response),
+        Read(Vec<u8>),
     }
 
     /// An answer. The methods are those of `reqwest::Response` that the SDK uses.
@@ -116,6 +117,45 @@ mod browser {
     }
 
     impl Response {
+        /// The answer to a request whose session is over: a `401`, which every caller already
+        /// takes for one. Whatever the server said is not this session's.
+        pub(crate) fn session_over() -> Self {
+            Self {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: Body::Read(
+                    b"the session was replaced or ended while the request was on the wire; \
+                      its answer was discarded"
+                        .to_vec(),
+                ),
+            }
+        }
+
+        /// This answer, and whether it is the server's refusal of the CSRF token: a `403` that
+        /// says nothing about what the person may do.
+        pub(crate) async fn csrf_refused(self) -> Result<(Self, bool), Error> {
+            if self.status != StatusCode::FORBIDDEN {
+                return Ok((self, false));
+            }
+            #[derive(serde::Deserialize)]
+            struct Refusal {
+                error: String,
+                message: String,
+            }
+            let (status, headers) = (self.status, self.headers.clone());
+            let bytes = self.bytes().await?;
+            let refused = serde_json::from_slice(&bytes).is_ok_and(|body: Refusal| {
+                body.error == "authorization_denied"
+                    && body.message.ends_with("CSRF validation failed")
+            });
+            let answer = Self {
+                status,
+                headers,
+                body: Body::Read(bytes),
+            };
+            Ok((answer, refused))
+        }
+
         pub(crate) fn status(&self) -> StatusCode {
             self.status
         }
@@ -131,6 +171,7 @@ mod browser {
                     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
                 }
                 Body::Reqwest(response) => Ok(response.bytes().await?.to_vec()),
+                Body::Read(bytes) => Ok(bytes),
             }
         }
 
@@ -153,9 +194,12 @@ mod browser {
     /// Send `request` with the browser's cookies for its origin, or without them when the caller
     /// asked for none with an empty `Cookie` header, as it does natively.
     ///
-    /// A redirect is followed for a `GET` only, and a `GET` carries no CSRF token: it needs none.
-    pub(crate) async fn send(request: reqwest::RequestBuilder) -> Result<Response, Error> {
-        let mut request = request.build()?;
+    /// A redirect is followed for a `GET` only, if `follow` allows it and it stays on the origin
+    /// it started from. A `GET` carries no CSRF token: it needs none.
+    pub(crate) async fn send(
+        mut request: reqwest::Request,
+        follow: bool,
+    ) -> Result<Response, Error> {
         let read = request.method() == reqwest::Method::GET;
         let without_cookies = request.headers_mut().remove(COOKIE).is_some();
         if read {
@@ -169,7 +213,7 @@ mod browser {
         } else {
             web_sys::RequestCredentials::Include
         });
-        init.set_redirect(if read {
+        init.set_redirect(if read && follow {
             web_sys::RequestRedirect::Follow
         } else {
             web_sys::RequestRedirect::Error
@@ -188,8 +232,14 @@ mod browser {
         let deadline = Deadline::new(request.timeout().copied().unwrap_or(DEADLINE))?;
         init.set_signal(Some(&deadline.abort.signal()));
 
+        let origin = request.url().origin();
         let request = web_sys::Request::new_with_str_and_init(request.url().as_str(), &init)?;
         let response: web_sys::Response = JsFuture::from(js_fetch(&request)).await?.dyn_into()?;
+        if response.redirected()
+            && !url::Url::parse(&response.url()).is_ok_and(|url| url.origin() == origin)
+        {
+            return Err(Error("redirected to another origin".to_owned()));
+        }
         Ok(Response {
             status: StatusCode::from_u16(response.status())
                 .map_err(|_| Error("the answer has no status".to_owned()))?,

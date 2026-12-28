@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
   who signed in from the server's answer, sends `X-CSRF-Token` on every request that changes
   something, the authorization checks included, and makes its requests with credentials. A logout is
-  always sent. The page may be on another origin of the same site that is on the server's CORS list.
+  always sent. A `403` for an outdated or missing CSRF token is no permission denial: the client asks
+  who is signed in, repeats the request once with the current token, or reports `AxiamError::Auth`
+  when the session is over. The page may be on another origin of the same site that is on the server's CORS list.
   Native builds are unchanged.
 - **Browser build**: a request that changes something does not follow a redirect, a request of a
   session is given up after 30 seconds, and a retry after a `503` or `429` no longer panics.

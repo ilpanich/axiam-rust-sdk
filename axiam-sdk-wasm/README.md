@@ -122,19 +122,44 @@ if (!user) showSignInForm();
 
 An access token lives 15 minutes, and a `401` renews it with one refresh however
 many calls met it. The refresh names the organization and the tenant by UUID. A
-client built from slugs learns them from a sign-in; to renew an expired session
-**after a reload** as well, keep the two ids and build the client from them:
+client built from slugs learns them from a sign-in or from `restoreSession()`; to
+renew an expired session **after a reload** as well, keep the two ids and build the client from them:
 
 ```js
 const client = AxiamWasmClient.withIds("https://axiam.example", orgId, tenantId);
 ```
 
+When the session is over, every call rejects with an authentication error, also
+where the server answers `403` because the CSRF cookie went with the session.
+
 `logout()` always reaches the server, also when a sign-in was rejected here but
 accepted there. If it rejects, the server may still hold the session: do not tell
 the person that they are signed out, and let them try again.
 
-Use one client per page. The browser has one set of session cookies, so two
-clients would sign each other out.
+### Several tabs
+
+The browser has one set of session cookies for all tabs and all clients:
+
+- **Somebody else signs in, in another tab.** From then on the calls of this tab
+  are made, and answered, for that person (on another origin than the API's they are
+  refused). The page is not told. Call
+  `restoreSession()` when the tab gets the focus back, and compare `userId`:
+
+  ```js
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState !== "visible") return;
+    const user = await client.restoreSession();
+    if (user?.userId !== shown.userId) location.reload();
+  });
+  ```
+
+- **Two tabs renew the session at the same moment.** A refresh token works once,
+  so one of them is refused, and its `can`, `checkAccess` or `refresh` rejects
+  with an authentication error although the session is alive. Before you show the
+  sign-in form, call `restoreSession()`: it asks who is signed in once more.
+
+Clients of one page take turns with sign-in, refresh and logout, but use one client
+per page all the same: a sign-in on one is not seen by the other.
 
 ### Another origin
 
@@ -143,18 +168,18 @@ The page may be on the API's own origin, or on another origin **of the same site
 server must then
 
 - answer with `Access-Control-Allow-Credentials: true` and that exact origin,
-- expose the `X-CSRF-Token` response header, and
+- expose the `X-CSRF-Token` and `Retry-After` response headers, and
 - allow the request headers `Content-Type`, `X-CSRF-Token` and `X-Tenant-ID`.
 
 Where one of these is missing, the browser withholds the answer or does not send
 the request at all, and the package reports a failed request. On another *site*
 there is no session, because the cookies are `SameSite=Strict`.
 
-One limit remains there. The page cannot read the API's CSRF cookie, and the
-server sends its value only with a sign-in or a refresh. After a reload,
-`restoreSession()` says who is signed in, but `checkAccess`, `can`, `batchCheck`,
-`refresh` and `logout` are refused until the next sign-in. Serve the page from the
-API's origin, for example through a reverse proxy, if that matters.
+The page cannot read the API's CSRF cookie there, so the package takes the value
+from the answer to a sign-in, a refresh or `restoreSession()`. One limit remains:
+after a reload, a session whose access token has expired cannot be renewed, and
+`restoreSession()` gives `undefined` for it. The person signs in again. On the
+API's own origin, for example behind a reverse proxy, there is no such limit.
 
 ## OPAQUE in a browser: the honest limit
 
@@ -188,7 +213,7 @@ node scripts/wasm-smoke.mjs pkg-node
 # Sessions, in Chromium, against a stub server or a real one
 # (AXIAM_BROWSER_TEST_URL; see the head of the test file):
 wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev
-cd tests/browser && npm ci && npx playwright install chromium && npm test
+cd tests/browser && npm ci --ignore-scripts && npx playwright install chromium && npm test
 ```
 
 The `web` target is the one that exports a default `init()`, because nothing

@@ -44,8 +44,9 @@
 //! CORS list. On another site the browser attaches no session cookie, because
 //! they are `SameSite=Strict`.
 //!
-//! Use one client per page: the browser has one set of session cookies, whatever
-//! number of clients there are.
+//! Use one client per page: the browser has one set of session cookies, for all
+//! clients and all tabs. A sign-in in another tab changes whose calls these are;
+//! `restoreSession` tells.
 //!
 //! # OPAQUE in a browser: the honest limit
 //!
@@ -227,10 +228,9 @@ impl AxiamWasmClient {
     /// possible, on the API's own origin and with a client built by
     /// `withIds`; otherwise it is `undefined` too.
     ///
-    /// On another origin of the same site, `checkAccess`, `refresh` and `logout`
-    /// are refused after a reload until the next sign-in: the page cannot read
-    /// the CSRF cookie of the API, and the server sends the value only with a
-    /// sign-in or a refresh.
+    /// Call it too when the page gets the focus back, and after a call that
+    /// rejected with an authentication error: another tab may have signed in as
+    /// somebody else, or have renewed the session at the same moment.
     #[wasm_bindgen(js_name = restoreSession)]
     pub async fn restore_session(&self) -> Result<JsValue, JsValue> {
         let Some(user) = self.inner.restore_session().await.map_err(to_js)? else {
@@ -299,7 +299,9 @@ impl AxiamWasmClient {
     /// `POST /api/v1/auth/refresh` — rotate the session.
     ///
     /// Single-flight: concurrent callers coalesce onto one request, exactly as
-    /// in the native SDK (§9 rule 6).
+    /// in the native SDK (§9 rule 6). Two tabs do not: a refresh token works
+    /// once, so of two refreshes at the same moment one rejects although the
+    /// session is alive. `restoreSession` tells.
     #[wasm_bindgen(js_name = refresh)]
     pub async fn refresh(&self) -> Result<(), JsValue> {
         self.inner.refresh().await.map_err(to_js)

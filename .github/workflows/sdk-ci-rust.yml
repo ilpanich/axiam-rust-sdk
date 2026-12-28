@@ -129,9 +129,9 @@ jobs:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         working-directory: axiam-sdk-wasm
         run: |
-          wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev
+          wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev -- --locked
           cd tests/browser
-          npm ci
+          npm ci --ignore-scripts
           npx playwright install --with-deps chromium
           npm test
 

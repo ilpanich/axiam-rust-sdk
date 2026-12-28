@@ -5,10 +5,13 @@
  *
  * - `axiam_access` and `axiam_refresh` are `HttpOnly`, all three cookies `Secure; SameSite=Strict`,
  *   the refresh cookie scoped to its own path;
- * - `X-CSRF-Token` is a response header of a sign-in and of a refresh, and of nothing else;
+ * - `X-CSRF-Token` is a response header of a sign-in, of a refresh and of `GET /auth/me` (there the
+ *   caller's own cookie, never a new value), and of nothing else;
  * - a state-changing request must echo the `axiam_csrf` cookie, checked before the session is;
- * - an access token that is missing or expired is a `401`; a refresh token works once;
- * - credentials and the CSRF header are allowed across origins for the listed origins only.
+ * - an access token that is missing, expired or from before a refresh is a `401`; a refresh token
+ *   works once;
+ * - across origins, the listed ones alone get credentials, the four request headers beside
+ *   `Accept`, and sight of `X-CSRF-Token` and `Retry-After`; a preflight of another is refused.
  */
 import { createServer } from 'node:http';
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
@@ -85,6 +88,10 @@ export async function startStub({ allowedOrigins, opaque }) {
     };
   }
 
+  function endAccess(session) {
+    for (const [token, held] of access) if (held.session === session) access.delete(token);
+  }
+
   function signedIn(user) {
     const session = randomUUID();
     return [200, { user: describe(user), session_id: session, expires_in: ACCESS_SECONDS }, openSession(user, session)];
@@ -133,12 +140,12 @@ export async function startStub({ allowedOrigins, opaque }) {
       const held = refresh.get(cookies.axiam_refresh);
       if (!held || body.tenant_id !== tenant.id) return unauthorized('invalid refresh token');
       refresh.delete(cookies.axiam_refresh);
+      endAccess(held.session);
       return [200, { expires_in: ACCESS_SECONDS }, openSession(held.user, held.session)];
     },
     'POST /api/v1/auth/logout': (_body, { session }) => {
-      for (const tokens of [access, refresh]) {
-        for (const [token, held] of tokens) if (held.session === session) tokens.delete(token);
-      }
+      endAccess(session);
+      for (const [token, held] of refresh) if (held.session === session) refresh.delete(token);
       const gone = 'SameSite=Strict; Secure; Max-Age=0';
       return [204, undefined, {
         'Set-Cookie': [
@@ -148,7 +155,11 @@ export async function startStub({ allowedOrigins, opaque }) {
         ],
       }];
     },
-    'GET /api/v1/auth/me': (_body, { user }) => [200, { user: describe(user), permissions: ['documents:read'] }],
+    'GET /api/v1/auth/me': (_body, { user, cookies }) => [
+      200,
+      { user: describe(user), permissions: ['documents:read'] },
+      cookies.axiam_csrf && { 'X-CSRF-Token': cookies.axiam_csrf },
+    ],
     'POST /api/v1/authz/check': (body) => [200, { allowed: body.resource_id === resource }],
     'POST /api/v1/authz/check/batch': (body) => [200, { results: body.checks.map((c) => ({ allowed: c.resource_id === resource })) }],
   };
@@ -173,13 +184,17 @@ export async function startStub({ allowedOrigins, opaque }) {
     return {
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Credentials': 'true',
-      'Access-Control-Expose-Headers': 'X-CSRF-Token',
+      'Access-Control-Expose-Headers': 'X-CSRF-Token, Retry-After',
       Vary: 'Origin',
     };
   }
 
   const server = createServer(async (req, res) => {
     const cors = corsHeaders(req.headers.origin);
+    if (req.method === 'OPTIONS' && !allowedOrigins.includes(req.headers.origin)) {
+      res.writeHead(400).end();
+      return;
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(200, {
         ...cors,

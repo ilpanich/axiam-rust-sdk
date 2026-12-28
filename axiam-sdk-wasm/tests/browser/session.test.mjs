@@ -5,7 +5,7 @@
  *
  *   wasm-pack build --target web    --out-dir pkg-web --release        (in axiam-sdk-wasm)
  *   wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev
- *   cd tests/browser && npm ci && npx playwright install chromium && npm test
+ *   cd tests/browser && npm ci --ignore-scripts && npx playwright install chromium && npm test
  *
  * AXIAM_WASM_PKG names another build of the package (default ../../pkg-web).
  *
@@ -148,6 +148,31 @@ const session = async () => ['axiam_access', 'axiam_refresh', 'axiam_csrf'].filt
 /** The access cookie runs out: the browser drops it, as after its `Max-Age`. */
 const expireAccess = () => context.clearCookies({ name: 'axiam_access' });
 
+/** Every cookie of the session runs out, or another tab signed out. */
+const endSession = () => context.clearCookies({ name: /^axiam_/ });
+
+/** Run `act` in another tab of the same browser. */
+async function inTab(tab, act) {
+  const first = page;
+  page = tab;
+  try {
+    return await act();
+  } finally {
+    page = first;
+  }
+}
+
+/** Another tab with the package loaded. */
+async function openTab() {
+  const tab = await context.newPage();
+  await inTab(tab, load);
+  return tab;
+}
+
+/** What a page on another host name sees of the API's cookies: nothing. */
+const hideCookies = () =>
+  page.evaluate(() => void Object.defineProperty(document, 'cookie', { get: () => '', configurable: true }));
+
 /** Whose session the browser holds, asked without the SDK. */
 const whoami = () =>
   page.evaluate(async (path) => {
@@ -236,9 +261,10 @@ describe('sign-in', () => {
     await held.seen;
     await page.clock.fastForward(31_000);
     assert.match((await stuck).error, /did not finish in time/);
+    await signIn(account.other);
+    assert.equal(await whoami(), account.other.username);
+    assert.equal((await can()).error, undefined);
     held.release();
-    await signIn();
-    assert.deepEqual(await can(), { value: true });
   });
 
   test('a client in a worker, which reads no cookie, keeps its own session', async () => {
@@ -481,9 +507,11 @@ describe('sign-out', () => {
     held.release();
     await refresh;
     assert.equal((await next).error, undefined);
-    const { error } = await logout;
-    const signedOut = site.calls(LOGOUT).length === 1 && site.log.findIndex((e) => e.call.includes(LOGOUT)) < site.log.findLastIndex((e) => e.call.includes(LOGIN));
-    assert.ok(error || signedOut, 'either the earlier session ended first, or the caller is told');
+    assert.deepEqual(await logout, { value: undefined });
+    assert.deepEqual(
+      site.log.filter((entry) => !entry.call.includes('/authz/')).map((entry) => `${entry.call.split(' ')[1]} ${entry.status}`),
+      [`${LOGIN} 200`, `${REFRESH} 200`, `${LOGOUT} 204`, `${LOGIN} 200`],
+    );
     assert.equal(await whoami(), account.other.username);
     assert.equal((await can()).error, undefined);
   });
@@ -541,11 +569,212 @@ describe('page reload', () => {
   });
 });
 
+describe('a session that is over', () => {
+  for (const [where, base] of [['the same origin', () => site], ['another origin', () => api]]) {
+    test(`is no permission denial, on ${where}`, async () => {
+      await hideCookies();
+      await connect('client', base().origin);
+      await signIn();
+      await endSession();
+      assert.match((await can()).error, /^authentication failed/);
+      assert.match((await call('refresh')).error, /^authentication failed/);
+      assert.deepEqual(await call('restoreSession'), { value: undefined });
+      assert.match((await call('logout')).error, /^authentication failed/);
+      assert.equal(base().calls(CHECK).length, 1, 'the check is not repeated');
+    });
+  }
+
+  test('is asked about once for a check', async () => {
+    await connect();
+    await signIn();
+    await endSession();
+    await load();
+    await connect();
+    assert.match((await can()).error, /^authentication failed/);
+    assert.deepEqual(site.log.slice(1).map((entry) => `${entry.call} ${entry.status}`), [`POST ${CHECK} 403`, `GET ${ME} 401`]);
+  });
+
+  test('five checks that meet its end share one refresh', async () => {
+    await connect();
+    await signIn();
+    await endSession();
+    const answers = await Promise.all(Array.from({ length: 5 }, () => can()));
+    for (const { error } of answers) assert.match(error, /^authentication failed/);
+    assert.equal(site.calls(REFRESH).length, 1);
+  });
+
+  test('because another tab signed out', async () => {
+    await connect();
+    await signIn();
+    const tab = await openTab();
+    await inTab(tab, async () => {
+      await connect();
+      assert.deepEqual(await call('logout'), { value: undefined });
+    });
+    assert.match((await can()).error, /^authentication failed/);
+    assert.deepEqual(await call('restoreSession'), { value: undefined });
+  });
+});
+
+describe('two tabs', () => {
+  test('restoreSession finds the session that the other tab renewed', async () => {
+    await connect();
+    await signIn();
+    const { value } = await call('restoreSession');
+    await expireAccess();
+    const tabs = [await openTab(), await openTab()];
+    for (const tab of tabs) {
+      await tab.evaluate(
+        ([base, org, tenant]) => void (window.client = window.sdk.AxiamWasmClient.withIds(base, org, tenant)),
+        [site.origin, value.orgId, value.tenantId],
+      );
+    }
+    const held = [site.next(REFRESH, { hold: true }), site.next(REFRESH, { hold: true })];
+    const restored = tabs.map((tab) => inTab(tab, () => call('restoreSession')));
+    await Promise.all(held.map(({ seen }) => seen));
+    // The one that renewed is answered first, as at the real server.
+    held[0].release();
+    await settle();
+    held[1].release();
+    for (const { value: user } of await Promise.all(restored)) assert.equal(user?.username, account.user.username);
+    assert.deepEqual(site.calls(REFRESH).map((entry) => entry.status), [200, 401]);
+  });
+
+  test('on another origin, the token of the other tab is taken up, logout included', async () => {
+    await hideCookies();
+    await connect('client', api.origin);
+    await signIn();
+    const tab = await openTab();
+    const signInThere = () =>
+      inTab(tab, async () => {
+        await hideCookies();
+        await connect('client', api.origin);
+        await signIn();
+      });
+    await signInThere();
+    assert.deepEqual(await can(), { value: true });
+    assert.deepEqual(api.calls(CHECK).map((entry) => entry.status), [403, 200]);
+    await signInThere();
+    assert.deepEqual(await call('refresh'), { value: undefined });
+    await signInThere();
+    assert.deepEqual(await call('logout'), { value: undefined });
+    assert.deepEqual(api.calls(LOGOUT).map((entry) => entry.status), [403, 204]);
+    assert.deepEqual(await session(), []);
+  });
+
+  test('on another origin, a request is not repeated for somebody else', async () => {
+    await hideCookies();
+    await connect('client', api.origin);
+    await signIn();
+    const tab = await openTab();
+    await inTab(tab, async () => {
+      await connect('client', api.origin);
+      await signIn(account.other);
+    });
+    assert.match((await can()).error, /^authentication failed/);
+    assert.deepEqual(api.calls(CHECK).map((entry) => entry.status), [403]);
+    assert.match((await call('logout')).error, /^authentication failed/);
+    assert.equal(await whoami(), account.other.username);
+    assert.equal((await call('restoreSession')).value.username, account.other.username);
+    assert.equal((await can()).error, undefined);
+  });
+});
+
+describe('a check that overlaps a change of the cookies', () => {
+  /** A check whose preflight is on its way, so that its own cookies are not chosen yet. */
+  async function slowCheck() {
+    await hideCookies();
+    await connect('client', api.origin);
+    await signIn();
+    const preflight = api.next(CHECK, { hold: true, preflight: true });
+    const check = can();
+    await preflight.seen;
+    return { check, preflight };
+  }
+
+  test('goes before a refresh that is asked for meanwhile', async () => {
+    const { check, preflight } = await slowCheck();
+    const refresh = call('refresh');
+    await settle();
+    assert.equal(api.calls(REFRESH).length, 0);
+    preflight.release();
+    assert.deepEqual(await check, { value: true });
+    assert.deepEqual(await refresh, { value: undefined });
+    assert.deepEqual(api.calls('/authz/').map((entry) => entry.status), [200]);
+  });
+
+  test('is still answered when it hangs and the refresh goes ahead', async () => {
+    const { check, preflight } = await slowCheck();
+    assert.deepEqual(await call('refresh'), { value: undefined });
+    preflight.release();
+    assert.deepEqual(await check, { value: true });
+    assert.equal(api.calls(REFRESH).length, 1);
+  });
+
+  test('is not answered for the next user', async () => {
+    const { check, preflight } = await slowCheck();
+    await signIn(account.other);
+    preflight.release();
+    assert.match((await check).error, /session was replaced/);
+    assert.ok(api.calls(CHECK).every((entry) => entry.status !== 200));
+  });
+
+  test('does not pass on an answer that comes after the session changed', async () => {
+    await connect();
+    await signIn();
+    const held = site.next(CHECK, { hold: true });
+    const check = can();
+    await held.seen;
+    await signIn(account.other);
+    held.release();
+    assert.match((await check).error, /session was replaced/);
+  });
+
+  test('does not hold up a sign-out', async () => {
+    await connect();
+    await signIn();
+    const held = site.next(CHECK, { hold: true });
+    const check = can();
+    await held.seen;
+    const start = Date.now();
+    assert.deepEqual(await call('logout'), { value: undefined });
+    assert.ok(Date.now() - start < 1500);
+    held.release();
+    assert.match((await check).error, /session was replaced/);
+  });
+
+  test('is not passed by the checks after it while a refresh waits', async () => {
+    await connect();
+    await signIn();
+    const held = site.next(CHECK, { hold: true });
+    const slow = can();
+    await held.seen;
+    const refresh = call('refresh');
+    const later = [can(), can()];
+    await settle();
+    held.release();
+    assert.deepEqual(await Promise.all([slow, refresh, ...later]), [{ value: true }, { value: undefined }, { value: true }, { value: true }]);
+    assert.deepEqual(site.log.slice(1).map((entry) => entry.call), [`POST ${CHECK}`, `POST ${REFRESH}`, `POST ${CHECK}`, `POST ${CHECK}`]);
+  });
+});
+
+test('two clients of one page take turns', async () => {
+  await connect();
+  await connect('second');
+  await signIn();
+  const held = site.next(REFRESH, { hold: true });
+  const refresh = call('refresh');
+  await held.seen;
+  const next = callOn('second', 'login', account.other.username, account.other.password);
+  await settle();
+  assert.equal(site.calls(LOGIN).length, 1, 'the sign-in waits for the refresh');
+  held.release();
+  assert.deepEqual(await refresh, { value: undefined });
+  assert.equal((await next).error, undefined);
+  assert.equal(await whoami(), account.other.username);
+});
+
 describe('another origin of the same site', () => {
-  // Cookies ignore the port, so `document.cookie` here happens to show the API's CSRF cookie. On
-  // two host names it does not; make it so.
-  const hideCookies = () =>
-    page.evaluate(() => void Object.defineProperty(document, 'cookie', { get: () => '', configurable: true }));
 
   test('sign-in, checks, renewal and sign-out with the CSRF token of the response header', async () => {
     await hideCookies();
@@ -570,12 +799,30 @@ describe('another origin of the same site', () => {
     assert.deepEqual(await session(), []);
   });
 
-  test('restoreSession takes up the session', async () => {
+  test('restoreSession takes up the whole session', async () => {
     await connect('client', api.origin);
     await signIn();
     await load();
+    await hideCookies();
     await connect('client', api.origin);
     assert.equal((await call('restoreSession')).value.username, account.user.username);
+    assert.deepEqual(await can(), { value: true });
+    assert.deepEqual(api.calls('/authz/').map((entry) => entry.status), [200]);
+    await expireAccess();
+    assert.deepEqual(await can(), { value: true });
+    assert.deepEqual(await call('logout'), { value: undefined });
+    assert.deepEqual(await session(), []);
+  });
+
+  test('logout after a page reload, without restoreSession', async () => {
+    await connect('client', api.origin);
+    await signIn();
+    await load();
+    await hideCookies();
+    await connect('client', api.origin);
+    assert.deepEqual(await call('logout'), { value: undefined });
+    assert.deepEqual(api.calls(LOGOUT).map((entry) => entry.status), [403, 204]);
+    assert.deepEqual(await session(), []);
   });
 
   test('an origin that is not on the list gets no session', stubOnly, async () => {
@@ -590,7 +837,7 @@ describe('another origin of the same site', () => {
   });
 });
 
-test('no request follows a redirect with the CSRF token', stubOnly, async () => {
+test('no request takes the CSRF token, or the question who is signed in, to where a redirect points', stubOnly, async () => {
   const received = [];
   const foreign = createServer((req, res) => {
     received.push(req.method);
@@ -613,6 +860,9 @@ test('no request follows a redirect with the CSRF token', stubOnly, async () => 
     assert.ok((await can()).error);
     assert.ok((await call('refresh')).error);
     assert.ok((await call('logout')).error);
+    assert.deepEqual(received, []);
+    site.next(ME, { respond: { status: 302, headers: { Location: location } } });
+    assert.ok((await call('restoreSession')).error, 'who is signed in is not asked elsewhere');
     assert.deepEqual(received, []);
   } finally {
     foreign.close();

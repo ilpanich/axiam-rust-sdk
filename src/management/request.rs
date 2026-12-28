@@ -265,8 +265,8 @@ impl AxiamClient {
 
         // The last step before the request leaves: its session, or nothing
         // (§9 rules 8 and 10).
-        let jar = self.cookies_of(epoch).map_err(Attempt::bare)?;
-        let response = match AxiamClient::send_on(&jar, request).await {
+        let cookies = self.request_cookies(epoch).await.map_err(Attempt::bare)?;
+        let response = match AxiamClient::send_in(cookies, request).await {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);

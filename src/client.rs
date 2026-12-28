@@ -716,8 +716,6 @@ reason: None,
                 oidc_clock_skew_sec,
                 oidc_verifiers: std::sync::RwLock::new(std::collections::HashMap::new()),
                 oidc_refresh_inflight: crate::oidc::single_flight::OidcRefreshInflight::new(),
-                #[cfg(target_arch = "wasm32")]
-                cookie_turns: Arc::default(),
                 // §16.1: the policy is on unless the caller turns it off.
                 retry_enabled: self.retry_enabled.unwrap_or(true),
                 telemetry: {
@@ -1003,15 +1001,44 @@ pub(crate) struct AxiamClientInner {
     /// refresh token is explicitly non-conformant. See
     /// [`crate::oidc::single_flight`].
     pub(crate) oidc_refresh_inflight: crate::oidc::single_flight::OidcRefreshInflight,
-    /// Whose turn it is to change the browser's cookies, first come first
-    /// served; see [`AxiamClient::cookie_turn`].
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) cookie_turns: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// See [`AxiamClient::cookie_turn`].
+/// Whose turn it is on the browser's cookies, first come first served, for all
+/// clients of the page: there is one cookie store. A request that changes them
+/// (a sign-in, a refresh, a logout) has them alone until its answer has been
+/// taken up; the others share them, so that none leaves with the cookies of one
+/// session and the CSRF token of another.
 #[cfg(target_arch = "wasm32")]
-pub(crate) type CookieTurn = tokio::sync::OwnedMutexGuard<()>;
+static COOKIE_TURNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// How long a request that only uses the cookies keeps a sign-in, a refresh or
+/// a logout waiting. After that it goes on without its turn, and is still not
+/// answered wrongly: see [`AxiamClient::exchange`] and [`AxiamClient::send_in`].
+#[cfg(target_arch = "wasm32")]
+const SHARED_TURN: Duration = Duration::from_secs(2);
+
+/// The turn of a request that changes the browser's cookies.
+#[cfg(target_arch = "wasm32")]
+pub(crate) type CookieTurn = tokio::sync::RwLockWriteGuard<'static, ()>;
+
+/// Wait for a [`CookieTurn`].
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn cookie_turn() -> CookieTurn {
+    COOKIE_TURNS.write().await
+}
+
+/// What one request of a session is sent on.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type SessionCookies = CookieJar;
+
+/// What one request of a session is sent on.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct SessionCookies {
+    jar: CookieJar,
+    manager: TokenManager,
+    epoch: u64,
+    turn: tokio::sync::RwLockReadGuard<'static, ()>,
+}
 
 /// A sign-in on the wire.
 pub(crate) struct SignIn {
@@ -1536,17 +1563,69 @@ impl AxiamClient {
         Ok(response)
     }
 
-    /// The browser keeps the cookies and attaches them itself; `into` keeps the
+    /// The browser keeps the cookies and attaches them itself; `jar` keeps the
     /// CSRF token of the answer.
+    ///
+    /// The CSRF token of a request can be out of date: another tab renewed the
+    /// session, or the session is over and its CSRF cookie with it. The server
+    /// then refuses the request before it does anything, with a `403` that must
+    /// not pass for a denial. So `GET /api/v1/auth/me` is asked, once: if the
+    /// session is alive, still that of the same user and still wanted (`live`),
+    /// the request is sent once more with the token of that answer. Otherwise
+    /// the answer is the `401` of a session that is over.
     #[cfg(target_arch = "wasm32")]
     async fn exchange(
-        request: reqwest::RequestBuilder,
-        _from: CookieJar,
-        into: CookieJar,
+        request: reqwest::Request,
+        jar: &CookieJar,
+        live: impl Fn() -> bool,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
-        let response = crate::wire::send(request).await?;
-        into.store(response.headers());
-        Ok(response)
+        use crate::rest::auth::{ME_PATH, MeWire};
+        use crate::wire::Response;
+
+        let send = async |request: reqwest::Request| {
+            // Who is signed in must be the answer of the API itself.
+            let follow = request.url().path() != ME_PATH;
+            let response = crate::wire::send(request, follow).await?;
+            jar.store(response.headers());
+            Ok::<_, crate::wire::Error>(response)
+        };
+
+        let again = request.try_clone();
+        let (response, refused) = send(request).await?.csrf_refused().await?;
+        let Some(mut again) = again.filter(|_| refused) else {
+            return Ok(response);
+        };
+        let mut url = again.url().clone();
+        url.set_path(ME_PATH);
+        url.set_query(None);
+        let mut who = reqwest::Request::new(reqwest::Method::GET, url);
+        if let Some(tenant) = again.headers().get("X-Tenant-ID") {
+            who.headers_mut().insert("X-Tenant-ID", tenant.clone());
+        }
+        let who = crate::wire::send(who, false).await?;
+        if !who.status().is_success() {
+            return Ok(who);
+        }
+        let headers = who.headers().clone();
+        // Somebody else's token is not kept either: with it, the refresh that
+        // follows a `401` would go through, and the request after it.
+        if !jar.is_of(who.json::<MeWire>().await?.user.id) || !live() {
+            return Ok(Response::session_over());
+        }
+        jar.store(&headers);
+        let token = jar
+            .csrf_token(again.url())
+            .and_then(|token| reqwest::header::HeaderValue::try_from(token).ok());
+        let Some(token) = token else {
+            return Ok(Response::session_over());
+        };
+        again.headers_mut().insert("X-CSRF-Token", token);
+        let (response, refused) = send(again).await?.csrf_refused().await?;
+        Ok(if refused {
+            Response::session_over()
+        } else {
+            response
+        })
     }
 
     /// Send a request on the current session's cookies.
@@ -1554,8 +1633,27 @@ impl AxiamClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
-        let jar = self.cookies();
-        Self::exchange(request, jar.clone(), jar).await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let jar = self.cookies();
+            Self::exchange(request, jar.clone(), jar).await
+        }
+        // A request that carries no CSRF token belongs to no session.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (http, request) = request.build_split();
+            let request = request?;
+            if !request.headers().contains_key("x-csrf-token") {
+                return Self::exchange(request, &self.cookies(), || true).await;
+            }
+            match self.request_cookies(self.session_epoch()).await {
+                Ok(cookies) => {
+                    let request = reqwest::RequestBuilder::from_parts(http, request);
+                    Self::send_in(cookies, request).await
+                }
+                Err(_) => Ok(crate::wire::Response::session_over()),
+            }
+        }
     }
 
     /// Send an account operation and, on a `401`, refresh once and send it
@@ -1571,8 +1669,8 @@ impl AxiamClient {
         };
         let epoch = self.session_epoch();
         let sent_with = self.token_manager().cached_access_token();
-        let jar = self.cookies_of(epoch)?;
-        let response = Self::send_on(&jar, build()).await.map_err(network)?;
+        let cookies = self.request_cookies(epoch).await?;
+        let response = Self::send_in(cookies, build()).await.map_err(network)?;
         if response.status().as_u16() != 401
             || sent_with.is_none()
             || self.holds_bearer_credential()
@@ -1580,16 +1678,81 @@ impl AxiamClient {
             return Ok(response);
         }
         self.refresh_in(epoch, sent_with).await?;
-        let jar = self.cookies_of(epoch)?;
-        Self::send_on(&jar, build()).await.map_err(network)
+        let cookies = self.request_cookies(epoch).await?;
+        Self::send_in(cookies, build()).await.map_err(network)
     }
 
-    /// Send a request on the cookies of one session, and no other.
+    /// Send a request on the cookies of one session, and no other. In a browser
+    /// the caller has the cookies to itself ([`cookie_turn`]).
     pub(crate) async fn send_on(
         jar: &CookieJar,
         request: reqwest::RequestBuilder,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
-        Self::exchange(request, jar.clone(), jar.clone()).await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::exchange(request, jar.clone(), jar.clone()).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::exchange(request.build()?, jar, || true).await
+        }
+    }
+
+    /// Send a request of the session that [`Self::request_cookies`] looked up.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn send_in(
+        cookies: SessionCookies,
+        request: reqwest::RequestBuilder,
+    ) -> Result<crate::wire::Response, crate::wire::Error> {
+        Self::send_on(&cookies, request).await
+    }
+
+    /// Send a request of the session that [`Self::request_cookies`] looked up.
+    ///
+    /// The turn is given back when the answer is there, when the session is
+    /// replaced or ended here, or after [`SHARED_TURN`], so a request that hangs
+    /// holds nobody up for long. An answer that arrives after the session
+    /// changed may be about somebody else: it is not passed on.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn send_in(
+        cookies: SessionCookies,
+        request: reqwest::RequestBuilder,
+    ) -> Result<crate::wire::Response, crate::wire::Error> {
+        let SessionCookies {
+            jar,
+            manager,
+            epoch,
+            turn,
+        } = cookies;
+        let live = || manager.epoch() == epoch;
+        let mut changes = manager.changes();
+        let mut request = request.build()?;
+        // It may have been built before a refresh that it waited for.
+        if request.headers().contains_key("x-csrf-token")
+            && let Some(token) = jar.csrf_token(request.url())
+            && let Ok(token) = reqwest::header::HeaderValue::try_from(token)
+        {
+            request.headers_mut().insert("x-csrf-token", token);
+        }
+        let mut answer = std::pin::pin!(Self::exchange(request, &jar, live));
+        let response = tokio::select! {
+            biased;
+            response = &mut answer => response,
+            () = async {
+                tokio::select! {
+                    _ = changes.wait_for(|now| *now != epoch) => {}
+                    () = crate::wire::after(SHARED_TURN) => {}
+                }
+            } => {
+                drop(turn);
+                answer.await
+            }
+        }?;
+        Ok(if live() {
+            response
+        } else {
+            crate::wire::Response::session_over()
+        })
     }
 
     /// Send a sign-in: what it sets stays apart until [`Self::adopt`].
@@ -1600,7 +1763,7 @@ impl AxiamClient {
     ) -> Result<crate::wire::Response, crate::wire::Error> {
         #[cfg(target_arch = "wasm32")]
         {
-            let turn = self.cookie_turn().await;
+            let turn = cookie_turn().await;
             sign_in.turn.replace(Some(turn));
         }
         let response = self.send_bare(request, sign_in.jar.clone()).await?;
@@ -1649,23 +1812,12 @@ impl AxiamClient {
         request: reqwest::RequestBuilder,
         into: CookieJar,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
-        let (http, request) = request.build_split();
-        let mut request = request?;
+        let mut request = request.build()?;
         let headers = request.headers_mut();
         headers.remove(reqwest::header::AUTHORIZATION);
         headers.remove(reqwest::header::COOKIE);
         headers.remove("x-csrf-token");
-        let request = reqwest::RequestBuilder::from_parts(http, request);
-        Self::exchange(request, into.clone(), into).await
-    }
-
-    /// Wait for the browser's cookies: every request that changes them (a
-    /// sign-in, a refresh, a logout) holds the turn until its answer has been
-    /// taken up. There is one cookie store, so two of them on the wire at once
-    /// would leave the session of whichever answer came last.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) async fn cookie_turn(&self) -> CookieTurn {
-        Arc::clone(&self.inner.cookie_turns).lock_owned().await
+        Self::exchange(request, &into, || true).await
     }
 
     /// Give up the session held here: the browser's cookies are no longer its.
@@ -1676,6 +1828,7 @@ impl AxiamClient {
         let mut state = self.inner.token_manager.lock();
         self.inner.token_manager.replace(&mut state);
         self.forget_around(self.cookies());
+        self.cookies().set_user(None);
         self.set_logged_out(true);
     }
 
@@ -1687,6 +1840,36 @@ impl AxiamClient {
             return Err(crate::token::manager::overtaken());
         }
         Ok(self.cookies())
+    }
+
+    /// [`Self::cookies_of`] for one request that leaves at once with
+    /// [`Self::send_in`]. In a browser it first waits until nobody is changing
+    /// the cookies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn request_cookies(&self, epoch: u64) -> Result<SessionCookies, AxiamError> {
+        self.cookies_of(epoch)
+    }
+
+    /// [`Self::cookies_of`] for one request that leaves at once with
+    /// [`Self::send_in`]. In a browser it first waits until nobody is changing
+    /// the cookies.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn request_cookies(&self, epoch: u64) -> Result<SessionCookies, AxiamError> {
+        let manager = self.inner.token_manager.handle();
+        let mut changes = manager.changes();
+        let turn = tokio::select! {
+            biased;
+            _ = changes.wait_for(|now| *now != epoch) => {
+                return Err(crate::token::manager::overtaken());
+            }
+            turn = COOKIE_TURNS.read() => turn,
+        };
+        Ok(SessionCookies {
+            jar: self.cookies_of(epoch)?,
+            manager,
+            epoch,
+            turn,
+        })
     }
 
     /// Record that the user signed out, or signed in again.

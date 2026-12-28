@@ -22,7 +22,7 @@ const MFA_VERIFY_PATH: &str = "/api/v1/auth/mfa/verify";
 pub(crate) const REFRESH_PATH: &str = "/api/v1/auth/refresh";
 const LOGOUT_PATH: &str = "/api/v1/auth/logout";
 #[cfg(target_arch = "wasm32")]
-const ME_PATH: &str = "/api/v1/auth/me";
+pub(crate) const ME_PATH: &str = "/api/v1/auth/me";
 const DEVICE_PATH: &str = "/api/v1/auth/device";
 
 // ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ struct LogoutRequestBody {
 #[derive(Debug, Deserialize)]
 pub(crate) struct LoginUserInfoWire {
     #[allow(dead_code)]
-    id: Uuid,
+    pub(crate) id: Uuid,
     #[allow(dead_code)]
     username: String,
     #[allow(dead_code)]
@@ -158,8 +158,8 @@ impl LoginUserInfoWire {
 /// (fields overlap) `/api/v1/auth/refresh`.
 #[cfg(target_arch = "wasm32")]
 #[derive(Deserialize)]
-struct MeWire {
-    user: LoginUserInfoWire,
+pub(crate) struct MeWire {
+    pub(crate) user: LoginUserInfoWire,
 }
 
 #[derive(Debug, Deserialize)]
@@ -513,6 +513,7 @@ pub(crate) async fn absorb_session_cookies(
         .ok_or_else(|| AxiamError::auth("the browser holds no session"))?;
     // A refresh names the tenant the principal belongs to, not the one it acts on.
     let home = user.principal_tenant_id.or(user.tenant_id);
+    let jar = sign_in.jar.clone();
     client.adopt(
         sign_in,
         NewSession {
@@ -524,7 +525,9 @@ pub(crate) async fn absorb_session_cookies(
             principal_scope: Some(user.principal_scope()),
             bearer: false,
         },
-    )
+    )?;
+    jar.set_user(Some(user.id));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +728,7 @@ impl AxiamClient {
             #[cfg(test)]
             before_send::wait().await;
             #[cfg(target_arch = "wasm32")]
-            let _turn = client.cookie_turn().await;
+            let _turn = crate::client::cookie_turn().await;
             // The last step before the request leaves (§9 rule 10).
             client.cookies_of(epoch)?;
             client.refresh_wire(&jar, ids, &gate).await
@@ -927,8 +930,7 @@ impl AxiamClient {
         // that is called after it.
         #[cfg(target_arch = "wasm32")]
         let turn = {
-            let waiting = self.clone();
-            let mut turn = Box::pin(async move { waiting.cookie_turn().await });
+            let mut turn = Box::pin(crate::client::cookie_turn());
             let first = std::future::poll_fn(|cx| std::task::Poll::Ready(turn.as_mut().poll(cx)));
             match first.await {
                 std::task::Poll::Ready(held) => {
@@ -1041,19 +1043,21 @@ impl AxiamClient {
     /// Take up the session the browser holds, after a page reload: ask
     /// `GET /api/v1/auth/me` who is signed in. Browser build only.
     ///
-    /// `None` when nobody is. With the access token expired, the session is
-    /// refreshed first; that needs the organization's and the tenant's UUIDs
-    /// (a client built from slugs learns them from a sign-in, so not after a
-    /// reload) and the CSRF token, which is readable only on the origin of the
-    /// API. Without them an expired session is `None` too.
+    /// `None` when nobody is. The answer also brings the CSRF token, so the
+    /// session is whole on another origin than the API's too.
     ///
-    /// On another origin this restores a session for reading alone: until the
-    /// next sign-in there is no CSRF token to send, and the server refuses a
-    /// `POST` without one.
+    /// With the access token expired, the session is refreshed first; that needs
+    /// the organization's and the tenant's UUIDs (a client built from slugs
+    /// learns them from a sign-in, so not after a reload) and the CSRF token,
+    /// which after a reload is readable only on the origin of the API. Without
+    /// them an expired session is `None` too.
+    ///
+    /// Call it as well when the page gets the focus back: another tab may have
+    /// signed in as somebody else.
     #[cfg(target_arch = "wasm32")]
     pub async fn restore_session(&self) -> Result<Option<SessionUser>, AxiamError> {
         let sign_in = self.sign_in()?;
-        let turn = self.cookie_turn().await;
+        let turn = crate::client::cookie_turn().await;
         sign_in.turn.replace(Some(turn));
         let mut answer = self.ask_who(&sign_in.jar).await;
         if matches!(answer, Err(AxiamError::Auth { .. }))
@@ -1064,8 +1068,9 @@ impl AxiamClient {
                 .refresh_wire(&sign_in.jar, ids, &SessionGate::default())
                 .await
             {
-                Ok(_) => self.ask_who(&sign_in.jar).await,
-                Err(refused) => Err(refused),
+                // Refused, another tab may have renewed the session instead.
+                Ok(_) | Err(AxiamError::Auth { .. }) => self.ask_who(&sign_in.jar).await,
+                Err(other) => Err(other),
             };
         }
         let user = match answer {
