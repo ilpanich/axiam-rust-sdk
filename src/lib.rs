@@ -48,6 +48,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(any(feature = "rest", feature = "grpc"))]
+mod detached;
 mod error;
 mod sensitive;
 // X-2: shared TLS-scheme guard for transport URLs (REST/gRPC/AMQP). Always
@@ -78,7 +80,7 @@ mod retry;
 // CONTRACT.md §17 client-side decision memo. Internal — §17.2 makes only the
 // TTL public surface. Off by default; see the module docs for the staleness
 // bound a caller accepts by enabling it.
-/// The per-client cookie store, and the one place a browser build differs.
+// The per-client cookie store, and the one place a browser build differs.
 #[cfg(feature = "rest")]
 pub mod cookies;
 #[cfg(feature = "rest")]
@@ -87,6 +89,12 @@ mod memo;
 /// Clock types that work on wasm32 as well as native — see the module docs for
 /// why `std::time` cannot be used directly.
 pub mod time;
+
+/// The largest tolerance, leeway or replay window this SDK accepts: 365 days.
+/// A larger one (the AMQP and reactor `freshness_skew`, the webhook
+/// `tolerance`, the DPoP `leeway_secs`, the SSF `replay_window`) is refused,
+/// because it would switch the freshness check off.
+pub const MAX_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
 
 pub use error::{
     AuthzKind, AxiamError, IdTokenFailureReason, OAuthProtocolError, SetFailureReason,

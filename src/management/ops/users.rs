@@ -70,7 +70,10 @@ impl<'c> Users<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::UserResponse>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/users`
@@ -302,7 +305,10 @@ impl<'c> Users<'c> {
         status: Option<&str>,
         start: PageRequest,
     ) -> Result<Vec<models::AccountLockReport>, AxiamError> {
-        collect_pages(start, |p| self.list_lock_reports(status, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_lock_reports(status, p)).await
     }
 
     /// `GET /api/v1/account-lock-reports/{report_id}`

@@ -365,6 +365,37 @@ async fn expect_failure(
         .expect_err("exchange must fail")
 }
 
+/// A nonce is expected on this grant, so an answer without an `id_token` has
+/// nothing that was checked: it is refused and its tokens are dropped.
+#[tokio::test]
+async fn an_exchange_answer_without_an_id_token_is_refused() {
+    let mock_server = MockServer::start().await;
+    mount_discovery(&mock_server).await;
+    mount_token(
+        &mock_server,
+        oidc_support::token_response(json!({"scope": "openid"})),
+    )
+    .await;
+
+    let client = oidc_support::build_client(&mock_server.uri(), true);
+    let err = client
+        .oidc_exchange(OidcExchangeParams {
+            code: CODE.into(),
+            code_verifier: Sensitive::new("v".into()),
+            redirect_uri: oidc_support::REDIRECT_URI.into(),
+            nonce: NONCE.into(),
+            tenant_id: None,
+            configuration: None,
+        })
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, AxiamError::Auth { .. }), "{err:?}");
+    assert_eq!(
+        err.id_token_failure_reason().map(|reason| reason.as_str()),
+        Some("id_token_missing")
+    );
+}
+
 #[tokio::test]
 async fn rule1_rejects_alg_none_outright() {
     let token = oidc_support::unsigned_id_token(json!({

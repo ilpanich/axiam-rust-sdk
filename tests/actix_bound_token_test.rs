@@ -18,7 +18,7 @@ mod management_support;
 
 use actix_web::{App, FromRequest, HttpResponse, HttpServer, test::TestRequest, web};
 use axiam_sdk::middleware::{AxiamUser, PeerCertificate};
-use axiam_sdk::token::{JwksVerifier, certificate_thumbprint_s256};
+use axiam_sdk::token::{GuardVerifier, JwksVerifier, certificate_thumbprint_s256};
 use serde_json::json;
 use uuid::Uuid;
 use wiremock::MockServer;
@@ -45,15 +45,18 @@ fn token(cnf: Option<serde_json::Value>) -> String {
     sign_claims(&claims)
 }
 
-async fn verifier(jwks: &MockServer) -> JwksVerifier {
+async fn verifier(jwks: &MockServer) -> GuardVerifier {
     mount_jwks(jwks).await;
     let base = url::Url::parse(&jwks.uri()).unwrap();
     JwksVerifier::new(reqwest::Client::new(), &base)
         .unwrap()
         .expect_tenant_id(Uuid::parse_str(TENANT_ID).unwrap())
+        .accept_any_tenant_audience()
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
-async fn extract(verifier: &web::Data<JwksVerifier>, bearer: &str) -> bool {
+async fn extract(verifier: &web::Data<GuardVerifier>, bearer: &str) -> bool {
     let req = TestRequest::default()
         .insert_header(("Authorization", format!("Bearer {bearer}")))
         .app_data(verifier.clone())

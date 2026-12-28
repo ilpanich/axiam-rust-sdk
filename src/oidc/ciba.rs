@@ -720,7 +720,7 @@ impl AxiamClient {
                 // What outlived §16's retries is a transport failure, a 5xx or
                 // a bodiless 408 / 429: transient for the loop.
                 PollFailure {
-                    err: ended.err,
+                    err: *ended.err,
                     step: Step::Transient,
                 }
             })??;
@@ -767,6 +767,8 @@ impl AxiamClient {
             .clock
             .clone()
             .unwrap_or_else(|| Arc::new(SystemCibaClock));
+        // A login, logout or close ends the polling (§9 rule 10).
+        let polled_under = self.current_session();
         let configuration = match params.configuration {
             Some(c) => c,
             None => self.oidc_discover().await?,
@@ -783,6 +785,8 @@ impl AxiamClient {
                 return Err(expired_token());
             }
             clock.sleep(wait).await;
+            self.ensure_open()?;
+            self.ensure_same_session(polled_under)?;
             match self
                 .ciba_poll_step(
                     CibaPollParams {
@@ -794,7 +798,12 @@ impl AxiamClient {
                 )
                 .await
             {
-                Ok(tokens) => return Ok(tokens),
+                // Asked for by a session that is gone by now: not handed out.
+                Ok(tokens) => {
+                    self.ensure_open()?;
+                    self.ensure_same_session(polled_under)?;
+                    return Ok(tokens);
+                }
                 Err(PollFailure { err, step }) => match step {
                     Step::Pending | Step::Transient => continue,
                     Step::SlowDown => interval += CIBA_SLOW_DOWN_INCREMENT_SECS,

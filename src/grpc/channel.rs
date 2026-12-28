@@ -57,6 +57,10 @@ pub struct GrpcChannelConfig {
     /// [`crate::Sensitive`] so it never leaks via `Debug`/log output (§7).
     /// Only used when [`Self::client_cert_pem`] is also set.
     pub client_key: Option<crate::Sensitive<Vec<u8>>>,
+    /// Order `SecP384r1MLKEM1024` first in the key-exchange preference
+    /// (CONTRACT.md §6.2 rule 8); see
+    /// [`crate::client::AxiamClientBuilder::prefer_strongest_kex`].
+    pub prefer_strongest_kex: bool,
 }
 
 // `Sensitive<T>` deliberately does not derive a public `Clone` (see
@@ -71,6 +75,7 @@ impl Clone for GrpcChannelConfig {
             custom_ca_pem: self.custom_ca_pem.clone(),
             client_cert_pem: self.client_cert_pem.clone(),
             client_key: self.client_key.as_ref().map(|k| k.clone_inner()),
+            prefer_strongest_kex: self.prefer_strongest_kex,
         }
     }
 }
@@ -207,10 +212,12 @@ fn grpc_tls_config(
         roots.add_parsable_certificates(crate::pq::pem_certificates(pem).map_err(configure)?);
     }
 
-    let builder = ClientConfig::builder_with_provider(crate::pq::ring_transport_provider())
-        .with_protocol_versions(crate::pq::TLS_PROTOCOL_VERSIONS)
-        .map_err(|e| configure(e.to_string()))?
-        .with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(crate::pq::ring_transport_provider(
+        config.prefer_strongest_kex,
+    ))
+    .with_protocol_versions(crate::pq::TLS_PROTOCOL_VERSIONS)
+    .map_err(|e| configure(e.to_string()))?
+    .with_root_certificates(roots);
 
     // §6.1: present a client certificate identity for mutual TLS. This only
     // ADDS the client identity we present — server verification stays strict.

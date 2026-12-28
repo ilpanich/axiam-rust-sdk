@@ -78,7 +78,10 @@ impl<'c> ScimTargets<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::ScimTargetResponse>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/scim-targets`

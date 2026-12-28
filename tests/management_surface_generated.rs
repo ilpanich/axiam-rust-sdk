@@ -33,7 +33,7 @@ fn example_id() -> Uuid {
 ///
 /// §27.9: assert the count and the names, so a partial regeneration fails
 /// here instead of quietly shipping 140 of 147.
-const EXERCISED: [&str; 206] = [
+const EXERCISED: [&str; 207] = [
     "organizations.list",
     "organizations.get",
     "organizations.update",
@@ -146,6 +146,7 @@ const EXERCISED: [&str; 206] = [
     "oauth2_clients.delete",
     "oauth2_clients.create_registration_token",
     "oauth2_clients.list_registration_tokens",
+    "oauth2_clients.revoke_registration_token",
     "federation.list_configs",
     "federation.create_config",
     "federation.get_config",
@@ -1714,6 +1715,21 @@ async fn oauth2_clients_surface() {
         .list_registration_tokens()
         .await
         .expect("oauth2_clients.list_registration_tokens");
+
+    // oauth2_clients.revoke_registration_token
+    mount(
+        &server,
+        "DELETE",
+        &format!("/api/v1/oauth2-clients/registration-tokens/{EXAMPLE_ID}"),
+        204,
+        "",
+    )
+    .await;
+    client
+        .oauth2_clients()
+        .revoke_registration_token(example_id())
+        .await
+        .expect("oauth2_clients.revoke_registration_token");
 }
 
 /// Reaches every operation in the `federation` namespace.
@@ -1723,7 +1739,7 @@ async fn federation_surface() {
     let client = logged_in_client(&server).await;
 
     // federation.list_configs
-    mount(&server, "GET", "/api/v1/federation-configs", 200, r#"{"items": [{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}], "total": 1, "offset": 0, "limit": 50}"#).await;
+    mount(&server, "GET", "/api/v1/federation-configs", 200, r#"{"items": [{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "manages_accounts": true, "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "allowed_client_ids": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "single_use": true, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}], "total": 1, "offset": 0, "limit": 50}"#).await;
     client
         .federation()
         .list_configs(PageRequest::first(50))
@@ -1736,7 +1752,7 @@ async fn federation_surface() {
         .expect("federation.list_configs auto-paging");
 
     // federation.create_config
-    mount(&server, "POST", "/api/v1/federation-configs", 201, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
+    mount(&server, "POST", "/api/v1/federation-configs", 201, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "manages_accounts": true, "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "allowed_client_ids": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "single_use": true, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
     client
         .federation()
         .create_config(&models::CreateFederationConfigRequest {
@@ -1753,6 +1769,7 @@ async fn federation_surface() {
             client_secret: Sensitive::new("example".to_string()),
             idp_metadata_signing_cert_pem: None,
             idp_signing_cert_pem: None,
+            manages_accounts: None,
             metadata_url: None,
             native_login: None,
             protocol: "example".to_string(),
@@ -1769,7 +1786,7 @@ async fn federation_surface() {
         .expect("federation.create_config");
 
     // federation.get_config
-    mount(&server, "GET", &format!("/api/v1/federation-configs/{EXAMPLE_ID}"), 200, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
+    mount(&server, "GET", &format!("/api/v1/federation-configs/{EXAMPLE_ID}"), 200, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "manages_accounts": true, "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "allowed_client_ids": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "single_use": true, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
     client
         .federation()
         .get_config(example_id())
@@ -1777,7 +1794,7 @@ async fn federation_surface() {
         .expect("federation.get_config");
 
     // federation.update_config
-    mount(&server, "PUT", &format!("/api/v1/federation-configs/{EXAMPLE_ID}"), 200, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
+    mount(&server, "PUT", &format!("/api/v1/federation-configs/{EXAMPLE_ID}"), 200, r#"{"allow_sha1_signatures": true, "allow_tenant_inheritance": true, "allowed_algorithms": [], "allowed_issuer_tenants": [], "attribute_map": {}, "client_id": "example", "created_at": "2026-08-26T00:00:00Z", "effective_scopes": [], "enabled": true, "has_bundled_mark": true, "id": "11111111-1111-4111-8111-111111111111", "manages_accounts": true, "mints_client_secret": true, "native_login": {"client_ids": [], "enabled": true, "max_token_age_secs": 1}, "pkce_required": true, "protocol": "example", "provider": "example", "provider_kind": "example", "scopes": [], "tenant_id": "11111111-1111-4111-8111-111111111111", "token_exchange": {"accepted_audiences": [], "allowed_client_ids": [], "enabled": true, "max_token_age_secs": 1, "scope_map": {}, "single_use": true, "subject_mapping": "example"}, "updated_at": "2026-08-26T00:00:00Z"}"#).await;
     client
         .federation()
         .update_config(

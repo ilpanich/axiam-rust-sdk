@@ -14,7 +14,8 @@ pub use account::{
 };
 pub use auth::{DeviceToken, LoginResult};
 pub use federation_links::{
-    LinkableProvider, LinkedProvider, MyProviderLinks, ProviderLinkResult, ProviderLinkStart,
+    LinkProof, LinkableProvider, LinkedProvider, MyProviderLinks, ProviderLinkOffer,
+    ProviderLinkResult, ProviderLinkStart, ProviderLinkStepUp,
 };
 pub use webauthn::{
     WebauthnChallenge, WebauthnCredential, WebauthnFailure, WebauthnLoginResult, WebauthnWorkspace,

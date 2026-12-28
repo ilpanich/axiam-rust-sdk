@@ -47,6 +47,8 @@ struct TokenExchangeForm<'a> {
     audience: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource: Option<&'a str>,
+    #[serde(rename = "axiam_client_ip", skip_serializing_if = "Option::is_none")]
+    client_ip: Option<&'a str>,
     client_id: &'a str,
     client_secret: &'a str,
 }
@@ -106,6 +108,13 @@ pub struct TokenExchangeParams {
     /// RFC 8707 synonym of [`Self::audience`]; the server refuses the pair
     /// when they disagree.
     pub resource: Option<String>,
+    /// The end user's address as your backend saw it, one IPv4 or IPv6 address
+    /// with no port and no list (§15.2 rule 11), sent as `axiam_client_ip`.
+    ///
+    /// It is your statement, not evidence: the server records it as
+    /// `client_ip_unverified` and decides nothing from it. The SDK sends it as
+    /// given, never fills it from a request header and does not log it.
+    pub client_ip: Option<String>,
     /// Tenant UUID for the mandatory `tenant_id` query parameter (§12.1
     /// note 2).
     pub tenant_id: Option<Uuid>,
@@ -152,6 +161,7 @@ impl TokenExchangeParams {
             scopes: None,
             audience: None,
             resource: None,
+            client_ip: None,
             tenant_id: None,
             configuration: None,
         }
@@ -264,6 +274,7 @@ impl AxiamClient {
             scope: scope.as_deref(),
             audience: params.audience.as_deref(),
             resource: params.resource.as_deref(),
+            client_ip: params.client_ip.as_deref(),
             client_id: &client_id,
             client_secret: &client_secret,
         };

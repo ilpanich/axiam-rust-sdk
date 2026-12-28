@@ -34,7 +34,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use oidc_support::{
     CLIENT_ID, ISSUER, REDIRECT_URI, build_client, build_mtls_client, discovery_document,
-    discovery_document_with_aliases, mtls_endpoint_aliases, token_response,
+    discovery_document_with_aliases, mount_exchange_keys, mtls_endpoint_aliases, token_response,
 };
 
 const CODE_VERIFIER: &str = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
@@ -48,13 +48,21 @@ async fn mount_discovery(server: &MockServer, body: serde_json::Value) {
         .await;
 }
 
+/// The request's nonce, made per run: the ID token must carry the same one.
+fn request_nonce() -> &'static str {
+    static VALUE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+    &VALUE
+}
+
 /// Mount every OAuth2 POST endpoint on `server`, each replying with a body
 /// that endpoint's caller will accept. Both origins get the full set, so
 /// choosing the wrong one is a *recorded* call rather than a 404 — the
 /// assertion then names the host that was used.
 async fn mount_oauth2_endpoints(server: &MockServer) {
+    let tokens = mount_exchange_keys(server, request_nonce()).await;
     let bodies = [
-        ("/oauth2/token", token_response(json!({}))),
+        ("/oauth2/token", tokens),
         ("/oauth2/introspect", json!({ "active": true })),
         ("/oauth2/revoke", json!({})),
         (
@@ -107,7 +115,7 @@ fn exchange_params() -> OidcExchangeParams {
         code: "authorization-code-value".into(),
         code_verifier: Sensitive::new(CODE_VERIFIER.to_string()),
         redirect_uri: REDIRECT_URI.into(),
-        nonce: "the-request-nonce".into(),
+        nonce: request_nonce().into(),
         tenant_id: None,
         configuration: None,
     }
@@ -504,7 +512,7 @@ async fn an_id_token_from_the_alias_host_is_validated_against_the_unchanged_issu
     let good = oidc_support::sign_id_token(
         &key,
         oidc_support::IdTokenOptions {
-            nonce: Some(Some("the-request-nonce")),
+            nonce: Some(Some(request_nonce())),
             ..Default::default()
         },
     );
@@ -549,7 +557,7 @@ async fn an_id_token_claiming_the_alias_host_as_issuer_is_rejected() {
         &key,
         oidc_support::IdTokenOptions {
             issuer: Some(&mtls_uri),
-            nonce: Some(Some("the-request-nonce")),
+            nonce: Some(Some(request_nonce())),
             ..Default::default()
         },
     );
@@ -919,6 +927,24 @@ async fn vector_a_with_a_certificate_every_aliased_call_uses_its_alias() {
     for server in [&conventional, &mtls] {
         mount_oauth2_endpoints(server).await;
         mount_bc_authorize(server).await;
+        // This vector names its own issuer.
+        let id_token = oidc_support::sign_id_token(
+            &oidc_support::generate_signing_key("exchange-key"),
+            oidc_support::IdTokenOptions {
+                issuer: Some("https://iam.example.test"),
+                nonce: Some(Some(request_nonce())),
+                ..Default::default()
+            },
+        );
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_response(json!({ "id_token": id_token }))),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
     }
     let client = build_mtls_client(&conventional.uri(), true);
 

@@ -25,8 +25,9 @@ const SCOPE: &str = "openid profile email";
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut builder = AxiamClient::builder()
         .base_url(env_or("AXIAM_BASE_URL", "https://iam.example.com"))?
-        .tenant_slug(env_or("AXIAM_TENANT_SLUG", "acme"))
-        .org_slug(env_or("AXIAM_ORG_SLUG", "globex"))
+        // A UUID: the `/oauth2` endpoints take `tenant_id`, and this client
+        // never signs in, so a slug could not be resolved to one.
+        .tenant_id(env_or("AXIAM_TENANT_ID", "00000000-0000-0000-0000-000000000000").parse()?)
         .oidc_client_id(env_or("AXIAM_CLIENT_ID", "axiam-rp"));
     if let Ok(secret) = std::env::var("AXIAM_CLIENT_SECRET") {
         builder = builder.oidc_client_secret(secret);

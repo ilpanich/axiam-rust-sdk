@@ -52,7 +52,7 @@ fn token_with_scope(scope: Value, roles: Option<Value>) -> String {
     jsonwebtoken::encode(&h, &c, &EncodingKey::from_ed_der(&der)).unwrap()
 }
 
-async fn try_extract(token: String) -> Result<AxiamUser, <AxiamUser as FromRequest>::Error> {
+async fn try_extract(token: String) -> Result<AxiamUser, Box<<AxiamUser as FromRequest>::Error>> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/oauth2/jwks"))
@@ -66,13 +66,14 @@ async fn try_extract(token: String) -> Result<AxiamUser, <AxiamUser as FromReque
         &url::Url::parse(&server.uri()).unwrap(),
     )
     .unwrap()
-    .expect_tenant_id(TENANT.parse().unwrap());
+    .expect_tenant_id(TENANT.parse().unwrap())
+    .accept_any_tenant_audience();
     let req = TestRequest::default()
-        .app_data(web::Data::new(verifier))
+        .app_data(web::Data::new(verifier.into_guard().unwrap()))
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_http_request();
     let mut payload = actix_web::dev::Payload::None;
-    AxiamUser::from_request(&req, &mut payload).await
+    Ok(AxiamUser::from_request(&req, &mut payload).await?)
 }
 
 async fn extract(token: String) -> AxiamUser {

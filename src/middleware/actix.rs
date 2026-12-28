@@ -9,7 +9,7 @@
 //! 1. Extract the session from the `axiam_access` cookie, falling back to
 //!    `Authorization: Bearer <token>` (§10.1, cookie-then-header).
 //! 2. Verify the token locally against the cached JWKS from 16-02's
-//!    [`crate::token::JwksVerifier`] via `app_data` — no AXIAM-server
+//!    [`crate::token::GuardVerifier`] via `app_data` — no AXIAM-server
 //!    round-trip (§10.2).
 //!
 //!    This is the **complete §10.1 minimum local-verification set**, applied
@@ -23,7 +23,12 @@
 //!    [`expect_tenant_id`](crate::token::JwksVerifier::expect_tenant_id):
 //!    the `/oauth2/jwks` trust anchor is organization-wide, so without it
 //!    every token — including one minted for a sibling tenant — is rejected
-//!    (fail closed, §10.1 rule 4). The §11 `require_auth`/`require_access`/
+//!    (fail closed, §10.1 rule 4). It must also state an audience: the extractor
+//!    reads only the [`GuardVerifier`] that
+//!    [`JwksVerifier::into_guard`](crate::token::JwksVerifier::into_guard)
+//!    builds, and a UMA permission token is refused unless
+//!    [`accept_permission_tokens`](crate::token::JwksVerifier::accept_permission_tokens)
+//!    was called (rule 14). The §11 `require_auth`/`require_access`/
 //!    `require_role` macros inject this same extractor, so they inherit the
 //!    identical set with no separate verification path of their own.
 //! 3. Build and inject `AxiamUser { user_id, tenant_id, roles, scopes }` from the
@@ -69,7 +74,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::AxiamError;
-use crate::token::JwksVerifier;
+use crate::token::{GuardVerifier, RptPermission};
 
 /// Name of the (non-`HttpOnly`) CSRF cookie set by AXIAM alongside
 /// `axiam_access` (CONTRACT.md §3) — reuses the same public constant the
@@ -164,6 +169,15 @@ pub struct AxiamUser {
     /// OAuth2 scopes granted to the *client*, which say nothing about the
     /// user's roles. Read by `require_scope`.
     pub scopes: Vec<String>,
+    /// `Some` exactly when the token is a UMA permission token (RPT,
+    /// CONTRACT.md §10.1 rule 14), which the guard admits only under
+    /// [`JwksVerifier::accept_permission_tokens`](crate::token::JwksVerifier::accept_permission_tokens):
+    /// the unexpired permissions, possibly none.
+    ///
+    /// An RPT is not a sign-in. A handler behind the bare extractor must look at
+    /// this list; `require_access` does, and `require_role` and
+    /// `require_scope` refuse an RPT (§11.2 rule 12).
+    pub permissions: Option<Vec<RptPermission>>,
 }
 
 /// The SDK's extractor-local error type, mapping to the standardized JSON
@@ -181,7 +195,10 @@ pub struct AxiamUser {
 #[derive(Debug)]
 pub struct AxiamExtractorError {
     error: AxiamError,
-    challenge: Option<String>,
+    // Boxed to keep the error small enough to return by value.
+    challenge: Option<Box<str>>,
+    /// The application, not the caller, is at fault: answer `500`.
+    misconfigured: bool,
 }
 
 impl From<AxiamError> for AxiamExtractorError {
@@ -189,6 +206,7 @@ impl From<AxiamError> for AxiamExtractorError {
         Self {
             error: err,
             challenge: None,
+            misconfigured: false,
         }
     }
 }
@@ -209,6 +227,9 @@ struct ErrorBody {
 
 impl actix_web::ResponseError for AxiamExtractorError {
     fn status_code(&self) -> actix_web::http::StatusCode {
+        if self.misconfigured {
+            return actix_web::http::StatusCode::INTERNAL_SERVER_ERROR;
+        }
         match &self.error {
             AxiamError::Auth { .. } => actix_web::http::StatusCode::UNAUTHORIZED,
             AxiamError::Authz { .. } => actix_web::http::StatusCode::FORBIDDEN,
@@ -218,6 +239,7 @@ impl actix_web::ResponseError for AxiamExtractorError {
 
     fn error_response(&self) -> HttpResponse {
         let (error, message) = match &self.error {
+            error if self.misconfigured => ("internal_error", error.to_string()),
             AxiamError::Auth { message, .. } => ("authentication_failed", message.clone()),
             AxiamError::Authz { message, .. } => ("authorization_denied", message.clone()),
             AxiamError::Network { message, .. } => ("authentication_failed", message.clone()),
@@ -228,10 +250,7 @@ impl actix_web::ResponseError for AxiamExtractorError {
             // authorization server. Additive — the JSON body below is the
             // unchanged §10 shape, so a client that does not speak §28 sees
             // exactly the 401 it saw before.
-            builder.insert_header((
-                actix_web::http::header::WWW_AUTHENTICATE,
-                challenge.as_str(),
-            ));
+            builder.insert_header((actix_web::http::header::WWW_AUTHENTICATE, &**challenge));
         }
         builder.json(ErrorBody {
             error: error.into(),
@@ -254,8 +273,10 @@ impl AxiamExtractorError {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             },
-            challenge,
+            challenge: challenge.map(String::into_boxed_str),
+            misconfigured: false,
         }
     }
 
@@ -267,11 +288,15 @@ impl AxiamExtractorError {
         Self::auth("invalid Authorization scheme, expected Bearer", challenge)
     }
 
-    fn misconfigured(challenge: Option<String>) -> Self {
-        Self::auth(
-            "missing JwksVerifier app_data — extractor misconfigured",
-            challenge,
-        )
+    fn misconfigured() -> Self {
+        Self {
+            misconfigured: true,
+            ..Self::auth(
+                "no web::Data<GuardVerifier> app_data: build the verifier with \
+                 JwksVerifier::into_guard — extractor misconfigured",
+                None,
+            )
+        }
     }
 
     fn invalid_claim(name: &str, challenge: Option<String>) -> Self {
@@ -295,8 +320,10 @@ impl AxiamExtractorError {
                 action: None,
                 resource_id: None,
                 reason_code: None,
+                refusal: None,
             },
             challenge: None,
+            misconfigured: false,
         }
     }
 }
@@ -369,6 +396,8 @@ enum CredentialSource {
 /// all, and one carrying a non-Bearer scheme, are both "no authentication
 /// information" under RFC 6750 §3 (mirrors the TypeScript reference port's
 /// `extractCredential`, which returns nothing for either case alike).
+// The error is the response of a refused request, built once: not worth a box.
+#[allow(clippy::result_large_err)]
 fn extract_token(
     req: &HttpRequest,
     no_credential_challenge: Option<String>,
@@ -403,7 +432,7 @@ impl actix_web::FromRequest for AxiamUser {
     type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
 
     fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-        let verifier = req.app_data::<web::Data<JwksVerifier>>().cloned();
+        let verifier = req.app_data::<web::Data<GuardVerifier>>().cloned();
         // §28.5: `None` whenever `resource_metadata_url` is unset on the
         // registered verifier — which is what keeps a guard without §28
         // byte-for-byte identical to one from before §28 existed. Cloned
@@ -448,9 +477,7 @@ impl actix_web::FromRequest for AxiamUser {
             // point (`token_result` above already succeeded), so every
             // failure from here carries §28.4 vector 2 (`invalid_token`)
             // rather than vector 1.
-            let verifier = verifier.ok_or_else(|| {
-                AxiamExtractorError::misconfigured(invalid_token_challenge.clone())
-            })?;
+            let verifier = verifier.ok_or_else(AxiamExtractorError::misconfigured)?;
             // Rules 1-9. Rule 9 with the connection's certificate as its
             // evidence: a bound token is accepted only when it names this
             // certificate, refused when there is none, and an unbound token is
@@ -468,7 +495,8 @@ impl actix_web::FromRequest for AxiamUser {
                 .await
                 .map_err(|e| AxiamExtractorError {
                     error: e,
-                    challenge: invalid_token_challenge.clone(),
+                    challenge: invalid_token_challenge.clone().map(String::into_boxed_str),
+                    misconfigured: false,
                 })?;
 
             // §10.3: build and inject the authenticated identity.
@@ -500,6 +528,7 @@ impl actix_web::FromRequest for AxiamUser {
                 tenant_id,
                 roles,
                 scopes,
+                permissions: claims.permissions,
             })
         })
     }

@@ -41,6 +41,7 @@ fn user() -> AxiamUser {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     }
 }
 

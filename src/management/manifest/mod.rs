@@ -52,11 +52,15 @@
 //! makes [`apply`](Manifest::apply) safe against a tenant that also holds
 //! hand-made state.
 //!
-//! **Nothing is ever deleted.** §27.6 rule 4 forbids deleting without an
-//! explicit per-namespace opt-in; this SDK offers no such opt-in at all, so a
-//! manifest that omits an existing role leaves it alone. A manifest is usually
-//! a *subset* of a tenant's truth, and a prune would turn "make sure these
-//! three roles exist" into "delete the other forty".
+//! **Nothing is ever deleted, with one exception.** §27.6 rule 4 forbids
+//! deleting without an explicit per-namespace opt-in; this SDK offers no such
+//! opt-in at all, so a manifest that omits an existing role leaves it alone. A
+//! manifest is usually a *subset* of a tenant's truth, and a prune would turn
+//! "make sure these three roles exist" into "delete the other forty". **The
+//! exception is a role binding:** for a subject and a role the manifest names
+//! together, the scopes it lists are all of them, and
+//! [`apply`](Manifest::apply) removes an assignment of that role on any other
+//! ([`Change::Remove`]). Run [`plan`](Manifest::plan) first.
 //!
 //! **There is no transaction.** See [`ApplyReport`].
 //!
@@ -67,10 +71,10 @@
 //! * [`ResourceSpec::with_metadata`] — compared as the **whole** JSON object;
 //!   a changed key is an `Update` that sends the whole object.
 //! * [`RoleBinding`] — a role bound at a resource, optionally stopping there
-//!   (`inherit: false`). A subject holds a role at most once, so binding one
-//!   role twice to one subject is refused before any request. A changed
-//!   binding is unassign-then-assign, restored on failure, with the server
-//!   binding's `tenant_scope` carried across.
+//!   (`inherit: false`). From contract 1.75 one role may be bound to a subject
+//!   on several resources, and a subject holds it at most once per scope; see
+//!   [`RoleBinding`] for how a move, a changed `inherit` and `tenant_scope`
+//!   are handled. That needs AXIAM 1.8.0 or later.
 //! * [`ServiceAccountSpec`] — reconciled by name, which the server does not
 //!   keep unique, so an ambiguous name fails `plan`. A `Create` returns the
 //!   one-time `client_secret` on its outcome,
@@ -215,8 +219,11 @@ impl<'c> Manifest<'c> {
     /// What reconciling `manifest` would do. **Issues no writes.**
     pub async fn plan(&self, manifest: &ManagementManifest) -> Result<ManagementPlan, AxiamError> {
         validate(manifest)?;
-        let snapshot = self.read(manifest).await?;
-        let (plan, _, _) = self.compute(manifest, &snapshot)?;
+        // Every request belongs to the session this started in (§9 rule 10).
+        let client = self.client.pinned();
+        let this = Manifest { client: &client };
+        let snapshot = this.read(manifest).await?;
+        let (plan, _, _) = this.compute(manifest, &snapshot)?;
         Ok(plan)
     }
 
@@ -226,9 +233,12 @@ impl<'c> Manifest<'c> {
     /// applying twice converges (§27.6 rule 6).
     pub async fn apply(&self, manifest: &ManagementManifest) -> Result<ApplyReport, AxiamError> {
         validate(manifest)?;
-        let snapshot = self.read(manifest).await?;
-        let (plan, mut resolved, steps) = self.compute(manifest, &snapshot)?;
-        self.execute(plan, steps, &mut resolved).await
+        // Every request belongs to the session this started in (§9 rule 10).
+        let client = self.client.pinned();
+        let this = Manifest { client: &client };
+        let snapshot = this.read(manifest).await?;
+        let (plan, mut resolved, steps) = this.compute(manifest, &snapshot)?;
+        this.execute(plan, steps, &mut resolved).await
     }
 
     // -----------------------------------------------------------------
@@ -439,16 +449,27 @@ enum Step {
         role: String,
         resource: Option<String>,
         inherit: bool,
+        /// Carried from the assignments of this role already held (§5.2.3).
+        tenant_scope: Option<Vec<Uuid>>,
+        /// The subject then holds the role on more than one scope, for a
+        /// moment at least.
+        several: bool,
     },
-    /// A binding whose resource or `inherit` differs: unassign, then assign,
-    /// and on a failed assign put `previous` back.
+    /// A binding whose `inherit` differs: unassign, then assign on the same
+    /// resource, and on a failed assign put `previous` back.
     RebindRole {
         subject_kind: Subject,
         subject: String,
         role: String,
-        resource: Option<String>,
         inherit: bool,
         previous: Held,
+    },
+    /// An assignment on a scope the manifest does not list.
+    RemoveRole {
+        subject_kind: Subject,
+        subject: String,
+        role: String,
+        resource_id: Option<Uuid>,
     },
     CreateServiceAccount {
         key: String,
@@ -510,14 +531,25 @@ impl<'c> Manifest<'c> {
             // matching it against a root of the same name would be wrong.
             let parent_pending = matches!(parent_id, Some(None));
             let parent_id = parent_id.flatten();
-            let existing = if parent_pending {
-                None
-            } else {
-                snapshot
-                    .resources
-                    .iter()
-                    .find(|r| r.name == spec.name && r.parent_id == parent_id)
-            };
+            let mut matches = snapshot
+                .resources
+                .iter()
+                .filter(|r| !parent_pending && r.name == spec.name && r.parent_id == parent_id);
+            let existing = matches.next();
+            // §27.6 rule 2: that identity must name one resource.
+            let others = matches.count();
+            if others > 0 {
+                return Err(AxiamError::network(format!(
+                    "manifest resource {:?} names {:?} {}, and the server holds {} resources of \
+                     that name there; plan cannot tell which one it declares",
+                    spec.key,
+                    spec.name,
+                    spec.parent
+                        .as_ref()
+                        .map_or_else(|| "with no parent".to_string(), |p| format!("under {p:?}")),
+                    others + 1
+                )));
+            }
             match existing {
                 Some(found) => {
                     resolved.resources.insert(spec.key.clone(), found.id);
@@ -785,16 +817,14 @@ impl<'c> Manifest<'c> {
         }
 
         for spec in &manifest.groups {
-            for binding in &spec.roles {
-                steps.push(plan_binding(
-                    Subject::Group,
-                    &spec.key,
-                    &spec.name,
-                    binding,
-                    &snapshot.role_groups,
-                    &resolved,
-                ));
-            }
+            steps.extend(plan_bindings(
+                Subject::Group,
+                &spec.key,
+                &spec.name,
+                &spec.roles,
+                &snapshot.role_groups,
+                &resolved,
+            )?);
         }
 
         for spec in &manifest.users {
@@ -853,16 +883,14 @@ impl<'c> Manifest<'c> {
 
         for spec in &manifest.users {
             let user_id = resolved.users.get(&spec.key).copied();
-            for binding in &spec.roles {
-                steps.push(plan_binding(
-                    Subject::User,
-                    &spec.key,
-                    &spec.username,
-                    binding,
-                    &snapshot.role_users,
-                    &resolved,
-                ));
-            }
+            steps.extend(plan_bindings(
+                Subject::User,
+                &spec.key,
+                &spec.username,
+                &spec.roles,
+                &snapshot.role_users,
+                &resolved,
+            )?);
             for group_key in &spec.groups {
                 let group_id = resolved.groups.get(group_key).copied();
                 let present = matches!(
@@ -950,16 +978,14 @@ impl<'c> Manifest<'c> {
             }
         }
         for spec in &manifest.service_accounts {
-            for binding in &spec.roles {
-                steps.push(plan_binding(
-                    Subject::ServiceAccount,
-                    &spec.key,
-                    &spec.name,
-                    binding,
-                    &snapshot.role_service_accounts,
-                    &resolved,
-                ));
-            }
+            steps.extend(plan_bindings(
+                Subject::ServiceAccount,
+                &spec.key,
+                &spec.name,
+                &spec.roles,
+                &snapshot.role_service_accounts,
+                &resolved,
+            )?);
         }
 
         // §27.6.2 item 2: the `network` namespace, appended last — policy,
@@ -977,71 +1003,180 @@ impl<'c> Manifest<'c> {
     }
 }
 
-/// Plan one role binding (§27.6.1 item 2).
+/// Plan one subject's role bindings (§27.6.1 item 2).
 ///
-/// The natural key is `(subject, role)`: the server holds at most one
-/// assignment of a role to a subject. `NoChange` when that assignment names the
-/// same resource (none for a plain role) and the same `inherit`; `Update` when
-/// either differs; `Create` when there is none — or when the subject or the
-/// role does not exist yet, so there cannot be one.
-fn plan_binding(
+/// The natural key is `(subject, role, resource)`, a tenant-wide assignment
+/// being a scope of its own, and for a role the subject's `roles[]` names the
+/// scopes listed are all of them: an assignment on any other is a `Remove`.
+/// Within one role the order is `Create`, `Update`, `Remove`, so nothing is
+/// taken away before what replaces it is there.
+fn plan_bindings(
     kind: Subject,
     subject_key: &str,
     subject_label: &str,
-    binding: &RoleBinding,
-    held: &HashMap<Uuid, Vec<Held>>,
+    bindings: &[RoleBinding],
+    held_by_role: &HashMap<Uuid, Vec<Held>>,
     resolved: &Resolved,
-) -> (PlannedAction, Step) {
-    let role_key = binding.role();
+) -> Result<Vec<(PlannedAction, Step)>, AxiamError> {
     let subject_id = kind.resolved(resolved).get(subject_key).copied();
-    let role_id = resolved.roles.get(role_key).copied();
-    let existing = match (role_id, subject_id) {
-        (Some(role), Some(subject)) => held
-            .get(&role)
-            .and_then(|list| list.iter().find(|h| h.subject == subject)),
-        _ => None,
-    };
-    // `None` means the resource is still to be created, and so cannot be the
-    // one an existing assignment names.
-    let wanted_resource: Option<Option<Uuid>> = match binding.resource() {
-        None => Some(None),
-        Some(key) => resolved.resources.get(key).map(|id| Some(*id)),
-    };
-
-    let mut summary = format!("{} {subject_label:?} holds role {role_key:?}", kind.noun());
-    if let Some(resource) = binding.resource() {
-        summary.push_str(&format!(" at {resource:?}"));
-        if !binding.inherit() {
-            summary.push_str(" (here only)");
+    let noun = kind.noun();
+    let mut roles: Vec<&str> = Vec::new();
+    for role in bindings.iter().map(RoleBinding::role) {
+        if !roles.contains(&role) {
+            roles.push(role);
         }
     }
 
-    let change = match existing {
-        None => Change::Create,
-        Some(h) if wanted_resource == Some(h.resource_id) && h.inherit == binding.inherit() => {
-            Change::NoChange
+    let mut steps = Vec::new();
+    for role in roles {
+        let held: Vec<&Held> = match (resolved.roles.get(role), subject_id) {
+            (Some(role), Some(subject)) => held_by_role
+                .get(role)
+                .into_iter()
+                .flatten()
+                .filter(|h| h.subject == subject)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let wanted: Vec<&RoleBinding> = bindings.iter().filter(|b| b.role() == role).collect();
+        let several = wanted.len() > 1 || !held.is_empty();
+        let mut listed: Vec<Option<Uuid>> = Vec::new();
+        let mut entries = Vec::new();
+        for binding in wanted {
+            // `None` here is a resource still to be created: no assignment can
+            // be on it yet.
+            let scope: Option<Option<Uuid>> = match binding.resource() {
+                None => Some(None),
+                Some(key) => resolved.resources.get(key).map(|id| Some(*id)),
+            };
+            if let Some(scope) = scope {
+                if listed.contains(&scope) {
+                    return Err(AxiamError::network(format!(
+                        "manifest is not reconcilable: {noun} {subject_label:?} binds role \
+                         {role:?} twice on one resource, under two resource keys"
+                    )));
+                }
+                listed.push(scope);
+            }
+            let existing =
+                scope.and_then(|scope| held.iter().copied().find(|h| h.resource_id == scope));
+
+            let mut summary = format!("{noun} {subject_label:?} holds role {role:?}");
+            if let Some(resource) = binding.resource() {
+                summary.push_str(&format!(" at {resource:?}"));
+                if !binding.inherit() {
+                    summary.push_str(" (here only)");
+                }
+            }
+            let (change, step) = match existing {
+                Some(h) if h.inherit == binding.inherit() => (Change::NoChange, Step::Noop),
+                Some(h) if h.tenant_scope.as_ref().is_some_and(Vec::is_empty) => {
+                    return Err(empty_scope_held(noun, subject_label, role));
+                }
+                Some(h) => (
+                    Change::Update,
+                    Step::RebindRole {
+                        subject_kind: kind,
+                        subject: subject_key.to_string(),
+                        role: role.to_string(),
+                        inherit: binding.inherit(),
+                        previous: h.clone(),
+                    },
+                ),
+                None => {
+                    let tenant_scope = shared_tenant_scope(&held).ok_or_else(|| {
+                        AxiamError::network(format!(
+                            "manifest is not reconcilable: the assignments of role {role:?} that \
+                             {noun} {subject_label:?} holds differ in tenant_scope, so a new one \
+                             has none to carry; make it with roles.assign_to_*, which states \
+                             tenant_scope (CONTRACT.md §27.6.1)"
+                        ))
+                    })?;
+                    if tenant_scope.as_ref().is_some_and(Vec::is_empty) {
+                        return Err(empty_scope_held(noun, subject_label, role));
+                    }
+                    if let Some(tenants) = &tenant_scope {
+                        summary.push_str(&format!(" with tenant_scope {tenants:?}"));
+                    }
+                    (
+                        Change::Create,
+                        Step::AssignRole {
+                            subject_kind: kind,
+                            subject: subject_key.to_string(),
+                            role: role.to_string(),
+                            resource: binding.resource().map(str::to_string),
+                            inherit: binding.inherit(),
+                            tenant_scope,
+                            several,
+                        },
+                    )
+                }
+            };
+            entries.push((action(change, kind.target(), subject_key, summary), step));
         }
-        Some(_) => Change::Update,
-    };
-    let step = match (change, existing) {
-        (Change::NoChange, _) => Step::Noop,
-        (Change::Update, Some(previous)) => Step::RebindRole {
-            subject_kind: kind,
-            subject: subject_key.to_string(),
-            role: role_key.to_string(),
-            resource: binding.resource().map(str::to_string),
-            inherit: binding.inherit(),
-            previous: previous.clone(),
-        },
-        _ => Step::AssignRole {
-            subject_kind: kind,
-            subject: subject_key.to_string(),
-            role: role_key.to_string(),
-            resource: binding.resource().map(str::to_string),
-            inherit: binding.inherit(),
-        },
-    };
-    (action(change, kind.target(), subject_key, summary), step)
+        entries.sort_by_key(|(action, _)| match action.change {
+            Change::Create => 0,
+            Change::Update => 1,
+            _ => 2,
+        });
+        steps.append(&mut entries);
+
+        // Tenant-wide first, then by resource id, so that two plans agree.
+        let mut unlisted: Vec<Option<Uuid>> = held
+            .iter()
+            .map(|h| h.resource_id)
+            .filter(|scope| !listed.contains(scope))
+            .collect();
+        unlisted.sort_unstable();
+        for resource_id in unlisted {
+            let at = match resource_id {
+                None => "tenant-wide".to_string(),
+                Some(id) => match resolved.resources.iter().find(|(_, known)| **known == id) {
+                    Some((key, _)) => format!("at {key:?}"),
+                    None => format!("at resource {id}"),
+                },
+            };
+            steps.push((
+                action(
+                    Change::Remove,
+                    kind.target(),
+                    subject_key,
+                    format!("{noun} {subject_label:?} no longer holds role {role:?} {at}"),
+                ),
+                Step::RemoveRole {
+                    subject_kind: kind,
+                    subject: subject_key.to_string(),
+                    role: role.to_string(),
+                    resource_id,
+                },
+            ));
+        }
+    }
+    Ok(steps)
+}
+
+/// An assignment the server holds with an empty `tenant_scope` cannot be made again: left out,
+/// the list would reach every tenant (CONTRACT.md §5.2.3 rule 1).
+fn empty_scope_held(noun: &str, subject: &str, role: &str) -> AxiamError {
+    AxiamError::network(format!(
+        "manifest is not reconcilable: {noun} {subject:?} holds role {role:?} with an empty \
+         tenant_scope, which a new assignment cannot carry (CONTRACT.md §5.2.3 rule 1)"
+    ))
+}
+
+/// The `tenant_scope` a new assignment carries over from the ones already held:
+/// theirs when they all name the same set of tenants, absent when there is
+/// none, and `None` when they differ and there is no right value.
+fn shared_tenant_scope(held: &[&Held]) -> Option<Option<Vec<Uuid>>> {
+    let mut scopes = held.iter().map(|h| {
+        h.tenant_scope.clone().map(|mut tenants| {
+            tenants.sort_unstable();
+            tenants.dedup();
+            tenants
+        })
+    });
+    let first = scopes.next().unwrap_or_default();
+    scopes.all(|other| other == first).then_some(first)
 }
 
 fn action(change: Change, target: Target, key: &str, summary: String) -> PlannedAction {
@@ -1080,16 +1215,14 @@ impl<'c> Manifest<'c> {
                 out.push((action, Outcome::Unchanged));
                 continue;
             }
-            let created = matches!(action.change, Change::Create);
+            let done = match action.change {
+                Change::Create => Outcome::Created,
+                Change::Remove => Outcome::Removed,
+                _ => Outcome::Updated,
+            };
+            let several = matches!(step, Step::AssignRole { several: true, .. });
             match self.run(step, resolved).await {
-                Ok(Done::Plain) => out.push((
-                    action,
-                    if created {
-                        Outcome::Created
-                    } else {
-                        Outcome::Updated
-                    },
-                )),
+                Ok(Done::Plain) => out.push((action, done)),
                 // §27.5 rule 5: the body, secret and all, on this action's
                 // outcome — never summarised as a bare "created".
                 Ok(Done::ServiceAccount(response)) => out.push((
@@ -1111,7 +1244,26 @@ impl<'c> Manifest<'c> {
                 }
                 Err(StepError::Plain(e)) => {
                     stopped = true;
-                    out.push((action, Outcome::Failed(e.to_string())));
+                    let mut message = e.to_string();
+                    if action.change == Change::Remove {
+                        message.push_str("; the assignment remains, and applying again removes it");
+                    } else if several && e.is_conflict() {
+                        message.push_str(
+                            "; one role on several scopes needs AXIAM \
+                             1.8.0 or later",
+                        );
+                    }
+                    out.push((action, Outcome::Failed(message)));
+                }
+                Err(StepError::NothingHeld(e)) => {
+                    stopped = true;
+                    out.push((
+                        action,
+                        Outcome::Failed(format!(
+                            "{e}; the previous assignment was already gone; the subject holds no \
+                             such binding"
+                        )),
+                    ));
                 }
                 Err(StepError::Rebind(failure)) => {
                     let RebindFailure { error, restore } = *failure;
@@ -1338,6 +1490,8 @@ impl<'c> Manifest<'c> {
                 role,
                 resource,
                 inherit,
+                tenant_scope,
+                several: _,
             } => {
                 let role_id = lookup(&resolved.roles, &role, "role")?;
                 let subject_id = lookup(
@@ -1349,24 +1503,35 @@ impl<'c> Manifest<'c> {
                     .as_deref()
                     .map(|r| lookup(&resolved.resources, r, "resource"))
                     .transpose()?;
-                // A new binding: the manifest states no tenant scope, and so
-                // sends none (§5.2.3 — every assignment the manifest wrote
-                // before the field existed meant exactly this).
                 self.assign(
                     subject_kind,
                     role_id,
                     subject_id,
                     resource_id,
                     inherit,
-                    None,
+                    tenant_scope,
                 )
                 .await?;
+            }
+            Step::RemoveRole {
+                subject_kind,
+                subject,
+                role,
+                resource_id,
+            } => {
+                let role_id = lookup(&resolved.roles, &role, "role")?;
+                let subject_id = lookup(
+                    subject_kind.resolved(resolved),
+                    &subject,
+                    subject_kind.noun(),
+                )?;
+                self.unassign_for_plan(subject_kind, role_id, subject_id, resource_id)
+                    .await?;
             }
             Step::RebindRole {
                 subject_kind,
                 subject,
                 role,
-                resource,
                 inherit,
                 previous,
             } => {
@@ -1378,14 +1543,12 @@ impl<'c> Manifest<'c> {
                     &subject,
                     subject_kind.noun(),
                 )?;
-                let resource_id = resource
-                    .as_deref()
-                    .map(|r| lookup(&resolved.resources, r, "resource"))
-                    .transpose()?;
+                let resource_id = previous.resource_id;
 
                 // There is no update endpoint: unassign, then assign. A failed
                 // unassign changes nothing and is an ordinary failure.
-                self.unassign(subject_kind, role_id, subject_id, previous.resource_id)
+                let removed = self
+                    .unassign_for_plan(subject_kind, role_id, subject_id, previous.resource_id)
                     .await?;
                 if let Err(error) = self
                     .assign(
@@ -1400,6 +1563,10 @@ impl<'c> Manifest<'c> {
                     )
                     .await
                 {
+                    // Nothing was removed by this run: nothing to restore.
+                    if !removed {
+                        return Err(StepError::NothingHeld(error));
+                    }
                     // §27.6.1 item 2: the subject now holds no such role. Put
                     // the previous binding back, and report both results.
                     let restore = self
@@ -1512,6 +1679,29 @@ impl<'c> Manifest<'c> {
         }
     }
 
+    /// [`Self::unassign`] for `apply` (contract 1.75, S2-R6): AXIAM's own
+    /// `404` says the assignment the plan wanted gone is not there, so the step
+    /// is done and this answers `false`. Every other error is returned, a `404`
+    /// without the `not_found` body (a proxy's or an ingress's) included. Its
+    /// error code is `not_found` whatever is missing and its message is not for
+    /// branching (§36.4), so an unknown role or subject is not told apart;
+    /// either way nothing is left to remove.
+    async fn unassign_for_plan(
+        &self,
+        kind: Subject,
+        role_id: Uuid,
+        subject_id: Uuid,
+        resource_id: Option<Uuid>,
+    ) -> Result<bool, AxiamError> {
+        match self.unassign(kind, role_id, subject_id, resource_id).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_not_found() && error.error_code() == Some("not_found") => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// `roles.unassign_from_*`. The resource names *which* assignment: none
     /// removes the tenant-wide one specifically.
     async fn unassign(
@@ -1554,6 +1744,9 @@ enum Done {
 /// How a step failed.
 enum StepError {
     Plain(AxiamError),
+    /// A binding `Update` whose unassign found nothing to remove and whose
+    /// assign then failed.
+    NothingHeld(AxiamError),
     /// A binding `Update` whose re-assignment failed, and what restoring the
     /// previous binding did. Boxed: two errors side by side would make every
     /// step's `Result` carry them inline (clippy `result_large_err`).

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::Sensitive;
+use crate::client::SignIn;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
 use crate::rest::auth::CsrfHeaderExt;
 
@@ -48,7 +49,8 @@ struct TokenRequestForm<'a> {
 struct IntrospectOrRevokeForm<'a> {
     token: &'a str,
     client_id: &'a str,
-    client_secret: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     token_type_hint: Option<&'a str>,
 }
@@ -237,7 +239,8 @@ pub struct IntrospectParams {
     pub configuration: Option<OidcConfiguration>,
 }
 
-/// Arguments to `revoke` (RFC 7009). Requires confidential-client
+/// Arguments to `revoke` (RFC 7009). A public client may revoke; a configured
+/// secret is sent along. Unlike `introspect`, it needs no confidential-client
 /// credentials (§12.1 note 4).
 pub struct RevokeParams {
     /// The token to revoke.
@@ -452,7 +455,7 @@ impl AxiamClient {
             oauth: None,
             reason: None,
             set_reason: None,
-            retry_after: None,
+            retry_after: None, refusal: None,
         })
     }
 
@@ -469,7 +472,7 @@ impl AxiamClient {
                 oauth: None,
                 reason: None,
                 set_reason: None,
-                retry_after: None,
+                retry_after: None, refusal: None,
             })
     }
 
@@ -491,7 +494,7 @@ impl AxiamClient {
             oauth: None,
             reason: None,
             set_reason: None,
-            retry_after: None,
+            retry_after: None, refusal: None,
         })
     }
 
@@ -739,14 +742,18 @@ impl AxiamClient {
         };
         let tenant_id = self.resolve_oidc_tenant_id(call.tenant_id).await?;
         let client_id = self.oidc_client_id_or_err()?.to_string();
-        let client_secret = self.oidc_client_secret_or_err(op)?;
+        // §12.1 rule 4: a public client may revoke, naming itself alone.
+        let client_secret = match op {
+            "revoke" => self.oidc_client_secret().map(|s| s.expose().clone()),
+            _ => Some(self.oidc_client_secret_or_err(op)?),
+        };
 
         let endpoint = self.mtls_preferred(&configuration, select, top_level(&configuration))?;
         let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
         let form = IntrospectOrRevokeForm {
             token: call.token.expose().as_str(),
             client_id: &client_id,
-            client_secret: &client_secret,
+            client_secret: client_secret.as_deref(),
             token_type_hint: call.token_type_hint,
         };
 
@@ -775,12 +782,13 @@ impl AxiamClient {
         path: &str,
         op: &str,
         body: &B,
+        sign_in: Option<&SignIn>,
     ) -> Result<reqwest::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)
             .expect("federation path is a well-formed relative URL literal");
-        self.post_federation_json_url(url, op, body).await
+        self.post_federation_json_url(url, op, body, sign_in).await
     }
 
     /// [`Self::post_federation_json`] for a caller that already holds the
@@ -790,16 +798,19 @@ impl AxiamClient {
         url: url::Url,
         op: &str,
         body: &B,
+        sign_in: Option<&SignIn>,
     ) -> Result<reqwest::Response, AxiamError> {
-        let response = self
+        let request = self
             .http()
             .post(url)
             .header("X-Tenant-ID", self.tenant_header_value())
             .maybe_csrf_header(self)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| network_err(&format!("{op} request failed"), e))?;
+            .json(body);
+        let response = match sign_in {
+            Some(sign_in) => self.send_sign_in(sign_in, request).await,
+            None => self.send_current(request).await,
+        }
+        .map_err(|e| network_err(&format!("{op} request failed"), e))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -821,6 +832,8 @@ impl AxiamClient {
     /// If **any** §12.4 rule fails, the whole token set is discarded and
     /// the matching `AxiamError` reason code is raised — the access and
     /// refresh tokens from the same response are never returned (rule 7).
+    /// An answer with no `id_token` at all is refused the same way
+    /// ([`IdTokenFailureReason::IdTokenMissing`](crate::IdTokenFailureReason::IdTokenMissing)).
     pub async fn oidc_exchange(
         &self,
         params: OidcExchangeParams,
@@ -845,6 +858,14 @@ impl AxiamClient {
         };
 
         let wire = self.post_token(&configuration, &form, tenant_id).await?;
+        // A nonce is expected here, so an answer without an `id_token` would
+        // skip every check that binds it to this request.
+        if wire.id_token.is_none() {
+            return Err(AxiamError::id_token_invalid(
+                crate::IdTokenFailureReason::IdTokenMissing,
+                "the token response has no id_token",
+            ));
+        }
         self.to_token_set(wire, &configuration, Some(&params.nonce))
             .await
     }
@@ -881,8 +902,6 @@ impl AxiamClient {
         &self,
         params: OidcRefreshParams,
     ) -> Result<OidcTokenSet, AxiamError> {
-        use super::single_flight::{OidcRefreshCancelled, OidcRefreshElection};
-
         // Resolve the tenant ONCE, before the guard (§12.3 rule 4): the same
         // value keys the burst and goes on the wire, so a login or tenant
         // switch in between cannot give the key one tenant and the request
@@ -893,6 +912,25 @@ impl AxiamClient {
             tenant_id,
             params.refresh_token.expose().as_str(),
         );
+
+        // §9 rule 8: the flight runs to its end even if this caller stops
+        // waiting for it.
+        let client = self.clone();
+        crate::detached::run_detached(async move {
+            client
+                .oidc_refresh_single_flight(params, tenant_id, key)
+                .await
+        })
+        .await
+    }
+
+    async fn oidc_refresh_single_flight(
+        &self,
+        params: OidcRefreshParams,
+        tenant_id: Uuid,
+        key: super::single_flight::OidcRefreshKey,
+    ) -> Result<OidcTokenSet, AxiamError> {
+        use super::single_flight::{OidcRefreshCancelled, OidcRefreshElection};
 
         // §9 rules 1 + 2, per refresh token: elect one leader per key (token +
         // tenant); a caller with the same key waits for the leader's outcome
@@ -1035,9 +1073,11 @@ impl AxiamClient {
     /// `200` is success. Only a `401` (client authentication failed) is an
     /// error, surfaced as [`AxiamError::oauth_protocol_error`].
     ///
+    /// A public client (no `client_secret` configured) sends `client_id`
+    /// alone.
+    ///
     /// # Errors
-    /// A client-side [`AxiamError::Auth`] when no `client_secret` is
-    /// configured.
+    /// A client-side [`AxiamError::Auth`] when no `client_id` is configured.
     pub async fn revoke(&self, params: RevokeParams) -> Result<(), AxiamError> {
         self.post_introspect_or_revoke(
             "revoke",
@@ -1097,7 +1137,7 @@ impl AxiamClient {
                 oauth: None,
                 reason: None,
                 set_reason: None,
-                retry_after: None,
+                retry_after: None, refusal: None,
             });
         }
 
@@ -1111,7 +1151,7 @@ impl AxiamClient {
         };
 
         let response = self
-            .post_federation_json(SSO_START_PATH, "sso_start", &body)
+            .post_federation_json(SSO_START_PATH, "sso_start", &body, None)
             .await?;
 
         let wire: OidcStartResponseWire = response
@@ -1159,8 +1199,9 @@ impl AxiamClient {
             code: &params.code,
         };
 
+        let sign_in = self.sign_in()?;
         let response = self
-            .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body)
+            .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body, Some(&sign_in))
             .await?;
 
         let wire: SsoLoginSuccessResponseWire = response
@@ -1170,12 +1211,11 @@ impl AxiamClient {
 
         // Addendum judgment call 16 / §4 + §3: mark the session authenticated
         // by running the *same* post-login sync login()/verify_mfa() run —
-        // seed the token manager from the jar, resolve tenant_id/org_id from
-        // the verified access token, and cache the CSRF token. Without this a
-        // caller holds a live server-side session the client knows nothing
-        // about, and a subsequent refresh() fails with "no access token to
-        // refresh".
-        crate::rest::auth::absorb_session_cookies(self).await?;
+        // seed the token manager from the sign-in's cookies, resolve
+        // tenant_id/org_id from the verified access token, and cache the CSRF
+        // token. Without this a caller holds a live server-side session the
+        // client knows nothing about.
+        crate::rest::auth::absorb_session_cookies(self, sign_in, None).await?;
 
         Ok(SsoCompleteResult {
             user_id: wire.user_id,

@@ -28,7 +28,7 @@ use axiam_sdk::middleware::{
     AxiamUser, RequireAccess, protected_resource_metadata, serve_protected_resource_metadata,
 };
 use axiam_sdk::rest::authz::reason_code;
-use axiam_sdk::token::JwksVerifier;
+use axiam_sdk::token::{GuardVerifier, JwksVerifier};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
 use serde_json::json;
@@ -121,7 +121,7 @@ async fn mount_jwks(server: &MockServer) {
 /// The §28-configured verifier: `resource_metadata_url` set, and
 /// `expected_audience` set to the document's `resource` — §28.5 rule 2 makes
 /// the second mandatory once the first is present.
-fn mcp_verifier(server: &MockServer) -> JwksVerifier {
+fn mcp_verifier(server: &MockServer) -> GuardVerifier {
     let url = url::Url::parse(&server.uri()).expect("valid base url");
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
@@ -129,15 +129,19 @@ fn mcp_verifier(server: &MockServer) -> JwksVerifier {
         .expect_audience(EXPECTED_AUDIENCE)
         .with_resource_metadata_url(METADATA_URL)
         .expect("valid §28 configuration")
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
 /// The same verifier with §28 off — the regression's baseline.
-fn plain_verifier(server: &MockServer) -> JwksVerifier {
+fn plain_verifier(server: &MockServer) -> GuardVerifier {
     let url = url::Url::parse(&server.uri()).expect("valid base url");
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
         .expect_tenant_id(test_tenant())
         .expect_audience(EXPECTED_AUDIENCE)
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
 fn www_authenticate(err: &impl ResponseError) -> Option<String> {
@@ -161,9 +165,9 @@ fn insufficient_scope_vector(scope: &str) -> String {
 
 async fn extract(
     req: &HttpRequest,
-) -> Result<AxiamUser, axiam_sdk::middleware::actix::AxiamExtractorError> {
+) -> Result<AxiamUser, Box<axiam_sdk::middleware::actix::AxiamExtractorError>> {
     let mut payload = Payload::None;
-    AxiamUser::from_request(req, &mut payload).await
+    Ok(AxiamUser::from_request(req, &mut payload).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +186,7 @@ async fn a_request_with_no_authorization_header_answers_vector_1_body_unchanged(
     let err = extract(&req).await.expect_err("no credential");
 
     assert_eq!(err.error_response().status(), 401);
-    let challenge = www_authenticate(&err).expect("challenge present");
+    let challenge = www_authenticate(&*err).expect("challenge present");
     assert_eq!(challenge, no_credential_vector());
     // No `error` parameter: RFC 6750 §3 says a resource server SHOULD NOT
     // name an error code when the request carried no authentication
@@ -212,7 +216,7 @@ async fn a_request_with_an_expired_token_answers_vector_2_and_says_nothing_else_
     let err = extract(&req).await.expect_err("expired token");
 
     assert_eq!(err.error_response().status(), 401);
-    let challenge = www_authenticate(&err).expect("challenge present");
+    let challenge = www_authenticate(&*err).expect("challenge present");
     assert_eq!(challenge, invalid_token_vector());
     // §28.4 and §28.8: no `error_description`, and nothing derived from the
     // token — every distinction a 401 draws for an unauthenticated stranger
@@ -325,13 +329,15 @@ fn checker_client(server: &MockServer) -> AxiamClient {
 /// A verifier configured for §28, but pointed at a base URL nothing ever
 /// resolves — `RequireAccess::check` never calls `verifier.verify(...)`, so
 /// this exists only to carry the precomputed §28.4 challenge values.
-fn mcp_only_verifier() -> JwksVerifier {
+fn mcp_only_verifier() -> GuardVerifier {
     let url = url::Url::parse("https://unused.example.invalid").unwrap();
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
         .expect_audience(EXPECTED_AUDIENCE)
         .with_resource_metadata_url(METADATA_URL)
         .expect("valid §28 configuration")
+        .into_guard()
+        .expect("the verifier states its audience")
 }
 
 async fn mount_check(server: &MockServer, decision: serde_json::Value) {
@@ -357,6 +363,7 @@ async fn a_no_grant_denial_on_a_scoped_route_answers_vector_3_body_unchanged() {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
 
     let err = RequireAccess::new("mcp:invoke")
@@ -398,6 +405,7 @@ async fn names_the_scope_the_route_asked_for_verbatim() {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
 
     // §28.5 rule 6: never synthesised, never derived from `action`/`resource`.
@@ -421,6 +429,7 @@ async fn carries_no_challenge_on_denied_by_rule_an_absent_reason_code_or_no_scop
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
     let verifier = mcp_only_verifier();
 
@@ -497,6 +506,7 @@ async fn touches_no_other_response_an_allow_gains_nothing() {
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
 
     // A challenge on a success is a client asking the authorization server
@@ -527,7 +537,7 @@ async fn refuses_a_token_minted_for_another_resource_server() {
     let err = extract(&req).await.expect_err("wrong audience");
 
     assert_eq!(err.error_response().status(), 401);
-    assert_eq!(www_authenticate(&err).unwrap(), invalid_token_vector());
+    assert_eq!(www_authenticate(&*err).unwrap(), invalid_token_vector());
 }
 
 #[tokio::test]
@@ -547,7 +557,7 @@ async fn refuses_a_general_purpose_axiam_user_token_identically() {
     let err = extract(&req).await.expect_err("wrong audience");
 
     assert_eq!(err.error_response().status(), 401);
-    assert_eq!(www_authenticate(&err).unwrap(), invalid_token_vector());
+    assert_eq!(www_authenticate(&*err).unwrap(), invalid_token_vector());
 }
 
 #[tokio::test]
@@ -609,7 +619,7 @@ async fn emits_no_www_authenticate_on_any_response_when_resource_metadata_url_is
     // a bare `Bearer` challenge unconditionally would pass every other test
     // in this file.
     assert_eq!(unauthenticated.error_response().status(), 401);
-    assert!(www_authenticate(&unauthenticated).is_none());
+    assert!(www_authenticate(&*unauthenticated).is_none());
     let body_bytes = actix_web::body::to_bytes(unauthenticated.error_response().into_body())
         .await
         .unwrap();
@@ -638,6 +648,7 @@ async fn emits_no_www_authenticate_on_any_response_when_resource_metadata_url_is
         tenant_id: Uuid::new_v4(),
         roles: None,
         scopes: vec![],
+        permissions: None,
     };
     // No `.with_resource_metadata_url(...)` call at all: §28 stays off.
     let denied = RequireAccess::new("mcp:invoke")

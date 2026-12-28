@@ -208,7 +208,7 @@ impl AuditEventMessage {
         self.hmac_signature = None;
         let bytes = serde_json::to_vec(&*self)
             .map_err(|e| AxiamError::network(format!("audit event serialization failed: {e}")))?;
-        self.hmac_signature = Some(crate::amqp::hmac::sign_payload(signing_key, &bytes));
+        self.hmac_signature = Some(crate::amqp::hmac::sign_payload(signing_key, &bytes)?);
         Ok(())
     }
 }

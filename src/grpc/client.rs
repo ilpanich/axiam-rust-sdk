@@ -39,7 +39,9 @@ use crate::grpc::r#gen::{
 };
 use crate::grpc::interceptor::AuthInterceptor;
 use crate::token::TokenManager;
+use crate::token::manager::overtaken;
 use crate::token::refresh_guard::RefreshedTokens;
+use crate::token::refresh_guard::within_deadline;
 
 /// A single access check request (CONTRACT.md §1) — the gRPC-transport
 /// equivalent of `crate::rest::authz::AccessCheckRequest`, matching the
@@ -156,6 +158,16 @@ impl From<&CheckAccessRequest> for WireCheckAccessRequest {
     }
 }
 
+/// Who refreshes a gRPC client's session.
+#[derive(Clone)]
+pub(crate) enum Refresher {
+    /// The application's closure, under the gRPC side's own single-flight call.
+    Supplied(RefreshFn),
+    /// The `AxiamClient` the gRPC client was built from.
+    #[cfg(feature = "rest")]
+    Shared(Box<crate::client::AxiamClient>),
+}
+
 type InnerClient = AuthorizationServiceClient<InterceptedService<Channel, AuthInterceptor>>;
 
 /// Caller-supplied closure performing the actual `POST /api/v1/auth/refresh`
@@ -177,7 +189,7 @@ pub struct AuthzGrpcClient {
     inner: InnerClient,
     token_manager: Arc<TokenManager>,
     tenant_id: Uuid,
-    refresh_fn: RefreshFn,
+    refresher: Refresher,
 }
 
 impl AuthzGrpcClient {
@@ -185,18 +197,51 @@ impl AuthzGrpcClient {
     /// [`crate::grpc::channel::build_channel`]) with the auth/tenant
     /// interceptor.
     ///
-    /// `token_manager` MUST be the same instance any REST transport (if
-    /// present) uses, so a token obtained via `login()` is visible to gRPC
-    /// calls and vice versa. `refresh_fn` performs the actual
-    /// `POST /api/v1/auth/refresh` HTTP call driven by the shared
-    /// single-flight guard on `UNAUTHENTICATED` (§9) — supply a closure that
-    /// reuses an existing `rest`-enabled `AxiamClient::refresh` code path,
-    /// or a caller-provided minimal HTTP client in a `grpc`-only build.
+    /// This is for an application that holds the tokens itself, as a
+    /// `grpc`-only build does: it stores them in `token_manager`, and
+    /// `refresh_fn` performs the `POST /api/v1/auth/refresh` call driven on
+    /// `UNAUTHENTICATED` (§9).
+    ///
+    /// This client's token manager is **not** the one of any `AxiamClient`:
+    /// `AxiamClient::logout` does not clear it, so call
+    /// [`TokenManager::clear`], and never give both the same refresh token,
+    /// which is single use. To share the session of an `AxiamClient`, use
+    /// `from_client` (with the `rest` feature) instead.
     pub fn new(
         channel: Channel,
         token_manager: Arc<TokenManager>,
         tenant_id: Uuid,
         refresh_fn: RefreshFn,
+    ) -> Self {
+        Self::build(
+            channel,
+            token_manager,
+            tenant_id,
+            Refresher::Supplied(refresh_fn),
+        )
+    }
+
+    /// A gRPC client on the session of `client`: its token is sent, an
+    /// `UNAUTHENTICATED` answer is refreshed by `client`'s own single-flight
+    /// refresh (one call for REST and gRPC together, §9), and `client`'s
+    /// sign-in, `logout` and `close` apply here too. `tenant_id` is sent as
+    /// `x-tenant-id` and must be the token's tenant.
+    #[cfg(feature = "rest")]
+    pub fn from_client(
+        channel: Channel,
+        client: &crate::client::AxiamClient,
+        tenant_id: Uuid,
+    ) -> Self {
+        let token_manager = Arc::new(client.token_manager().handle());
+        let refresher = Refresher::Shared(Box::new(client.clone()));
+        Self::build(channel, token_manager, tenant_id, refresher)
+    }
+
+    fn build(
+        channel: Channel,
+        token_manager: Arc<TokenManager>,
+        tenant_id: Uuid,
+        refresher: Refresher,
     ) -> Self {
         let interceptor = AuthInterceptor::new(Arc::clone(&token_manager), tenant_id);
         let inner = AuthorizationServiceClient::with_interceptor(channel, interceptor);
@@ -204,7 +249,7 @@ impl AuthzGrpcClient {
             inner,
             token_manager,
             tenant_id,
-            refresh_fn,
+            refresher,
         }
     }
 
@@ -223,10 +268,11 @@ impl AuthzGrpcClient {
     ) -> Result<AccessDecision, AxiamError> {
         let wire_request = WireCheckAccessRequest::from(&request);
 
+        let sent = sent(&self.token_manager);
         match self.try_check_access(wire_request.clone()).await {
             Ok(resp) => Ok(resp.into()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(status, || self.try_check_access(wire_request.clone()))
+                .refresh_and_retry(sent, status, || self.try_check_access(wire_request.clone()))
                 .await
                 .map(Into::into),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -247,10 +293,11 @@ impl AuthzGrpcClient {
             requests: wire_requests,
         };
 
+        let sent = sent(&self.token_manager);
         match self.try_batch_check(wire_request.clone()).await {
             Ok(results) => Ok(results.into_iter().map(Into::into).collect()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(status, || self.try_batch_check(wire_request.clone()))
+                .refresh_and_retry(sent, status, || self.try_batch_check(wire_request.clone()))
                 .await
                 .map(|results| results.into_iter().map(Into::into).collect()),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -283,6 +330,7 @@ impl AuthzGrpcClient {
     /// exactly once; see [`refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
+        sent: Sent,
         original: tonic::Status,
         attempt: F,
     ) -> Result<T, AxiamError>
@@ -290,17 +338,42 @@ impl AuthzGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        refresh_and_retry(&self.token_manager, &self.refresh_fn, original, attempt).await
+        refresh_and_retry(
+            &self.token_manager,
+            &self.refresher,
+            sent,
+            original,
+            attempt,
+        )
+        .await
     }
+}
+
+/// What a request was sent with: the session's number and its access token.
+pub(crate) type Sent = (u64, String);
+
+/// Read [`Sent`] for a request about to be made.
+pub(crate) fn sent(token_manager: &TokenManager) -> Sent {
+    let epoch = token_manager.epoch();
+    let observed = token_manager
+        .cached_access_token()
+        .map(|t| t.expose().clone())
+        .unwrap_or_default();
+    (epoch, observed)
 }
 
 /// Drive the shared single-flight refresh (§9) then retry `attempt` exactly
 /// once. The interceptor itself never performs this — it is synchronous and
 /// must not touch the async refresh mutex (Pitfall 3). Shared by
 /// `AuthzGrpcClient` and [`crate::grpc::userinfo`].
+///
+/// [`Sent`] is read **before** the first attempt: a session replaced or ended
+/// since then fails the call rather than replaying it under the new one (§9
+/// rule 8), and a token refreshed since then is not refreshed again.
 pub(crate) async fn refresh_and_retry<T, F, Fut>(
     token_manager: &TokenManager,
-    refresh_fn: &RefreshFn,
+    refresher: &Refresher,
+    (epoch, observed): Sent,
     original: tonic::Status,
     attempt: F,
 ) -> Result<T, AxiamError>
@@ -313,20 +386,42 @@ where
     // With nothing to spend, surface the server's own UNAUTHENTICATED
     // message rather than entering the guard, which would return its
     // own generic "no refresh token available" text instead.
-    if !token_manager.has_refresh_token().await {
+    if token_manager.epoch() != epoch {
+        return Err(overtaken());
+    }
+    if !token_manager.has_refresh_token() {
         return Err(status_to_axiam_error(original));
     }
 
-    let observed = token_manager
-        .cached_access_token()
-        .map(|t| t.expose().clone())
-        .unwrap_or_default();
+    match refresher {
+        Refresher::Supplied(refresh_fn) => {
+            let refresh_fn = Arc::clone(refresh_fn);
+            let call = token_manager.enter(epoch);
+            let mut changes = token_manager.changes();
+            let refresh = crate::detached::run_detached(call.run(observed, move |refresh_token| {
+                within_deadline(refresh_fn(refresh_token))
+            }));
+            // A caller whose session changed is told at once; the call runs on.
+            tokio::select! {
+                biased;
+                () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+                    return Err(overtaken());
+                }
+                outcome = refresh => outcome?,
+            };
+        }
+        // Detached, and abandoned on a session change, by the client itself.
+        #[cfg(feature = "rest")]
+        Refresher::Shared(client) => {
+            client
+                .refresh_in(epoch, Some(crate::Sensitive::new(observed)))
+                .await?;
+        }
+    }
 
-    let refresh_fn = Arc::clone(refresh_fn);
-    token_manager
-        .refresh_if_needed(&observed, move |refresh_token| refresh_fn(refresh_token))
-        .await?;
-
+    if token_manager.epoch() != epoch {
+        return Err(overtaken());
+    }
     attempt().await.map_err(status_to_axiam_error)
 }
 

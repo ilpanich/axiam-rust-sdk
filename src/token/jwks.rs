@@ -88,6 +88,121 @@ const FORCED_REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(any(feature = "rest", feature = "actix"))]
 pub const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+/// One entry of an RPT's `permissions` claim.
+///
+/// **A record of a decision already made, not a live authorization answer**
+/// (CONTRACT.md §20.2 rule 7). These are the pairs the engine allowed when the RPT was
+/// minted; a grant revoked afterwards does not empty a live RPT. Do not cache
+/// them beyond the token's own expiry — which is why that expiry is short.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RptPermission {
+    /// The resource the engine allowed, read only in the 8-4-4-4-12 form.
+    #[serde(deserialize_with = "hyphenated_uuid")]
+    pub resource_id: uuid::Uuid,
+    /// The scopes it allowed on that resource.
+    pub resource_scopes: Vec<String>,
+    /// Absolute expiry, seconds since the epoch.
+    #[serde(deserialize_with = "expiry")]
+    pub exp: i64,
+}
+
+/// A UUID written as 8-4-4-4-12, the one form every AXIAM SDK admits; braces,
+/// `urn:uuid:` and the form without hyphens are refused.
+fn hyphenated_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
+    let text = String::deserialize(d)?;
+    uuid::Uuid::try_parse(&text)
+        .ok()
+        .filter(|_| text.len() == 36)
+        .ok_or_else(|| serde::de::Error::custom("not a UUID"))
+}
+
+/// The latest time claim read: the last second of the year 9999.
+const MAX_TIME_CLAIM: i64 = 253_402_300_799;
+
+/// The seconds of a time claim: a finite number in `0..=MAX_TIME_CLAIM`,
+/// fractions included (RFC 7519 §2), `None` for anything else.
+pub(crate) fn time_claim(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|seconds| (0.0..=MAX_TIME_CLAIM as f64).contains(seconds))
+}
+
+/// The first of `exp`, `nbf` and `iat` that `payload` holds without it being a
+/// time claim. Checked on the raw payload, before any other time check, so that
+/// no later comparison overflows and no mistyped member is silently skipped.
+#[cfg(any(feature = "rest", feature = "actix"))]
+pub(crate) fn bad_time_claim(payload: &serde_json::Value) -> Option<&'static str> {
+    ["exp", "nbf", "iat"].into_iter().find(|name| {
+        payload
+            .get(name)
+            .is_some_and(|value| time_claim(value).is_none())
+    })
+}
+
+/// Deserialize a [`time_claim`] into whole seconds, `round`ed so that the token
+/// never lives longer.
+fn whole_seconds<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    round: fn(f64) -> f64,
+) -> Result<Option<i64>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    time_claim(&value)
+        .map(|seconds| Some(round(seconds) as i64))
+        .ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// An optional `exp`, rounded down; `null` reads as absent.
+pub(crate) fn optional_expiry<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<i64>, D::Error> {
+    whole_seconds(d, f64::floor)
+}
+
+/// An optional `nbf` or `iat`, rounded up; `null` reads as absent.
+pub(crate) fn optional_start<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<i64>, D::Error> {
+    whole_seconds(d, f64::ceil)
+}
+
+/// A required `exp`.
+pub(crate) fn expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    optional_expiry(d)?.ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// A required `iat`.
+#[cfg(feature = "rest")]
+pub(crate) fn start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    optional_start(d)?.ok_or_else(|| serde::de::Error::custom("not a time claim"))
+}
+
+/// Read a `permissions` member strictly: an array of objects, each a
+/// [`RptPermission`] (CONTRACT.md §10.1 rule 14).
+fn parse_permissions(value: &serde_json::Value) -> Option<Vec<RptPermission>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            entry
+                .is_object()
+                .then(|| RptPermission::deserialize(entry).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// A present `permissions` member marks an RPT whatever it holds, so an
+/// unreadable one reads as an empty list (it grants nothing), never as absent.
+fn present_permissions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<RptPermission>>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(Some(parse_permissions(&value).unwrap_or_default()))
+}
+
 /// The SDK's own plain claims struct, matching the field names AXIAM issues
 /// in its access tokens (`crates/axiam-auth/src/token.rs::AccessTokenClaims`)
 /// — mirrored, not imported.
@@ -103,9 +218,10 @@ pub struct Claims {
     /// Issuer.
     pub iss: String,
     /// Issued-at (Unix timestamp).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_start")]
     pub iat: Option<i64>,
     /// Expiration (Unix timestamp).
+    #[serde(deserialize_with = "expiry")]
     pub exp: i64,
     /// Unique token ID / session id.
     #[serde(default)]
@@ -160,6 +276,18 @@ pub struct Claims {
     /// transport gives you.
     #[serde(default)]
     pub cnf: Option<CnfClaim>,
+    /// The `permissions` claim: present, possibly empty, exactly when the token
+    /// is a UMA permission token (an RPT, CONTRACT.md §10.1 rule 14).
+    ///
+    /// The guard entry points refuse an RPT unless
+    /// [`JwksVerifier::accept_permission_tokens`] was called, and then drop the
+    /// entries whose own `exp` has passed.
+    #[serde(
+        default,
+        deserialize_with = "present_permissions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permissions: Option<Vec<RptPermission>>,
 }
 
 /// Read the `roles` claim without letting a malformed one fail the token:
@@ -305,6 +433,7 @@ impl Claims {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         };
 
         let Some(expected) = cnf.certificate_thumbprint() else {
@@ -418,6 +547,7 @@ impl CnfClaim {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         };
 
         if cnf.names_nothing_checkable() {
@@ -544,6 +674,23 @@ fn advertised_ttl(headers: &reqwest::header::HeaderMap) -> Duration {
         })
 }
 
+/// A [`JwksVerifier`] that may guard routes: it states which audience it
+/// admits. Built by [`JwksVerifier::into_guard`]; register it as
+/// `web::Data<GuardVerifier>` for the
+/// [`AxiamUser`](crate::middleware::AxiamUser) extractor. It dereferences to the
+/// verifier it wraps.
+#[cfg(any(feature = "rest", feature = "actix"))]
+pub struct GuardVerifier(JwksVerifier);
+
+#[cfg(any(feature = "rest", feature = "actix"))]
+impl std::ops::Deref for GuardVerifier {
+    type Target = JwksVerifier;
+
+    fn deref(&self) -> &JwksVerifier {
+        &self.0
+    }
+}
+
 /// Fetches, caches, and verifies AXIAM access tokens locally against the
 /// organization-wide EdDSA JWKS.
 ///
@@ -594,6 +741,10 @@ pub struct JwksVerifier {
     expected_issuer: Option<String>,
     /// §10.1 rule 6: expected `aud`. `None` means the check is not performed.
     expected_audience: Option<String>,
+    /// The several-audiences form of [`Self::expected_audience`].
+    expected_audiences: Option<Vec<String>>,
+    accept_any_tenant_audience: bool,
+    accept_permission_tokens: bool,
     /// §10.4 (contract 1.44): the optional revocation feed.
     ///
     /// `None` — the default — means the guard behaves exactly as it did before
@@ -634,6 +785,9 @@ impl JwksVerifier {
             expected_tenant_id: None,
             expected_issuer: None,
             expected_audience: None,
+            expected_audiences: None,
+            accept_any_tenant_audience: false,
+            accept_permission_tokens: false,
             revocation_feed: None,
             #[cfg(feature = "actix")]
             resource_metadata_url: None,
@@ -677,22 +831,164 @@ impl JwksVerifier {
         self
     }
 
-    /// Configure the expected `aud` claim (CONTRACT.md §10.1 rule 6).
+    /// Configure the expected `aud` claim (CONTRACT.md §10.1 rule 6): a token
+    /// passes when its `aud` contains this value. A resource server guarding
+    /// user-facing routes names `"axiam:user"`, a machine-to-machine one
+    /// `"axiam:m2m"`. [`Self::expect_audiences`] takes several.
     ///
-    /// Optional and unset by default. A resource server guarding user-facing
-    /// routes SHOULD set `"axiam:user"`; a machine-to-machine one
-    /// `"axiam:m2m"`. When set, a token whose `aud` does not match is
-    /// rejected by [`Self::verify`].
+    /// A guard needs either an expected audience or
+    /// [`Self::accept_any_tenant_audience`]; there is no default. A blank value
+    /// counts as not configured.
     #[must_use]
     pub fn expect_audience(mut self, audience: impl Into<String>) -> Self {
         self.expected_audience = Some(audience.into());
         self
     }
 
-    /// The expected `aud` claim configured via [`Self::expect_audience`], if
-    /// any.
+    /// Expect one of several audiences: a token passes when its `aud` contains
+    /// at least one of them. An empty list, or one with a blank member, counts
+    /// as not configured. Giving [`Self::expect_audience`] too is allowed only
+    /// when both name the same set.
+    #[must_use]
+    pub fn expect_audiences<I>(mut self, audiences: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.expected_audiences = Some(audiences.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Accept a token for **any audience of this tenant**: the guard then admits
+    /// every access token the tenant issues, one minted for another resource
+    /// server or for a machine included. Every other rule still applies. Cannot
+    /// be combined with an expected audience.
+    #[must_use]
+    pub fn accept_any_tenant_audience(mut self) -> Self {
+        self.accept_any_tenant_audience = true;
+        self
+    }
+
+    /// Accept UMA permission tokens (RPTs), for a service that is itself a UMA
+    /// resource server (CONTRACT.md §10.1 rule 14). Off by default.
+    ///
+    /// Reaching a handler then proves only that the token is genuine: look at
+    /// [`Claims::permissions`] (or
+    /// [`AxiamUser::permissions`](crate::middleware::AxiamUser::permissions)) or
+    /// use `require_access`. An RPT carries `aud: axiam:user`, so this is
+    /// normally paired with `expect_audience("axiam:user")`.
+    #[must_use]
+    pub fn accept_permission_tokens(mut self) -> Self {
+        self.accept_permission_tokens = true;
+        self
+    }
+
+    /// The single expected audience, when exactly one is configured.
     pub fn expected_audience(&self) -> Option<&str> {
-        self.expected_audience.as_deref()
+        match self.expected_audiences()[..] {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The expected audiences, empty when none is configured.
+    pub fn expected_audiences(&self) -> Vec<&str> {
+        let mut audiences: Vec<&str> = match &self.expected_audiences {
+            Some(list) if list.iter().all(|a| !a.trim().is_empty()) => {
+                list.iter().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        if audiences.is_empty() {
+            audiences.extend(
+                self.expected_audience
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty()),
+            );
+        }
+        audiences.sort_unstable();
+        audiences.dedup();
+        audiences
+    }
+
+    /// CONTRACT.md §10.1 "Rule 6 at start-up": a guard states its audience, or
+    /// says it takes any.
+    fn check_audience_config(&self, operation: &'static str) -> Result<(), AxiamError> {
+        let refuse = |detail: &str| {
+            Err(crate::management::error::local_refusal(
+                operation,
+                "expected_audience",
+                format!("configuration error: {detail}"),
+            ))
+        };
+        let audiences = self.expected_audiences();
+        if let (Some(one), Some(_)) = (self.expected_audience.as_deref(), &self.expected_audiences)
+            && !one.trim().is_empty()
+            && audiences != [one]
+        {
+            return refuse("expect_audience and expect_audiences name different sets");
+        }
+        match (audiences.is_empty(), self.accept_any_tenant_audience) {
+            (true, false) => refuse(
+                "no expected audience; call expect_audience(\"axiam:user\") (a resource server \
+                 that serves people) or expect_audience(\"axiam:m2m\") (one that serves \
+                 machines), or accept_any_tenant_audience() to admit any audience of the tenant",
+            ),
+            (false, true) => refuse(
+                "an expected audience and accept_any_tenant_audience() contradict each other",
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Finish configuring a verifier that guards routes, refusing one that
+    /// states no audience (CONTRACT.md §10.1 "Rule 6 at start-up").
+    ///
+    /// The [`AxiamUser`](crate::middleware::AxiamUser) extractor reads only the
+    /// [`GuardVerifier`] this returns:
+    ///
+    /// ```no_run
+    /// # use axiam_sdk::token::JwksVerifier;
+    /// # fn demo(http: reqwest::Client, base: url::Url, tenant: uuid::Uuid)
+    /// #     -> Result<(), axiam_sdk::AxiamError> {
+    /// let guard = JwksVerifier::new(http, &base)?
+    ///     .expect_tenant_id(tenant)
+    ///     .expect_audience("axiam:user")
+    ///     .into_guard()?;
+    /// # let _ = guard;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The §2 `ValidationError` (an [`AxiamError::Network`] carrying it as its
+    /// source) when neither an expected audience nor
+    /// [`Self::accept_any_tenant_audience`] is configured, when both are, or
+    /// when the opt-out or more than one distinct audience meets
+    /// [`Self::with_resource_metadata_url`].
+    pub fn into_guard(self) -> Result<GuardVerifier, AxiamError> {
+        self.check_audience_config("into_guard")?;
+        #[cfg(feature = "actix")]
+        if self.accept_any_tenant_audience && self.resource_metadata_url.is_some() {
+            return Err(crate::management::error::local_refusal(
+                "into_guard",
+                "resource_metadata_url",
+                "configuration error: it requires expect_audience, not accept_any_tenant_audience",
+            ));
+        }
+        // §28.5 rule 3: the announced resource is the only audience. Checked
+        // here as well, since the audiences can change after the URL is set.
+        #[cfg(feature = "actix")]
+        if self.resource_metadata_url.is_some() && self.expected_audiences().len() != 1 {
+            return Err(crate::management::error::local_refusal(
+                "into_guard",
+                "expected_audience",
+                "configuration error: with resource_metadata_url, expect exactly one audience, \
+                 the resource the metadata document announces",
+            ));
+        }
+        Ok(GuardVerifier(self))
     }
 
     /// Turn on the CONTRACT.md §28 MCP resource-server challenge: every
@@ -736,7 +1032,7 @@ impl JwksVerifier {
         url: impl Into<String>,
     ) -> Result<Self, AxiamError> {
         let url = url.into();
-        if self.expected_audience.is_none() {
+        if self.expected_audiences().is_empty() || self.accept_any_tenant_audience {
             return Err(crate::middleware::mcp::refuse(
                 "with_resource_metadata_url",
                 "resource_metadata_url",
@@ -786,6 +1082,9 @@ impl JwksVerifier {
             expected_tenant_id: None,
             expected_issuer: None,
             expected_audience: None,
+            expected_audiences: None,
+            accept_any_tenant_audience: false,
+            accept_permission_tokens: false,
             revocation_feed: None,
             #[cfg(feature = "actix")]
             resource_metadata_url: None,
@@ -900,6 +1199,15 @@ impl JwksVerifier {
         validation.validate_aud = false;
         validation.leeway = 0;
 
+        if let Ok(unverified) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+            && let Some(name) = bad_time_claim(&unverified.claims)
+        {
+            return Err(AxiamError::id_token_invalid(
+                IdTokenFailureReason::TokenExpired,
+                format!("{name} claim is not a time (a number from 0 to the year 9999)"),
+            ));
+        }
+
         let data = decode::<T>(token, &decoding_key, &validation).map_err(|e| {
             use jsonwebtoken::errors::ErrorKind;
             match e.kind() {
@@ -1013,10 +1321,35 @@ impl JwksVerifier {
     /// which every public entry point then applies with the evidence it has.
     /// Private on purpose: no caller may stop here.
     async fn verify_rules_one_to_eight(&self, token: &str) -> Result<Claims, AxiamError> {
-        let claims = self.verify_claims(token, AccessTokenRules::Strict).await?;
+        // Every guard entry point passes here; refuse the call, before the
+        // token is read, when the verifier states no audience.
+        self.check_audience_config("verify")?;
+        let (mut claims, payload) = self.verify_claims(token, AccessTokenRules::Strict).await?;
         self.assert_tenant(&claims)?;
         self.assert_not_revoked(&claims).await?;
+        if let Some(permissions) = payload.get("permissions") {
+            claims.permissions = Some(self.admit_permissions(permissions)?);
+        }
         Ok(claims)
+    }
+
+    /// CONTRACT.md §10.1 rule 14: the unexpired entries of an RPT's claim, when
+    /// this verifier accepts permission tokens and the claim is well-formed.
+    fn admit_permissions(
+        &self,
+        claim: &serde_json::Value,
+    ) -> Result<Vec<RptPermission>, AxiamError> {
+        if !self.accept_permission_tokens {
+            return Err(auth_err(
+                "token is a UMA permission token; refusing it (CONTRACT.md §10.1 rule 14, \
+                 see JwksVerifier::accept_permission_tokens)",
+            ));
+        }
+        let mut permissions = parse_permissions(claim)
+            .ok_or_else(|| auth_err("permission token carries a malformed permissions claim"))?;
+        let now = unix_now();
+        permissions.retain(|p| p.exp.saturating_add(CLOCK_SKEW_LEEWAY_SECS as i64) > now);
+        Ok(permissions)
     }
 
     /// Attach a §10.4 revocation feed (contract 1.44).
@@ -1057,6 +1390,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
         Ok(())
@@ -1131,7 +1465,8 @@ impl JwksVerifier {
         validation.validate_aud = false;
         validation.leeway = 0;
 
-        decode_claims(token, &decoding_key, &validation, false)
+        let (claims, _) = decode_claims(token, &decoding_key, &validation, false)?;
+        Ok(claims)
     }
 
     /// The client's own freshly-issued session token, decoded to learn the
@@ -1150,7 +1485,8 @@ impl JwksVerifier {
     /// the shared [`CLOCK_SKEW_LEEWAY_SECS`] — is applied exactly as in
     /// [`Self::verify`].
     pub(crate) async fn verify_session_token(&self, token: &str) -> Result<Claims, AxiamError> {
-        self.verify_claims(token, AccessTokenRules::Lenient).await
+        let (claims, _) = self.verify_claims(token, AccessTokenRules::Lenient).await?;
+        Ok(claims)
     }
 
     /// Everything in §10.1 except rule 4 (the tenant assertion), shared by
@@ -1159,7 +1495,7 @@ impl JwksVerifier {
         &self,
         token: &str,
         rules: AccessTokenRules,
-    ) -> Result<Claims, AxiamError> {
+    ) -> Result<(Claims, serde_json::Value), AxiamError> {
         let decoding_key = self.decoding_key_for(token, rules).await?;
 
         let mut validation = Validation::new(Algorithm::EdDSA);
@@ -1203,16 +1539,14 @@ impl JwksVerifier {
             }
             None => validation.iss = None,
         }
-        match self.expected_audience.as_deref() {
-            Some(aud) => {
-                validation.validate_aud = true;
-                validation.set_audience(&[aud]);
-                validation.required_spec_claims.insert("aud".to_string());
-            }
-            None => {
-                validation.validate_aud = false;
-                validation.aud = None;
-            }
+        let audiences = self.expected_audiences();
+        if audiences.is_empty() {
+            validation.validate_aud = false;
+            validation.aud = None;
+        } else {
+            validation.validate_aud = true;
+            validation.set_audience(&audiences);
+            validation.required_spec_claims.insert("aud".to_string());
         }
 
         decode_claims(
@@ -1236,6 +1570,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
 
         // Rule 1: rejected WITHOUT consulting a key — `alg: none` and every
@@ -1247,6 +1582,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
 
@@ -1292,6 +1628,7 @@ impl JwksVerifier {
                     reason: None,
                     set_reason: None,
                     retry_after: None,
+                    refusal: None,
                 })?
             }
         };
@@ -1302,6 +1639,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })
     }
 
@@ -1321,6 +1659,7 @@ impl JwksVerifier {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         })?;
 
         let actual =
@@ -1330,6 +1669,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             })?;
 
         if actual != expected {
@@ -1339,6 +1679,7 @@ impl JwksVerifier {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             });
         }
 
@@ -1639,13 +1980,16 @@ async fn fetch_once(
         ));
     }
     // Entries are parsed one by one: a well-formed JWK this SDK cannot use
-    // (e.g. RSA without `alg`) still counts as a key held by the document
-    // and is skipped, instead of refusing the whole set.
+    // (e.g. RSA) still counts as a key held by the document and is skipped,
+    // instead of refusing the whole set.
     let jwks = JwkSet {
         keys: document["keys"]
             .as_array()
             .into_iter()
             .flatten()
+            // Judged on the raw entry: the parsed `Jwk` reads `"alg": null`
+            // as absent.
+            .filter(|k| is_eddsa_key(k))
             .filter_map(|k| serde_json::from_value(k.clone()).ok())
             .collect(),
     };
@@ -1681,7 +2025,20 @@ fn decode_claims(
     decoding_key: &DecodingKey,
     validation: &Validation,
     reject_purpose: bool,
-) -> Result<Claims, AxiamError> {
+) -> Result<(Claims, serde_json::Value), AxiamError> {
+    // The rules on the payload itself read it directly, since `Claims` drops
+    // members it does not name. Only this decoding is "insecure": nothing is
+    // accepted on it until `decode` below has verified the signature over the
+    // same bytes.
+    let payload = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+        .map_err(|_| auth_err("token payload is not JSON"))?
+        .claims;
+    if let Some(name) = bad_time_claim(&payload) {
+        return Err(auth_err(&format!(
+            "token {name} claim is not a time (a number from 0 to the year 9999)"
+        )));
+    }
+
     let data = decode::<Claims>(token, decoding_key, validation).map_err(|e| {
         use jsonwebtoken::errors::ErrorKind;
         let message = match e.kind() {
@@ -1706,28 +2063,28 @@ fn decode_claims(
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     })?;
 
-    if reject_purpose {
-        // Rule 11 (contract 1.68): a `purpose` member refuses the token
-        // whatever its value, `null` included. Read from the verified payload
-        // itself (same token, same key, same validation), not from `Claims`,
-        // which ignores unknown members.
-        let raw = decode::<serde_json::Value>(token, decoding_key, validation)
-            .map_err(|_| auth_err("token payload could not be re-read"))?;
-        if raw
-            .claims
-            .as_object()
-            .is_some_and(|o| o.contains_key("purpose"))
-        {
-            return Err(auth_err(
-                "token carries a purpose claim; refusing a non-access token (CONTRACT.md §10.1 rule 11)",
-            ));
-        }
+    // Rule 13: a token stands for a subject.
+    if payload
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(auth_err("token has no subject (CONTRACT.md §10.1 rule 13)"));
     }
 
-    Ok(data.claims)
+    // Rule 11 (contract 1.68): a `purpose` member refuses the token whatever
+    // its value, `null` included.
+    if reject_purpose && payload.get("purpose").is_some() {
+        return Err(auth_err(
+            "token carries a purpose claim; refusing a non-access token (CONTRACT.md §10.1 rule 11)",
+        ));
+    }
+
+    Ok((data.claims, payload))
 }
 
 /// Which §10.1 rule set a token is verified under.
@@ -1740,6 +2097,28 @@ fn decode_claims(
 enum AccessTokenRules {
     Strict,
     Lenient,
+}
+
+/// CONTRACT.md §12.4 rule 1: a key is usable only when the SDK's compile-time
+/// algorithm list (EdDSA alone) holds its algorithm. That is its `alg` member,
+/// or, only when the member is absent, what `kty` `OKP` with `crv` `Ed25519`
+/// implies. An `alg` that is anything else, `null` and `""` included, or a
+/// `kty`/`crv` contradicting it, makes the entry unusable.
+#[cfg(any(feature = "rest", feature = "actix"))]
+fn is_eddsa_key(jwk: &serde_json::Value) -> bool {
+    let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
+    member("kty") == Some("OKP")
+        && member("crv") == Some("Ed25519")
+        && (jwk.get("alg").is_none() || member("alg") == Some("EdDSA"))
+}
+
+/// Seconds since the epoch.
+#[cfg(any(feature = "rest", feature = "actix"))]
+fn unix_now() -> i64 {
+    use crate::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// §10.1 rule 10: `at+jwt`, ASCII case-insensitive, with or without the
@@ -1762,6 +2141,7 @@ fn auth_err(message: &str) -> AxiamError {
         reason: None,
         set_reason: None,
         retry_after: None,
+        refusal: None,
     }
 }
 
@@ -1843,6 +2223,7 @@ mod tests {
             scope: None,
             roles: None,
             cnf: None,
+            permissions: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),

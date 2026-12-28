@@ -93,7 +93,10 @@ impl<'c> Network<'c> {
         site: Option<&str>,
         start: PageRequest,
     ) -> Result<Vec<models::NetworkSegmentResponse>, AxiamError> {
-        collect_pages(start, |p| self.list_segments(site, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_segments(site, p)).await
     }
 
     /// `POST /api/v1/network/segments`
@@ -205,7 +208,10 @@ impl<'c> Network<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::NetworkReplyProfile>, AxiamError> {
-        collect_pages(start, |p| self.list_profiles(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_profiles(p)).await
     }
 
     /// `POST /api/v1/network/profiles`

@@ -21,6 +21,8 @@
 use std::error::Error as StdError;
 use std::fmt;
 
+use crate::Sensitive;
+
 /// Why an [`AxiamError::Authz`] was raised (CONTRACT.md §27.4 rule 7).
 ///
 /// §2 permits "language-idiomatic sub-types" of its three error types, and in
@@ -50,6 +52,33 @@ pub enum AuthzKind {
     /// whose name is taken. Never retried (§27.4 rule 8): a 409 is the server
     /// telling the truth, not a transient fault.
     Conflict,
+}
+
+/// The members of a refused REST call's body that a caller may branch on or
+/// show (contract 1.75). Boxed inside the variant to keep the error small.
+#[derive(Debug, Clone, Default)]
+pub struct Refusal {
+    error_code: Option<String>,
+    pub(crate) reason_code: Option<String>,
+    server_message: Option<String>,
+    link_offer: Option<Sensitive<String>>,
+}
+
+impl Refusal {
+    fn parse(body: &str) -> Option<Box<Refusal>> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let member = |name: &str| value.get(name)?.as_str().map(str::to_string);
+        let refusal = Refusal {
+            error_code: member("error"),
+            reason_code: member("reason_code"),
+            server_message: member("message"),
+            link_offer: None,
+        };
+        (refusal.error_code.is_some()
+            || refusal.reason_code.is_some()
+            || refusal.server_message.is_some())
+        .then(|| Box::new(refusal))
+    }
 }
 
 /// The unified error type returned by all fallible operations in this SDK.
@@ -112,6 +141,10 @@ pub enum AxiamError {
         /// Added in the 1.2 line; additive because the variant is
         /// `#[non_exhaustive]`. See [`AxiamError::retry_after`].
         retry_after: Option<std::time::Duration>,
+        /// What else a refused REST call's body said (contract 1.75). Read it
+        /// with [`AxiamError::error_code`], [`AxiamError::reason_code`] and
+        /// [`AxiamError::server_message`].
+        refusal: Option<Box<Refusal>>,
     },
 
     /// Authorization failure: the caller is authenticated but lacks
@@ -140,6 +173,10 @@ pub enum AxiamError {
         /// `409` whose server predates the member. Read it with
         /// [`AxiamError::reason_code`]; branch on it, never on `message`.
         reason_code: Option<Box<str>>,
+        /// What else a refused REST call's body said (contract 1.75). Read it
+        /// with [`AxiamError::error_code`], [`AxiamError::server_message`] and
+        /// [`AxiamError::link_offer`].
+        refusal: Option<Box<Refusal>>,
     },
 
     /// Transport-level failure: connection refused, timeout, TLS error, DNS
@@ -163,6 +200,49 @@ pub enum AxiamError {
 }
 
 impl AxiamError {
+    /// The same failure for a second caller. An underlying transport error
+    /// cannot be copied; its text is already in the message.
+    pub(crate) fn replicate(&self) -> Self {
+        match self {
+            Self::Auth {
+                message,
+                oauth,
+                reason,
+                set_reason,
+                retry_after,
+                refusal,
+            } => Self::Auth {
+                message: message.clone(),
+                oauth: oauth.clone(),
+                reason: *reason,
+                set_reason: *set_reason,
+                retry_after: *retry_after,
+                refusal: refusal.clone(),
+            },
+            Self::Authz {
+                kind,
+                message,
+                action,
+                resource_id,
+                reason_code,
+                refusal,
+            } => Self::Authz {
+                kind: *kind,
+                message: message.clone(),
+                action: action.clone(),
+                resource_id: resource_id.clone(),
+                reason_code: reason_code.clone(),
+                refusal: refusal.clone(),
+            },
+            Self::Network { message, .. } => Self::Network {
+                message: message.clone(),
+                source: None,
+            },
+        }
+    }
+}
+
+impl AxiamError {
     /// Build an [`AxiamError::Auth`] carrying just a message — the public
     /// constructor to use instead of a struct-variant literal, so that adding
     /// a field to the variant stays additive (see the type-level docs).
@@ -175,6 +255,7 @@ impl AxiamError {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -205,6 +286,19 @@ impl AxiamError {
             action,
             resource_id,
             reason_code: None,
+            refusal: None,
+        }
+    }
+
+    /// The `NotFound` refusal of a `404`, keeping what its body said.
+    pub(crate) fn not_found(message: String, body: &str) -> AxiamError {
+        AxiamError::Authz {
+            kind: AuthzKind::NotFound,
+            message,
+            action: None,
+            resource_id: None,
+            reason_code: None,
+            refusal: Refusal::parse(body),
         }
     }
 
@@ -249,13 +343,14 @@ impl AxiamError {
     /// parsed as the server's structured error body
     /// (`{"error":"authorization_denied","message":"...","action":"...",
     /// "resource_id":"..."}`) to populate `action`/`resource_id` when the
-    /// server included them. `message` itself is left exactly as passed in
-    /// (raw body text) — only `action`/`resource_id` are pulled out of the
-    /// same body.
+    /// server included them. `message` itself is left as passed in (raw body
+    /// text), except that the `link_offer` of a `409`, a secret, is replaced
+    /// with `[SENSITIVE]` in it.
     pub fn from_http_status(status: u16, message: impl Into<String>) -> AxiamError {
         let message = message.into();
         match status {
             401 => AxiamError::Auth {
+                refusal: Refusal::parse(&message),
                 message,
                 oauth: None,
                 reason: None,
@@ -264,7 +359,18 @@ impl AxiamError {
             },
             403 | 409 => {
                 let (action, resource_id, reason_code) = parse_authz_body_fields(&message);
+                let mut refusal = Refusal::parse(&message);
+                // §38.3: the offer of a refused sign-in is a secret. It is kept
+                // for `link_offer()` and taken out of the message.
+                let mut message = message;
+                if status == 409
+                    && let Some((offer, redacted)) = take_link_offer(&message)
+                {
+                    refusal.get_or_insert_default().link_offer = Some(Sensitive::new(offer));
+                    message = redacted;
+                }
                 AxiamError::Authz {
+                    refusal,
                     // §2 maps 403 and 409 to the same type; §27.4 rule 7
                     // keeps that mapping and splits only the discriminant.
                     kind: if status == 409 {
@@ -314,6 +420,7 @@ impl AxiamError {
                 reason: None,
                 set_reason: None,
                 retry_after: None,
+                refusal: None,
             },
             // gRPC `PERMISSION_DENIED` carries no structured error body (no
             // JSON payload analogous to the REST 403's
@@ -325,6 +432,7 @@ impl AxiamError {
                 action: None,
                 resource_id: None,
                 reason_code: None,
+                refusal: None,
             },
             _ => AxiamError::Network {
                 message,
@@ -357,6 +465,36 @@ impl AxiamError {
         match self {
             AxiamError::Auth { oauth, .. } => oauth.as_ref().map(|o| o.error.as_str()),
             _ => None,
+        }
+    }
+
+    /// The `error` member of a refused REST call's body (contract 1.75), when
+    /// it had one: `step_up_required`, `step_up_unavailable`, `not_found` and
+    /// so on.
+    pub fn error_code(&self) -> Option<&str> {
+        self.refusal()?.error_code.as_deref()
+    }
+
+    /// The server's own `message` of a refused REST call (contract 1.75), for a
+    /// person to read. Never branch on it.
+    pub fn server_message(&self) -> Option<&str> {
+        self.refusal()?.server_message.as_deref()
+    }
+
+    /// The link offer of a `409` from a sign-in through a provider
+    /// (CONTRACT.md §38.3), for
+    /// `AxiamClient::get_provider_link_offer`. `None` everywhere else and from
+    /// an older server.
+    pub fn link_offer(&self) -> Option<&Sensitive<String>> {
+        self.refusal()?.link_offer.as_ref()
+    }
+
+    pub(crate) fn refusal(&self) -> Option<&Refusal> {
+        match self {
+            AxiamError::Auth { refusal, .. } | AxiamError::Authz { refusal, .. } => {
+                refusal.as_deref()
+            }
+            AxiamError::Network { .. } => None,
         }
     }
 
@@ -410,6 +548,7 @@ impl AxiamError {
             reason: None,
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -425,6 +564,7 @@ impl AxiamError {
             reason: Some(reason),
             set_reason: None,
             retry_after: None,
+            refusal: None,
         }
     }
 
@@ -478,12 +618,14 @@ impl AxiamError {
                 reason,
                 set_reason,
                 retry_after,
+                refusal,
             } => AxiamError::Auth {
                 message: message.clone(),
                 oauth: oauth.clone(),
                 reason: *reason,
                 set_reason: *set_reason,
                 retry_after: *retry_after,
+                refusal: refusal.clone(),
             },
             AxiamError::Authz {
                 kind,
@@ -491,12 +633,14 @@ impl AxiamError {
                 action,
                 resource_id,
                 reason_code,
+                refusal,
             } => AxiamError::Authz {
                 kind: *kind,
                 message: message.clone(),
                 action: action.clone(),
                 resource_id: resource_id.clone(),
                 reason_code: reason_code.clone(),
+                refusal: refusal.clone(),
             },
             AxiamError::Network { message, .. } => AxiamError::Network {
                 message: message.clone(),
@@ -537,8 +681,9 @@ impl fmt::Display for OAuthProtocolError {
 
 impl StdError for OAuthProtocolError {}
 
-/// The seven stable reason codes CONTRACT.md §12.3 rule 3 defines for
-/// ID-token validation failures ([§12.4](crate) checklist), one per rule.
+/// The stable reason codes for ID-token validation failures
+/// ([§12.4](crate) checklist): one per rule of CONTRACT.md §12.3 rule 3, and
+/// one for an `id_token` that is not there at all.
 /// Surfaced via [`AxiamError::id_token_failure_reason`]. `Display` renders
 /// the exact wire spelling the contract fixes (e.g. `invalid_alg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -564,6 +709,9 @@ pub enum IdTokenFailureReason {
     /// The `nonce` claim was absent, non-string, or did not match the
     /// request nonce (§12.4 rule 6).
     NonceMismatch,
+    /// A code exchange, which expects a nonce, was answered without an
+    /// `id_token`.
+    IdTokenMissing,
 }
 
 impl IdTokenFailureReason {
@@ -578,6 +726,7 @@ impl IdTokenFailureReason {
             IdTokenFailureReason::InvalidAudience => "invalid_audience",
             IdTokenFailureReason::TokenExpired => "token_expired",
             IdTokenFailureReason::NonceMismatch => "nonce_mismatch",
+            IdTokenFailureReason::IdTokenMissing => "id_token_missing",
         }
     }
 }
@@ -586,6 +735,18 @@ impl fmt::Display for IdTokenFailureReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// The `link_offer` of an error body, and the body with it redacted.
+fn take_link_offer(body: &str) -> Option<(String, String)> {
+    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let member = value.get_mut("link_offer")?;
+    let offer = member
+        .as_str()
+        .filter(|offer| !offer.is_empty())?
+        .to_string();
+    *member = serde_json::Value::from("[SENSITIVE]");
+    Some((offer, value.to_string()))
 }
 
 /// Best-effort extraction of `action`/`resource_id` out of a REST error
@@ -631,6 +792,94 @@ fn parse_authz_body_fields(body: &str) -> (Option<String>, Option<String>, Optio
 // browsing the source without expanding the derive macro.
 #[allow(dead_code)]
 fn _assert_no_token_in_display<T: fmt::Display>(_: &T) {}
+
+/// Why the CONTRACT.md §32.7 receiver helper refused a Security Event Token,
+/// one code per step of its verification order. Surfaced via
+/// [`AxiamError::set_failure_reason`].
+///
+/// Four of the seven are RFC 8935 §2.4 `err` values; `malformed`,
+/// `invalid_type` and `replayed` are not, so a push endpoint answers
+/// `400 {"err": <code>}` with [`Self::push_error_code`], which sends
+/// `invalid_request` for those three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SetFailureReason {
+    /// Not three base64url parts decoding to a JSON header and payload (step 1).
+    Malformed,
+    /// The header `typ` is not `secevent+jwt` / `application/secevent+jwt` (step 2).
+    InvalidType,
+    /// `alg` not `EdDSA`, no key for `kid` after one refetch, or a bad
+    /// signature (steps 3–5).
+    InvalidKey,
+    /// `iss` is not the configured issuer (step 6).
+    InvalidIssuer,
+    /// `aud` does not name the configured audience (step 7).
+    InvalidAudience,
+    /// `exp` or `sub` present, `jti` / `iat` / `sub_id` absent, or `events`
+    /// not exactly one member (step 8).
+    InvalidRequest,
+    /// The `jti` was already seen inside the replay window (step 9).
+    Replayed,
+}
+
+impl SetFailureReason {
+    /// The code as the contract spells it (`"replayed"` included).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SetFailureReason::Malformed => "malformed",
+            SetFailureReason::InvalidType => "invalid_type",
+            SetFailureReason::InvalidKey => "invalid_key",
+            SetFailureReason::InvalidIssuer => "invalid_issuer",
+            SetFailureReason::InvalidAudience => "invalid_audience",
+            SetFailureReason::InvalidRequest => "invalid_request",
+            SetFailureReason::Replayed => "replayed",
+        }
+    }
+
+    /// The RFC 8935 §2.4 `err` value to answer a push with, or to send in a
+    /// poll's `setErrs`: [`Self::as_str`] where RFC 8935 defines the code, and
+    /// `invalid_request` for `replayed`, `malformed` and `invalid_type`, which
+    /// it does not (RFC 8935 §2.4 has `invalid_request`, `invalid_key`,
+    /// `invalid_issuer`, `invalid_audience`, `authentication_failed` and
+    /// `access_denied` only).
+    pub fn push_error_code(self) -> &'static str {
+        match self {
+            SetFailureReason::Replayed
+            | SetFailureReason::Malformed
+            | SetFailureReason::InvalidType => "invalid_request",
+            other => other.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for SetFailureReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AxiamError {
+    /// Build the `Auth` error the §32.7 receiver helper raises for a refused
+    /// SET. `detail` MUST NOT contain the SET or any claim value.
+    pub fn set_refused(reason: SetFailureReason, detail: impl fmt::Display) -> AxiamError {
+        AxiamError::Auth {
+            message: format!("security event token refused ({reason}): {detail}"),
+            oauth: None,
+            reason: None,
+            set_reason: Some(reason),
+            retry_after: None,
+            refusal: None,
+        }
+    }
+
+    /// The §32.7 reason code, when this `Auth` failure is a refused SET.
+    pub fn set_failure_reason(&self) -> Option<SetFailureReason> {
+        match self {
+            AxiamError::Auth { set_reason, .. } => *set_reason,
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -717,92 +966,5 @@ mod tests {
         assert!(matches!(cloned, AxiamError::Network { source: None, .. }));
         // Display is unchanged: the format string reads only `message`.
         assert_eq!(cloned.to_string(), network.to_string());
-    }
-}
-
-/// Why the CONTRACT.md §32.7 receiver helper refused a Security Event Token,
-/// one code per step of its verification order. Surfaced via
-/// [`AxiamError::set_failure_reason`].
-///
-/// Four of the seven are RFC 8935 §2.4 `err` values; `malformed`,
-/// `invalid_type` and `replayed` are not, so a push endpoint answers
-/// `400 {"err": <code>}` with [`Self::push_error_code`], which sends
-/// `invalid_request` for those three.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum SetFailureReason {
-    /// Not three base64url parts decoding to a JSON header and payload (step 1).
-    Malformed,
-    /// The header `typ` is not `secevent+jwt` / `application/secevent+jwt` (step 2).
-    InvalidType,
-    /// `alg` not `EdDSA`, no key for `kid` after one refetch, or a bad
-    /// signature (steps 3–5).
-    InvalidKey,
-    /// `iss` is not the configured issuer (step 6).
-    InvalidIssuer,
-    /// `aud` does not name the configured audience (step 7).
-    InvalidAudience,
-    /// `exp` or `sub` present, `jti` / `iat` / `sub_id` absent, or `events`
-    /// not exactly one member (step 8).
-    InvalidRequest,
-    /// The `jti` was already seen inside the replay window (step 9).
-    Replayed,
-}
-
-impl SetFailureReason {
-    /// The code as the contract spells it (`"replayed"` included).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SetFailureReason::Malformed => "malformed",
-            SetFailureReason::InvalidType => "invalid_type",
-            SetFailureReason::InvalidKey => "invalid_key",
-            SetFailureReason::InvalidIssuer => "invalid_issuer",
-            SetFailureReason::InvalidAudience => "invalid_audience",
-            SetFailureReason::InvalidRequest => "invalid_request",
-            SetFailureReason::Replayed => "replayed",
-        }
-    }
-
-    /// The RFC 8935 §2.4 `err` value to answer a push with, or to send in a
-    /// poll's `setErrs`: [`Self::as_str`] where RFC 8935 defines the code, and
-    /// `invalid_request` for `replayed`, `malformed` and `invalid_type`, which
-    /// it does not (RFC 8935 §2.4 has `invalid_request`, `invalid_key`,
-    /// `invalid_issuer`, `invalid_audience`, `authentication_failed` and
-    /// `access_denied` only).
-    pub fn push_error_code(self) -> &'static str {
-        match self {
-            SetFailureReason::Replayed
-            | SetFailureReason::Malformed
-            | SetFailureReason::InvalidType => "invalid_request",
-            other => other.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for SetFailureReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl AxiamError {
-    /// Build the `Auth` error the §32.7 receiver helper raises for a refused
-    /// SET. `detail` MUST NOT contain the SET or any claim value.
-    pub fn set_refused(reason: SetFailureReason, detail: impl fmt::Display) -> AxiamError {
-        AxiamError::Auth {
-            message: format!("security event token refused ({reason}): {detail}"),
-            oauth: None,
-            reason: None,
-            set_reason: Some(reason),
-            retry_after: None,
-        }
-    }
-
-    /// The §32.7 reason code, when this `Auth` failure is a refused SET.
-    pub fn set_failure_reason(&self) -> Option<SetFailureReason> {
-        match self {
-            AxiamError::Auth { set_reason, .. } => *set_reason,
-            _ => None,
-        }
     }
 }

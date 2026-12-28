@@ -15,16 +15,30 @@
 //! 3. Guard a route with `RequireAccess::with_uma_challenge`, so a denial
 //!    carries `WWW-Authenticate: UMA` with a fresh ticket.
 //!
+//! 4. Accept the answer. The caller comes back with an **RPT**, a permission
+//!    token, which a guard refuses unless it opts in with
+//!    `accept_permission_tokens()`; it is then confined to the resources and
+//!    actions it lists. An RPT's audience is `axiam:user`.
+//!
 //! Its counterpart is `examples/uma_client.rs`, which consumes that header.
+//!
+//! Needs `AXIAM_TENANT_ID`, the OAuth2 client's `AXIAM_OIDC_CLIENT_ID` and
+//! `AXIAM_OIDC_CLIENT_SECRET` (for the PAT), and the application's own
+//! `AXIAM_ORG_SLUG`, `AXIAM_SERVICE_EMAIL` and `AXIAM_SERVICE_PASSWORD` (for
+//! the decisions, see `support/decision_session.rs`).
 //!
 //! Run: `cargo run --example uma_resource_server --features rest,actix`
 //!
 //! Serves on `127.0.0.1:8081`; `GET /invoices/{id}` is the guarded route.
 
+#[path = "support/decision_session.rs"]
+mod decision_session;
+
 use actix_web::{App, HttpResponse, HttpServer, Responder, web};
 use axiam_sdk::client::AxiamClient;
 use axiam_sdk::middleware::{AuthzGuardError, AxiamUser, RequireAccess, UmaChallenger};
 use axiam_sdk::oidc::LoginClientCredentialsParams;
+use axiam_sdk::token::JwksVerifier;
 use axiam_sdk::uma::{ResourceSet, UMA_PROTECTION_SCOPE};
 use uuid::Uuid;
 
@@ -63,28 +77,17 @@ async fn read_invoice(
 }
 
 #[actix_web::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url =
         std::env::var("AXIAM_BASE_URL").unwrap_or_else(|_| "https://localhost:8443".to_string());
     let tenant_id: Uuid = std::env::var("AXIAM_TENANT_ID")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(Uuid::new_v4);
-    let client_id = std::env::var("AXIAM_OIDC_CLIENT_ID")
-        .unwrap_or_else(|_| "invoices-resource-server".to_string());
-    let client_secret = std::env::var("AXIAM_OIDC_CLIENT_SECRET")
-        .unwrap_or_else(|_| "resource-server-secret".to_string());
+        .map_err(|_| "AXIAM_TENANT_ID must be set")?
+        .parse()?;
 
-    // A resource server is a confidential client: it authenticates at the token
-    // endpoint with a secret, and it is the subject its tickets are bound to.
-    let client = AxiamClient::builder()
-        .base_url(&base_url)
-        .expect("valid base url")
-        .tenant_id(tenant_id)
-        .oidc_client_id(&client_id)
-        .oidc_client_secret(&client_secret)
-        .build()
-        .expect("client builds");
+    // The application's session, which the guard asks for decisions with. The
+    // same client holds the OAuth2 credentials: a resource server is a
+    // confidential client, and it is the subject its tickets are bound to.
+    let client = decision_session::sign_in(&base_url, tenant_id).await?;
 
     // ---- 1. The PAT ----
     //
@@ -153,10 +156,22 @@ async fn main() -> std::io::Result<()> {
 
     let guarded = web::Data::new(Guarded { client, challenger });
 
+    // ---- 4. The verifier the extractor reads ----
+    let base_url_parsed = url::Url::parse(&base_url)?;
+    let guard_verifier = web::Data::new(
+        JwksVerifier::new(reqwest::Client::new(), &base_url_parsed)?
+            .expect_tenant_id(tenant_id)
+            .expect_audience("axiam:user")
+            // Without this, the RPT the challenge leads to is a 401.
+            .accept_permission_tokens()
+            .into_guard()?,
+    );
+
     println!("resource server listening on http://127.0.0.1:8081");
     HttpServer::new(move || {
         App::new()
             .app_data(guarded.clone())
+            .app_data(guard_verifier.clone())
             // The §10 `AxiamUser` extractor runs first and injects the verified
             // identity; the §11 guard consumes it and never re-extracts the
             // token (§11.2.1).
@@ -164,5 +179,6 @@ async fn main() -> std::io::Result<()> {
     })
     .bind(("127.0.0.1", 8081))?
     .run()
-    .await
+    .await?;
+    Ok(())
 }

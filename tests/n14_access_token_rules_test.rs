@@ -71,7 +71,8 @@ async fn verifier() -> (MockServer, JwksVerifier) {
     let url = url::Url::parse(&server.uri()).unwrap();
     let v = JwksVerifier::new(reqwest::Client::new(), &url)
         .unwrap()
-        .expect_tenant_id(TENANT.parse().unwrap());
+        .expect_tenant_id(TENANT.parse().unwrap())
+        .accept_any_tenant_audience();
     (server, v)
 }
 

@@ -37,6 +37,8 @@ use crate::rest::auth::{CsrfHeaderExt, TenantHeadersExt, deser_err};
 const LINKS_PATH: &str = "/api/v1/users/me/federation-links";
 const START_PATH: &str = "/api/v1/users/me/federation-links/start";
 const COMPLETE_PATH: &str = "/api/v1/users/me/federation-links/complete";
+const OFFER_PATH: &str = "/api/v1/auth/federation/link-offer";
+const OFFER_DECLINE_PATH: &str = "/api/v1/auth/federation/link-offer/decline";
 
 /// A provider account linked to the signed-in account.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -59,6 +61,10 @@ pub struct LinkedProvider {
     pub external_email: Option<String>,
     /// When the link was made.
     pub created_at: String,
+    /// Whether a new sign-in at this provider can confirm a change (contract
+    /// 1.75). `None`, from an older server, means unknown.
+    #[serde(default)]
+    pub can_step_up: Option<bool>,
 }
 
 /// A provider the signed-in account could link.
@@ -85,6 +91,22 @@ pub struct MyProviderLinks {
     pub links: Vec<LinkedProvider>,
     /// Providers that could be linked.
     pub providers: Vec<LinkableProvider>,
+    /// How the account confirms a change (contract 1.75): `password`,
+    /// `provider`, `unavailable` or a method added later. `None` from an older
+    /// server.
+    #[serde(default)]
+    pub step_up: Option<String>,
+    /// With `unavailable`: how the account can get a password (`reset_mail`,
+    /// `verify_email_first`, `administrator` or a route added later).
+    #[serde(default)]
+    pub first_password: Option<String>,
+    /// `true` when a provider manages the accounts it signs in: the account
+    /// changes none of its links itself, and those calls are refused with
+    /// reason code `managed_by_provider`. Only an administrator can change
+    /// them (an invitation still works, so nothing is refused locally).
+    /// `false` from a server that does not send it.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// The answer of [`AxiamClient::start_provider_link`].
@@ -107,6 +129,129 @@ pub struct ProviderLinkResult {
     /// `true` when the identity was already linked to this account. A success,
     /// not an error (§38.1 rule 12).
     pub already_linked: bool,
+}
+
+/// What confirms a change to the account's provider links (CONTRACT.md §38,
+/// contract 1.75): the current password, or the step-up token of
+/// [`AxiamClient::complete_provider_link_step_up`]. It holds exactly one of the
+/// two and shows neither.
+#[derive(Clone)]
+pub struct LinkProof(Proof);
+
+#[derive(Clone)]
+enum Proof {
+    Password(Sensitive<String>),
+    StepUpToken(Sensitive<String>),
+}
+
+impl LinkProof {
+    /// The caller's current password, sent as `current_password`.
+    pub fn password(password: Sensitive<String>) -> Self {
+        Self(Proof::Password(password))
+    }
+
+    /// The token of a step-up at a provider, sent as `step_up_token`.
+    pub fn step_up_token(token: Sensitive<String>) -> Self {
+        Self(Proof::StepUpToken(token))
+    }
+
+    fn members(&self) -> ProofMembers<'_> {
+        match &self.0 {
+            Proof::Password(value) => ProofMembers {
+                current_password: Some(value.expose()),
+                step_up_token: None,
+            },
+            Proof::StepUpToken(value) => ProofMembers {
+                current_password: None,
+                step_up_token: Some(value.expose()),
+            },
+        }
+    }
+}
+
+impl std::fmt::Debug for LinkProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkProof(<redacted>)")
+    }
+}
+
+#[derive(Serialize)]
+struct ProofMembers<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_password: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_token: Option<&'a str>,
+}
+
+/// The answer of [`AxiamClient::complete_provider_link_step_up`].
+#[derive(Debug, Clone)]
+pub struct ProviderLinkStepUp {
+    /// The token that takes the password's place
+    /// ([`LinkProof::step_up_token`]), good for one change.
+    pub step_up_token: Sensitive<String>,
+    /// Seconds until it expires.
+    pub expires_in_secs: u64,
+}
+
+/// Who the link offer of a refused sign-in would link, as the provider reported
+/// it (CONTRACT.md §38.3).
+///
+/// Show the person both `external_name` (when present) and `external_account`:
+/// the address is that of the existing account too, so alone it does not show
+/// whose provider account this is. An offer does not mean that the account has
+/// a password.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ProviderLinkOffer {
+    /// The provider's display name.
+    pub provider_name: String,
+    /// The provider's kind, decoded openly.
+    pub provider_kind: String,
+    /// The provider.
+    #[serde(default)]
+    pub federation_config_id: Option<Uuid>,
+    /// The account at the provider.
+    pub external_account: String,
+    /// The provider's name for the person, when it gave one.
+    #[serde(default)]
+    pub external_name: Option<String>,
+    /// The address, to fill in on the sign-in page.
+    pub email: String,
+    /// The organization to sign in to.
+    pub org_slug: String,
+    /// The tenant, or `None` for the organization's own scope.
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Seconds until the offer expires.
+    pub expires_in_secs: u64,
+}
+
+#[derive(Serialize)]
+struct StepUpStartBody<'a> {
+    link_id: Uuid,
+    redirect_uri: &'a str,
+}
+
+#[derive(Deserialize)]
+struct StepUpWire {
+    step_up_token: String,
+    expires_in_secs: u64,
+}
+
+#[derive(Serialize)]
+struct ProofStartBody<'a> {
+    federation_config_id: Uuid,
+    redirect_uri: &'a str,
+    #[serde(flatten)]
+    proof: ProofMembers<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invitation_token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct OfferBody<'a> {
+    offer: &'a str,
+    #[serde(flatten)]
+    proof: Option<ProofMembers<'a>>,
 }
 
 #[derive(Serialize)]
@@ -232,8 +377,201 @@ impl AxiamClient {
         Ok(())
     }
 
-    /// One request, exactly once (§38.1 rule 12): no §16 retry, no refresh, no
-    /// fallback credential. Statuses map per §38.2.
+    /// `POST /api/v1/users/me/federation-links/step-up/start` (contract 1.75)
+    /// — a new sign-in at a provider that is already linked, to confirm a change
+    /// without a password.
+    ///
+    /// Send the browser to `authorize_url` and finish with
+    /// [`Self::complete_provider_link_step_up`] **on this same client**: the
+    /// start sets the browser-binding cookie. A `403` `step_up_unavailable`
+    /// says why in [`AxiamError::reason_code`]. Sent once.
+    pub async fn start_provider_link_step_up(
+        &self,
+        link_id: Uuid,
+        redirect_uri: &str,
+    ) -> Result<ProviderLinkStart, AxiamError> {
+        self.ensure_open()?;
+        let body = StepUpStartBody {
+            link_id,
+            redirect_uri,
+        };
+        let response = self
+            .link_send(
+                "federation_links.step_up_start",
+                Method::POST,
+                format!("{LINKS_PATH}/step-up/start"),
+                Some(&body),
+            )
+            .await?;
+        response.json().await.map_err(deser_err)
+    }
+
+    /// `POST /api/v1/users/me/federation-links/step-up/complete` (contract
+    /// 1.75) — the token to pass, as [`LinkProof::step_up_token`], to one
+    /// change. Sent once.
+    pub async fn complete_provider_link_step_up(
+        &self,
+        state: &str,
+        code: &Sensitive<String>,
+    ) -> Result<ProviderLinkStepUp, AxiamError> {
+        self.ensure_open()?;
+        let body = CompleteBody {
+            state,
+            code: code.expose(),
+        };
+        let response = self
+            .link_send(
+                "federation_links.step_up_complete",
+                Method::POST,
+                format!("{LINKS_PATH}/step-up/complete"),
+                Some(&body),
+            )
+            .await?;
+        let wire: StepUpWire = response.json().await.map_err(deser_err)?;
+        Ok(ProviderLinkStepUp {
+            step_up_token: Sensitive::new(wire.step_up_token),
+            expires_in_secs: wire.expires_in_secs,
+        })
+    }
+
+    /// [`Self::start_provider_link`] with a [`LinkProof`] in place of the
+    /// password (contract 1.75). Sent once.
+    pub async fn start_provider_link_with_proof(
+        &self,
+        federation_config_id: Uuid,
+        redirect_uri: &str,
+        proof: &LinkProof,
+        invitation_token: Option<&Sensitive<String>>,
+    ) -> Result<ProviderLinkStart, AxiamError> {
+        self.ensure_open()?;
+        let body = ProofStartBody {
+            federation_config_id,
+            redirect_uri,
+            proof: proof.members(),
+            invitation_token: invitation_token.map(|t| t.expose().as_str()),
+        };
+        let response = self
+            .link_send(
+                "federation_links.start",
+                Method::POST,
+                START_PATH.to_string(),
+                Some(&body),
+            )
+            .await?;
+        response.json().await.map_err(deser_err)
+    }
+
+    /// [`Self::unlink_provider`] with a [`LinkProof`] in place of the password
+    /// (contract 1.75). Sent once.
+    pub async fn unlink_provider_with_proof(
+        &self,
+        link_id: Uuid,
+        proof: &LinkProof,
+    ) -> Result<(), AxiamError> {
+        self.ensure_open()?;
+        self.link_send(
+            "federation_links.unlink",
+            Method::DELETE,
+            format!("{LINKS_PATH}/{link_id}"),
+            Some(&proof.members()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `POST /api/v1/auth/federation/link-offer` (contract 1.75, §38.3) — who
+    /// the offer of a refused sign-in would link.
+    ///
+    /// The offer is [`AxiamError::link_offer`]. No session is needed, but it
+    /// works only on the client (cookie jar) of that sign-in. An offer that is
+    /// gone is a `401` with `reason_code` `link_offer_invalid`.
+    pub async fn get_provider_link_offer(
+        &self,
+        offer: &Sensitive<String>,
+    ) -> Result<ProviderLinkOffer, AxiamError> {
+        let response = self
+            .offer_send("federation_links.describe_offer", OFFER_PATH, offer)
+            .await?;
+        response.json().await.map_err(deser_err)
+    }
+
+    /// `POST /api/v1/auth/federation/link-offer/decline` (contract 1.75) — drop
+    /// the offer. Succeeds too when it is already gone. No session is needed.
+    pub async fn decline_provider_link_offer(
+        &self,
+        offer: &Sensitive<String>,
+    ) -> Result<(), AxiamError> {
+        self.offer_send("federation_links.decline_offer", OFFER_DECLINE_PATH, offer)
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /api/v1/users/me/federation-links/offer/complete` (contract 1.75)
+    /// — link the offered identity to the signed-in account.
+    ///
+    /// Call it after an ordinary sign-in (MFA included) on the client of the
+    /// refused sign-in. Pass a proof when a `403` asks for it (`reason_code`
+    /// `current_password`, or `error_code` `step_up_required`). A `409` with
+    /// `signed_in_to_another_account` leaves the offer usable. Sent once; show
+    /// the person `link.external_account`.
+    pub async fn accept_provider_link_offer(
+        &self,
+        offer: &Sensitive<String>,
+        proof: Option<&LinkProof>,
+    ) -> Result<ProviderLinkResult, AxiamError> {
+        self.ensure_open()?;
+        let body = OfferBody {
+            offer: offer.expose(),
+            proof: proof.map(LinkProof::members),
+        };
+        let response = self
+            .link_send(
+                "federation_links.accept_offer",
+                Method::POST,
+                format!("{LINKS_PATH}/offer/complete"),
+                Some(&body),
+            )
+            .await?;
+        response.json().await.map_err(deser_err)
+    }
+
+    /// One of the two offer routes: public, so a client that is not signed in
+    /// sends them too. The cookie jar carries the browser binding.
+    async fn offer_send(
+        &self,
+        operation: &'static str,
+        path: &str,
+        offer: &Sensitive<String>,
+    ) -> Result<reqwest::Response, AxiamError> {
+        self.ensure_open()?;
+        let body = OfferBody {
+            offer: offer.expose(),
+            proof: None,
+        };
+        let request = self
+            .http()
+            .post(self.url(path))
+            .maybe_csrf_header(self)
+            .tenant_headers_of(self)
+            .json(&body);
+        let response = self
+            .send_current(request)
+            .await
+            .map_err(|e| AxiamError::Network {
+                message: format!("{operation}: request failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(response);
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(from_management_status(operation, status, text))
+    }
+
+    /// One request: no §16 retry, no fallback credential. The list is
+    /// refreshed once on a `401`; the four others are sent exactly once
+    /// (§38.1 rule 12). Statuses map per §38.2.
     async fn link_send<B: Serialize>(
         &self,
         operation: &'static str,
@@ -241,19 +579,31 @@ impl AxiamClient {
         path: String,
         body: Option<&B>,
     ) -> Result<reqwest::Response, AxiamError> {
-        let mut request = self
-            .http()
-            .request(method, self.url(&path))
-            .maybe_csrf_header(self)
-            .session_credential_of(self)
-            .tenant_headers_of(self);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request.send().await.map_err(|e| AxiamError::Network {
-            message: format!("{operation}: request failed: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        self.ensure_not_logged_out()?;
+        // Only the list is a read; it is refreshed and replayed like one.
+        let read = method == Method::GET;
+        let http = if read { self.http_read() } else { self.http() };
+        let build = || {
+            let request = http
+                .request(method.clone(), self.url(&path))
+                .maybe_csrf_header(self)
+                .session_credential_of(self)
+                .tenant_headers_of(self);
+            match body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        };
+        let response = if read {
+            self.send_replayed(build).await?
+        } else {
+            self.send_current(build())
+                .await
+                .map_err(|e| AxiamError::Network {
+                    message: format!("{operation}: request failed: {e}"),
+                    source: Some(Box::new(e)),
+                })?
+        };
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(response);

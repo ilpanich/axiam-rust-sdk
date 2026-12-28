@@ -27,7 +27,7 @@
 //! `AxiamClient::capture_csrf` reads that header on **all** targets and falls
 //! back to the jar only where there is one.
 //!
-//! The result is that no call site needs a `cfg`: they hold a [`CookieJar`](crate::cookies::CookieJar) and
+//! The result is that no call site needs a `cfg`: they hold a [`CookieJar`] and
 //! ask it for what they need, and it answers `None` on a target where the
 //! answer cannot be known.
 
@@ -46,9 +46,11 @@ use crate::token::manager::{COOKIE_ACCESS, COOKIE_CSRF, COOKIE_REFRESH};
 // Native
 // ---------------------------------------------------------------------------
 
-/// A per-client cookie store.
+/// The cookie store of one session.
 ///
-/// Cheap to clone — it is an `Arc` internally on native and a unit on wasm.
+/// A new session gets a new one (§9 rule 8): the answer to a request of an
+/// earlier session sets its cookies in that session's store, which nothing
+/// reads any more. Cheap to clone — an `Arc` on native and a unit on wasm.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct CookieJar {
@@ -62,9 +64,57 @@ impl CookieJar {
         Self::default()
     }
 
-    /// The jar as a `reqwest` cookie provider, for `ClientBuilder`.
-    pub(crate) fn provider(&self) -> Arc<reqwest::cookie::Jar> {
-        Arc::clone(&self.inner)
+    /// Take over the federation browser-binding cookie of `from`: it belongs
+    /// to a sign-in still to be completed, not to the session a new sign-in
+    /// replaces. A logout does not take it over.
+    pub(crate) fn carry_binding(&self, from: &CookieJar, base_url: &url::Url) {
+        for (name, attributes) in [
+            ("__Host-axiam_fed_bind", "; Path=/; Secure"),
+            ("axiam_fed_bind", "; Path=/"),
+        ] {
+            if self.cookie(base_url, name).is_none()
+                && let Some(value) = from.cookie(base_url, name)
+            {
+                self.inner
+                    .add_cookie_str(&format!("{name}={value}{attributes}"), base_url);
+            }
+        }
+    }
+
+    /// The `Cookie` header for a request to `url`.
+    pub(crate) fn header(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        use reqwest::cookie::CookieStore;
+
+        self.inner.cookies(url)
+    }
+
+    /// The `Cookie` header for a sign-in to `url`: what [`Self::header`] holds
+    /// without the session's own three cookies.
+    pub(crate) fn header_without_session(&self, url: &url::Url) -> reqwest::header::HeaderValue {
+        let held = self.header(url);
+        let kept: Vec<&str> = held
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| {
+                let name = pair.split('=').next().unwrap_or_default();
+                !pair.is_empty() && ![COOKIE_ACCESS, COOKIE_REFRESH, COOKIE_CSRF].contains(&name)
+            })
+            .collect();
+        let mut header = reqwest::header::HeaderValue::from_str(&kept.join("; "))
+            .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static(""));
+        header.set_sensitive(true);
+        header
+    }
+
+    /// Keep the cookies a response from `url` set.
+    pub(crate) fn store(&self, headers: &reqwest::header::HeaderMap, url: &url::Url) {
+        use reqwest::cookie::CookieStore;
+
+        let mut set = headers.get_all(reqwest::header::SET_COOKIE).iter();
+        self.inner.set_cookies(&mut set, url);
     }
 
     /// The `axiam_access` cookie, wrapped in [`Sensitive`] the moment it is
@@ -88,9 +138,7 @@ impl CookieJar {
     }
 
     fn cookie(&self, url: &url::Url, name: &str) -> Option<String> {
-        use reqwest::cookie::CookieStore;
-
-        let header = self.inner.cookies(url)?;
+        let header = self.header(url)?;
         let raw = header.to_str().ok()?;
         let prefix = format!("{name}=");
         raw.split(';')
@@ -104,7 +152,7 @@ impl CookieJar {
 // Browser
 // ---------------------------------------------------------------------------
 
-/// A per-client cookie store.
+/// The cookie store of one session.
 ///
 /// On `wasm32` this holds nothing: the browser owns the cookie store, attaches
 /// cookies to outgoing requests itself, and refuses page script access to the
@@ -120,6 +168,9 @@ impl CookieJar {
     pub(crate) fn new() -> Self {
         Self
     }
+
+    /// Nothing to carry: the browser keeps the cookie.
+    pub(crate) fn carry_binding(&self, _from: &CookieJar, _base_url: &url::Url) {}
 
     /// Always `None`: `axiam_access` is `HttpOnly` and unreadable from page
     /// script. The browser still attaches it to every same-origin request.
@@ -148,12 +199,10 @@ mod tests {
     }
 
     fn jar_with(cookies: &[&str], at: &str) -> CookieJar {
-        use reqwest::cookie::CookieStore;
         let jar = CookieJar::new();
         let target = url(at);
         for c in cookies {
-            jar.inner
-                .set_cookies(&mut [c.parse().unwrap()].iter(), &target);
+            jar.inner.add_cookie_str(c, &target);
         }
         jar
     }

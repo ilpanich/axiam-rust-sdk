@@ -206,8 +206,8 @@ pub(crate) struct RetryBound<'a> {
 
 /// Why a bounded run ended without a value.
 pub(crate) struct Ended {
-    /// The last attempt's failure.
-    pub(crate) err: AxiamError,
+    /// The last attempt's failure, boxed to keep `Err` small.
+    pub(crate) err: Box<AxiamError>,
     /// True when the retry's wait was capped at the deadline and served: no
     /// request follows it, and the caller reports its own deadline outcome.
     pub(crate) at_deadline: bool,
@@ -223,7 +223,7 @@ impl RetryRunner<'_> {
         F: FnMut(u32) -> Fut,
         Fut: Future<Output = Result<T, Attempt>>,
     {
-        self.run_until(None, op).await.map_err(|ended| ended.err)
+        self.run_until(None, op).await.map_err(|ended| *ended.err)
     }
 
     /// [`Self::run`] with an optional deadline. With one, a retry's wait — the
@@ -252,7 +252,7 @@ impl RetryRunner<'_> {
                     let last = attempt >= cap;
                     if last || !is_retryable(&err) {
                         return Err(Ended {
-                            err,
+                            err: Box::new(err),
                             at_deadline: false,
                             retry_after,
                         });
@@ -284,7 +284,7 @@ impl RetryRunner<'_> {
                     }
                     if at_deadline {
                         return Err(Ended {
-                            err,
+                            err: Box::new(err),
                             at_deadline: true,
                             retry_after,
                         });

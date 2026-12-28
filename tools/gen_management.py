@@ -74,14 +74,32 @@ OMIT_WHEN_EMPTY = {"tenant_scope"}
 # not about booleans.
 DEFAULT_TRUE_WHEN_ABSENT = {"inherit"}
 
-# The same, for a required boolean whose absence means `false`.
+# What the contract says a schema means and the spec's description does not.
+SCHEMA_NOTES = {
+    "UserAttributeMap": (
+        "`external_id` is what binds an AXIAM account to its directory entry, so map it only "
+        "to an attribute that users cannot write on their own entry (the default is "
+        "`entryUUID` / `objectGUID`)."
+    ),
+}
+
+# The same, for a required member whose absence means `false` or an empty list.
 #
 # CONTRACT.md §27.15 note 6: `FederationConfigResponse.allow_sha1_signatures`
 # is always sent by a 1.0.0 server, and "a response that lacks it, from an older
 # server, decodes as `false`" -- the SHA-1 acceptance that server never offered.
 # Failing the decode instead would take `federation.list_configs` down against
 # every server that predates the field.
-DEFAULT_FALSE_WHEN_ABSENT = {"allow_sha1_signatures"}
+#
+# Contract 1.75 (§27.17 (p)): `manages_accounts`, and `allowed_client_ids` and
+# `single_use` of the token exchange block, which a server up to 1.7.1 does not
+# send.
+DEFAULT_FALSE_WHEN_ABSENT = {
+    "allow_sha1_signatures",
+    "manages_accounts",
+    "allowed_client_ids",
+    "single_use",
+}
 
 
 # Request members the registry's OpenAPI types as `format: uuid` and this SDK
@@ -303,6 +321,10 @@ PRECHECKS: dict[str, str] = {
     "ca_certificates.generate": "ca_key_algorithm_is_known",
     "ca_certificates.generate_signing_ca": "signing_ca_key_algorithm_is_known",
     "certificates.generate": "certificate_key_algorithm_is_known",
+    # Contract §5.2.3 rule 1: an empty tenant_scope is refused, never dropped.
+    "roles.assign_to_user": "user_tenant_scope_not_empty",
+    "roles.assign_to_group": "group_tenant_scope_not_empty",
+    "roles.assign_to_service_account": "service_account_tenant_scope_not_empty",
 }
 
 # The body the generated surface test sends to an operation with a PRECHECK —
@@ -1050,6 +1072,8 @@ def emit_struct(
         fields.append((ident, rename, ty, pname in secrets, pschema.get("description")))
 
     all_optional = all(ty.startswith("Option<") for _, _, ty, _, _ in fields)
+    if name in SCHEMA_NOTES:
+        desc = f"{desc or ''}\n\n{SCHEMA_NOTES[name]}".strip()
     lines = doc_lines(desc or f"`{rname}` (generated from openapi.json).")
     if name in EXACTLY_ONE_BODIES:
         lines.extend(doc_lines("\n" + EXACTLY_ONE_BODIES[name]))
@@ -1079,7 +1103,7 @@ def emit_struct(
             lines.append(skip_attr(ident, ty, "    "))
         elif ty == "bool" and ident in DEFAULT_TRUE_WHEN_ABSENT:
             lines.append('    #[serde(default = "default_true")]')
-        elif ty == "bool" and ident in DEFAULT_FALSE_WHEN_ABSENT:
+        elif (ty == "bool" or ty.startswith("Vec<")) and ident in DEFAULT_FALSE_WHEN_ABSENT:
             lines.append("    #[serde(default)]")
         lines.append(f"    pub {ident}: {ty},")
     lines.append("}\n")
@@ -1548,7 +1572,11 @@ def emit_list_all(method: str, args: list[str], canonical: str, public_ty: str) 
         "wasted request rather than an unbounded loop.", "    ")
     out.append(sig)
     call_args = ", ".join(forward + ["p"]) if forward else "p"
-    out.append(f"        collect_pages(start, |p| self.{method}({call_args})).await")
+    # Every page belongs to the session the walk started in (§9 rule 10).
+    out.append("        let client = self.client.pinned();")
+    out.append("        let mut pinned = *self;")
+    out.append("        pinned.client = &client;")
+    out.append(f"        collect_pages(start, |p| pinned.{method}({call_args})).await")
     out.append("    }")
     out.append("")
     return out

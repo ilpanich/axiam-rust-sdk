@@ -1,18 +1,56 @@
 //! Single-flight refresh guard (CONTRACT.md §9).
 //!
 //! Guarantees exactly one underlying `POST /api/v1/auth/refresh` HTTP call
-//! even under concurrent callers, via the [`tokio::sync::Mutex`] itself as
+//! even under concurrent callers, via a [`tokio::sync::Mutex`] per session as
 //! the single-flight gate: the FIRST caller to acquire the lock performs the
 //! refresh; every other caller blocks on the same lock and, upon acquiring
-//! it, re-checks (double-check) whether a *newer* token already exists
-//! before deciding whether to refresh again.
+//! it, takes that call's outcome: the newer token, or its failure.
 //!
 //! A 401 on the refresh call itself is `AxiamError::Auth` with **no** retry
 //! loop (§9.3) — the caller must re-authenticate from scratch.
 
 use crate::AxiamError;
 use crate::Sensitive;
-use crate::token::manager::TokenManager;
+use crate::token::manager::SessionGate;
+use crate::token::manager::{TokenManager, overtaken};
+use std::future::Future;
+use std::time::Duration;
+
+/// How long a refresh the application supplies may take: the SDK's default
+/// request timeout.
+const REFRESH_DEADLINE: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// Set while a refresh call runs, so that one which ends its own session
+    /// does not wait for itself.
+    static REFRESHING: ();
+}
+
+/// Whether the current task is inside a refresh call.
+pub(crate) fn inside_refresh() -> bool {
+    REFRESHING.try_with(|()| ()).is_ok()
+}
+
+/// `call`, given up after [`REFRESH_DEADLINE`]. A browser build has no timer
+/// here; `fetch` carries its own.
+pub(crate) async fn within_deadline<T>(
+    call: impl Future<Output = Result<T, AxiamError>>,
+) -> Result<T, AxiamError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::timeout(REFRESH_DEADLINE, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AxiamError::network(
+                    "the refresh did not finish within 30 seconds",
+                ))
+            })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        call.await
+    }
+}
 
 /// The shape of a successful `POST /api/v1/auth/refresh` outcome, decoupled
 /// from any particular transport response type so this module has no
@@ -40,63 +78,143 @@ impl TokenManager {
     ///
     /// `do_refresh` receives the current refresh token (already unwrapped
     /// from `Sensitive`, since it must be sent as the request body/cookie)
-    /// and must return the new token triple on success.
-    pub async fn refresh_if_needed<F, Fut>(
+    /// and must return the new token triple on success. Its failure is the
+    /// failure of every caller that was waiting for it; a caller that comes
+    /// afterwards makes a call of its own.
+    ///
+    /// A call that takes longer than 30 seconds fails with
+    /// [`AxiamError::Network`] (a browser build sets no timer).
+    ///
+    /// The call runs inside the caller's future: dropping it releases the lock,
+    /// abandons the request and lets the next caller make its own. A caller that
+    /// can be cancelled should run this in a task of its own (§9 rule 8), as
+    /// [`AxiamClient::refresh`](crate::client::AxiamClient::refresh) does.
+    /// Refresh tokens are single use: a call abandoned after the server rotated
+    /// one loses the new token, and the next call presents the spent one.
+    ///
+    /// [`Self::set_tokens`] or [`Self::clear`] made while the call is on the
+    /// wire does not drop it: the server has rotated the refresh token, and
+    /// `do_refresh` must get to keep the new one. Nothing it returns is stored
+    /// and its callers get [`AxiamError::Auth`]; `clear` waits for it.
+    pub fn refresh_if_needed<F, Fut>(
         &self,
         observed_access_token: &str,
+        do_refresh: F,
+    ) -> impl Future<Output = Result<Sensitive<String>, AxiamError>>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<RefreshedTokens, AxiamError>>,
+    {
+        let call = self.enter(self.epoch());
+        let observed = observed_access_token.to_string();
+        async move {
+            call.run(observed, |token| within_deadline(do_refresh(token)))
+                .await
+        }
+    }
+
+    /// Join the refresh of the session numbered `epoch`. Taken when a caller
+    /// starts to wait, before any `await`: a call that fails after this moment
+    /// is its failure too.
+    pub(crate) fn enter(&self, epoch: u64) -> RefreshCall {
+        let gate = self.lock().gate.clone();
+        RefreshCall {
+            manager: self.handle(),
+            epoch,
+            seen: gate.settled(),
+            gate,
+        }
+    }
+}
+
+/// One caller's place at a session's single-flight gate.
+pub(crate) struct RefreshCall {
+    manager: TokenManager,
+    epoch: u64,
+    seen: u64,
+    gate: std::sync::Arc<SessionGate>,
+}
+
+impl RefreshCall {
+    /// The gate of the session this caller joined.
+    #[cfg_attr(not(feature = "rest"), allow(dead_code))]
+    pub(crate) fn gate(&self) -> std::sync::Arc<SessionGate> {
+        self.gate.clone()
+    }
+
+    /// Refresh for this caller, or take the outcome of the call it waited for.
+    ///
+    /// A call once made runs to its end, whatever happens to the session: the
+    /// sign-out of that session needs what it rotated. A caller still waiting
+    /// to make one stops when the session changes.
+    pub(crate) async fn run<F, Fut>(
+        self,
+        observed_access_token: String,
         do_refresh: F,
     ) -> Result<Sensitive<String>, AxiamError>
     where
         F: FnOnce(String) -> Fut,
-        Fut: std::future::Future<Output = Result<RefreshedTokens, AxiamError>>,
+        Fut: Future<Output = Result<RefreshedTokens, AxiamError>>,
     {
-        let state = self.state_handle();
-        let fast_cache = self.fast_cache_handle();
-        let mut guard = state.lock().await;
-
-        // Double-check: if another concurrent caller already refreshed while
-        // we waited for the lock, the current access token differs from what
-        // this caller observed failing — just return the new one, no
-        // refresh call needed.
-        if let Some(current) = &guard.access
-            && current.expose() != observed_access_token
-        {
-            return Ok(current.clone_inner());
-        }
-
-        // We are the single in-flight refresher.
-        let refresh_token = guard
-            .refresh
-            .as_ref()
-            .ok_or_else(|| AxiamError::Auth {
-                message: "no refresh token available; re-authentication required".into(),
-                oauth: None,
-                reason: None,
-                set_reason: None,
-                retry_after: None,
-            })?
-            .expose()
-            .clone();
+        let Self {
+            manager,
+            epoch,
+            seen,
+            gate,
+        } = self;
+        let mut changes = manager.changes();
+        let _on_the_wire = tokio::select! {
+            biased;
+            () = async { let _ = changes.wait_for(|now| *now != epoch).await; } => {
+                return Err(overtaken());
+            }
+            held = gate.wire.lock() => held,
+        };
+        let refresh_token = {
+            let state = manager.lock();
+            if manager.epoch() != epoch {
+                return Err(overtaken());
+            }
+            // Another caller refreshed while this one waited.
+            if let Some(current) = &state.access
+                && current.expose() != &observed_access_token
+            {
+                return Ok(current.clone_inner());
+            }
+            if let Some(failure) = gate.failure_since(seen) {
+                return Err(failure);
+            }
+            match &state.refresh {
+                Some(token) => token.expose().clone(),
+                None => {
+                    return Err(AxiamError::auth(
+                        "no refresh token available; re-authentication required",
+                    ));
+                }
+            }
+        };
 
         // §9.3: a 401 on the refresh call itself is AuthError with NO retry
         // loop — `do_refresh`'s `Result` is propagated as-is.
-        let new_tokens = do_refresh(refresh_token).await?;
+        let outcome = REFRESHING.scope((), do_refresh(refresh_token)).await;
+        gate.settle(outcome.as_ref().err());
 
-        guard.access = Some(new_tokens.access.clone_inner());
+        let mut state = manager.lock();
+        if manager.epoch() != epoch {
+            return Err(overtaken());
+        }
+        let new_tokens = outcome?;
+        let access = new_tokens.access.clone_inner();
+        state.access = Some(new_tokens.access);
         if new_tokens.refresh.is_some() {
-            guard.refresh = new_tokens.refresh;
+            state.refresh = new_tokens.refresh;
         }
         if new_tokens.exp.is_some() {
-            guard.exp = new_tokens.exp;
+            state.exp = new_tokens.exp;
         }
         if new_tokens.tenant_id.is_some() {
-            guard.tenant_id = new_tokens.tenant_id;
+            state.tenant_id = new_tokens.tenant_id;
         }
-
-        if let Ok(mut cache) = fast_cache.write() {
-            *cache = Some(new_tokens.access.clone_inner());
-        }
-
-        Ok(new_tokens.access)
+        Ok(access)
     }
 }

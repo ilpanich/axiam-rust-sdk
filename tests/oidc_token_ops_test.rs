@@ -378,13 +378,12 @@ async fn oidc_refresh_coalesces_per_burst_and_not_across_sequential_calls() {
     assert_eq!(call_count.load(Ordering::SeqCst), 3);
 }
 
-/// Cancel safety: if the elected leader's future is dropped before it can
-/// publish (a `tokio::time::timeout`, a cancelled `select!` branch), the guard
-/// must not wedge. Waiters are woken with an error rather than hanging
-/// forever, and — critically — the slot is released so the *next* caller
-/// performs a real refresh instead of subscribing to a dead channel.
+/// Cancel safety (CONTRACT.md §9 rule 8): dropping the elected leader's future
+/// (a `tokio::time::timeout`, a cancelled `select!` branch) takes nothing with
+/// it. The refresh runs to its end, a waiter gets its result without a second
+/// wire call, and the slot is free for the next caller.
 #[tokio::test]
-async fn a_cancelled_leader_does_not_wedge_the_guard_for_later_callers() {
+async fn a_cancelled_leader_does_not_take_the_refresh_with_it() {
     let mock_server = MockServer::start().await;
     let call_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&call_count);
@@ -397,7 +396,7 @@ async fn a_cancelled_leader_does_not_wedge_the_guard_for_later_callers() {
                     "access_token": format!("access-{nth}"),
                 })))
                 // Long enough that the leader below is always cancelled first.
-                .set_delay(Duration::from_secs(30))
+                .set_delay(Duration::from_millis(600))
         })
         .mount(&mock_server)
         .await;
@@ -439,32 +438,25 @@ async fn a_cancelled_leader_does_not_wedge_the_guard_for_later_callers() {
         leader.await.expect("no panic").is_err(),
         "the leader must have been cancelled by the timeout"
     );
-    let waiter_result = waiter.await.expect("no panic");
-    let err = waiter_result.expect_err("a waiter whose leader vanished cannot succeed");
-    assert!(matches!(err, AxiamError::Auth { .. }), "{err:?}");
-    assert!(
-        err.to_string().contains("cancelled before completing"),
-        "the waiter must be told why, not hang: {err}"
-    );
+    let shared = waiter
+        .await
+        .expect("no panic")
+        .expect("the waiter gets the refresh the leader started");
+    assert_eq!(shared.access_token.expose(), "access-0");
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
-    // The slot is free again: this third caller becomes a leader and issues a
-    // genuinely new wire call (which we cancel too, to keep the test quick).
-    let third = tokio::time::timeout(
-        Duration::from_millis(150),
-        client.oidc_refresh(OidcRefreshParams {
+    // The slot is free again: a later caller issues a new wire call.
+    let third = client
+        .oidc_refresh(OidcRefreshParams {
             refresh_token: Sensitive::new("r".into()),
             scope: None,
             tenant_id: None,
             configuration: Some(configuration),
-        }),
-    )
-    .await;
-    assert!(third.is_err(), "third call timed out on its own wire call");
-    assert_eq!(
-        call_count.load(Ordering::SeqCst),
-        2,
-        "the cancelled leader made call 1; the third caller made call 2; the waiter made none"
-    );
+        })
+        .await
+        .expect("a later refresh succeeds");
+    assert_eq!(third.access_token.expose(), "access-1");
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -702,11 +694,16 @@ async fn revoke_surfaces_a_transport_failure_as_network_error() {
 }
 
 #[tokio::test]
-async fn revoke_requires_a_client_secret() {
+async fn a_public_client_revokes_with_its_client_id_alone() {
     let mock_server = MockServer::start().await;
     mount_discovery(&mock_server).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock_server)
+        .await;
     let client = oidc_support::build_client(&mock_server.uri(), false);
-    let err = client
+    client
         .revoke(RevokeParams {
             token: Sensitive::new("t".into()),
             token_type_hint: None,
@@ -714,6 +711,15 @@ async fn revoke_requires_a_client_secret() {
             configuration: None,
         })
         .await
-        .expect_err("public client cannot revoke");
-    assert!(err.to_string().contains("confidential-client credentials"));
+        .expect("a public client can revoke");
+    let requests = mock_server.received_requests().await.unwrap_or_default();
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth2/revoke")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let body = String::from_utf8_lossy(&sent[0].body);
+    assert!(body.contains("client_id="), "{body}");
+    assert!(!body.contains("client_secret"), "{body}");
+    assert!(sent[0].headers.get("authorization").is_none());
 }

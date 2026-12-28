@@ -50,7 +50,7 @@ struct TestClaims {
     jti: String,
 }
 
-fn issue_test_access_token() -> String {
+pub fn issue_test_access_token() -> String {
     let mut header = Header::new(Algorithm::EdDSA);
     // Access tokens carry `typ: at+jwt` (CONTRACT.md §10.1 rule 10).
     header.typ = Some("at+jwt".to_string());
@@ -93,7 +93,7 @@ pub async fn mount_jwks(server: &MockServer) {
         .await;
 }
 
-fn jwks_body() -> serde_json::Value {
+pub fn jwks_body() -> serde_json::Value {
     json!({
         "keys": [{
             "kty": "OKP",

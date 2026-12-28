@@ -137,6 +137,7 @@ fn verifier(base_url: &str) -> JwksVerifier {
     JwksVerifier::new(reqwest::Client::new(), &url)
         .expect("verifier constructs")
         .expect_tenant_id(TENANT.parse().expect("tenant const is a UUID"))
+        .accept_any_tenant_audience()
 }
 
 fn with_feed(base_url: &str) -> JwksVerifier {

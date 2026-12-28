@@ -56,6 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("AXIAM_TENANT_ID is required: the §10 guard asserts it on every token")
         .parse()?;
 
+    // Rule 6: state the audience too; without one (or an explicit
+    // `accept_any_tenant_audience()`) every verification is refused.
     let verifier = JwksVerifier::new(reqwest::Client::new(), &base_url_parsed)?
         .expect_tenant_id(tenant_id)
         .expect_audience("axiam:user");

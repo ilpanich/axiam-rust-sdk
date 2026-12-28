@@ -46,10 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let login_result = client.login(&email, &password).await?;
 
     if login_result.mfa_required {
-        println!(
-            "MFA required — available methods: {:?}",
-            login_result.available_methods
-        );
+        println!("MFA required — verifying the TOTP code");
 
         // POST /api/v1/auth/mfa/verify — the challenge token from the
         // preceding login() call is held internally by the client, so

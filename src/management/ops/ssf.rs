@@ -88,7 +88,10 @@ impl<'c> Ssf<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::SsfStream>, AxiamError> {
-        collect_pages(start, |p| self.list_streams(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_streams(p)).await
     }
 
     /// `POST /api/v1/tenants/{tenant_id}/ssf/streams`

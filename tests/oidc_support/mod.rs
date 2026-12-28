@@ -435,6 +435,25 @@ pub fn token_response(overrides: Value) -> Value {
     base
 }
 
+/// A token response a code exchange accepts, its `id_token` carrying `nonce`,
+/// with the keys it is signed by served on `server`.
+pub async fn mount_exchange_keys(server: &wiremock::MockServer, nonce: &str) -> Value {
+    let key = generate_signing_key("exchange-key");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/oauth2/jwks"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(jwks_body(&[&key])))
+        .mount(server)
+        .await;
+    let id_token = sign_id_token(
+        &key,
+        IdTokenOptions {
+            nonce: Some(Some(nonce)),
+            ..Default::default()
+        },
+    );
+    token_response(json!({ "id_token": id_token }))
+}
+
 /// Build an `AxiamClient` against the mocked origin, with the standard test
 /// tenant and (optionally) a confidential-client secret.
 pub fn build_client(base_url: &str, with_client_secret: bool) -> AxiamClient {

@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use uuid::Uuid;
 
 use crate::AxiamError;
-use crate::grpc::client::{RefreshFn, refresh_and_retry, status_to_axiam_error};
+use crate::grpc::client::{RefreshFn, Refresher, refresh_and_retry, status_to_axiam_error};
 use crate::grpc::r#gen::user_info_service_client::UserInfoServiceClient;
 use crate::grpc::r#gen::{GetUserInfoRequest, GetUserInfoResponse as WireGetUserInfoResponse};
 use crate::grpc::interceptor::AuthInterceptor;
@@ -63,29 +63,53 @@ pub struct UserInfoGrpcClient {
     inner: InnerClient,
     token_manager: Arc<TokenManager>,
     tenant_id: Uuid,
-    refresh_fn: RefreshFn,
+    refresher: Refresher,
 }
 
 impl UserInfoGrpcClient {
     /// Wrap an already-constructed shared [`Channel`] (see
     /// [`crate::grpc::channel::build_channel`]) with the auth/tenant
     /// interceptor. `token_manager` and `refresh_fn` follow the same contract
-    /// as [`crate::grpc::client::AuthzGrpcClient::new`] — share the same
-    /// `TokenManager` instance across transports so a `login()` token is
-    /// visible here.
+    /// as [`crate::grpc::client::AuthzGrpcClient::new`].
     pub fn new(
         channel: Channel,
         token_manager: Arc<TokenManager>,
         tenant_id: Uuid,
         refresh_fn: RefreshFn,
     ) -> Self {
-        let interceptor = AuthInterceptor::new(Arc::clone(&token_manager), tenant_id);
-        let inner = UserInfoServiceClient::with_interceptor(channel, interceptor);
-        Self {
-            inner,
+        Self::build(
+            channel,
             token_manager,
             tenant_id,
-            refresh_fn,
+            Refresher::Supplied(refresh_fn),
+        )
+    }
+
+    /// A client on the session of an `AxiamClient`; see
+    /// [`crate::grpc::AuthzGrpcClient::from_client`].
+    #[cfg(feature = "rest")]
+    pub fn from_client(
+        channel: Channel,
+        client: &crate::client::AxiamClient,
+        tenant_id: Uuid,
+    ) -> Self {
+        let token_manager = Arc::new(client.token_manager().handle());
+        let refresher = Refresher::Shared(Box::new(client.clone()));
+        Self::build(channel, token_manager, tenant_id, refresher)
+    }
+
+    fn build(
+        channel: Channel,
+        token_manager: Arc<TokenManager>,
+        tenant_id: Uuid,
+        refresher: Refresher,
+    ) -> Self {
+        let interceptor = AuthInterceptor::new(Arc::clone(&token_manager), tenant_id);
+        Self {
+            inner: UserInfoServiceClient::with_interceptor(channel, interceptor),
+            token_manager,
+            tenant_id,
+            refresher,
         }
     }
 
@@ -100,10 +124,11 @@ impl UserInfoGrpcClient {
     /// before any wire call). On `UNAUTHENTICATED`, drives the shared
     /// single-flight refresh (§9) and retries exactly once.
     pub async fn get_user_info(&self) -> Result<UserInfo, AxiamError> {
+        let sent = crate::grpc::client::sent(&self.token_manager);
         match self.try_get_user_info().await {
             Ok(resp) => Ok(resp.into()),
             Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(status, || self.try_get_user_info())
+                .refresh_and_retry(sent, status, || self.try_get_user_info())
                 .await
                 .map(Into::into),
             Err(status) => Err(status_to_axiam_error(status)),
@@ -122,6 +147,7 @@ impl UserInfoGrpcClient {
     /// once; see [`crate::grpc::client::refresh_and_retry`].
     async fn refresh_and_retry<T, F, Fut>(
         &self,
+        sent: crate::grpc::client::Sent,
         original: tonic::Status,
         attempt: F,
     ) -> Result<T, AxiamError>
@@ -129,6 +155,13 @@ impl UserInfoGrpcClient {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        refresh_and_retry(&self.token_manager, &self.refresh_fn, original, attempt).await
+        refresh_and_retry(
+            &self.token_manager,
+            &self.refresher,
+            sent,
+            original,
+            attempt,
+        )
+        .await
     }
 }

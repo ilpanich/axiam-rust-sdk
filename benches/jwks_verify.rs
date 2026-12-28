@@ -77,6 +77,7 @@ fn sign(k: &Key) -> String {
     der.extend_from_slice(&k.seed);
     let mut header = Header::new(Algorithm::EdDSA);
     header.kid = Some(k.kid.clone());
+    header.typ = Some("at+jwt".into()); // §10.1 rule 10
     let claims = json!({
         "sub": "3f6b1c8e-0000-4000-8000-000000000001",
         "tenant_id": "3f6b1c8e-0000-4000-8000-000000000002",
@@ -186,7 +187,8 @@ async fn measure(label: &str, keys: &[Key], token_kid: usize) {
         &url::Url::parse(&base).expect("base url"),
     )
     .expect("verifier")
-    .expect_tenant_id(bench_tenant_id());
+    .expect_tenant_id(bench_tenant_id())
+    .expect_audience("axiam:user");
 
     // Warm the cache (and pay the one-off network fetch) before timing.
     for _ in 0..WARMUP {
@@ -221,7 +223,8 @@ async fn measure_concurrent(label: &str, keys: &[Key], token_kid: usize, tasks: 
             &url::Url::parse(&base).expect("base url"),
         )
         .expect("verifier")
-        .expect_tenant_id(bench_tenant_id()),
+        .expect_tenant_id(bench_tenant_id())
+        .expect_audience("axiam:user"),
     );
     for _ in 0..WARMUP {
         verifier.verify(&token).await.expect("token verifies");

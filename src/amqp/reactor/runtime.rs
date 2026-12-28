@@ -227,7 +227,10 @@ impl std::fmt::Debug for ReactorConfig {
     /// in a diagnostic, so it is named but never rendered.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactorConfig")
-            .field("amqp_url", &self.amqp_url)
+            .field(
+                "amqp_url",
+                &crate::amqp::transport::redact_userinfo(&self.amqp_url),
+            )
             .field("tenant_id", &self.tenant_id)
             .field("reactor_id", &self.reactor_id)
             .field("signing_key", &self.signing_key)
@@ -269,7 +272,13 @@ pub struct ReactorConfigBuilder {
 impl std::fmt::Debug for ReactorConfigBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReactorConfigBuilder")
-            .field("amqp_url", &self.amqp_url)
+            .field(
+                "amqp_url",
+                &self
+                    .amqp_url
+                    .as_deref()
+                    .map(crate::amqp::transport::redact_userinfo),
+            )
             .field("tenant_id", &self.tenant_id)
             .field("reactor_id", &self.reactor_id)
             .field("signing_key_set", &self.signing_key.is_some())
@@ -351,6 +360,7 @@ impl ReactorConfigBuilder {
 
     /// Override the ±300 s `issued_at` acceptance window. The same window,
     /// doubled, bounds how long a `nonce` is remembered for replay detection.
+    /// [`Self::build`] refuses one above [`crate::MAX_TOLERANCE`].
     pub fn freshness_skew(mut self, skew: Duration) -> Self {
         self.freshness_skew = Some(skew);
         self
@@ -397,6 +407,12 @@ impl ReactorConfigBuilder {
         // to refuse, not the one to wave through.
         crate::amqp::transport::ensure_amqps(&amqp_url)?;
         self.tls.validate()?;
+        if let Some(key) = &self.signing_key {
+            crate::amqp::hmac::require_key(key.expose())?;
+        }
+        if let Some(skew) = self.freshness_skew {
+            crate::amqp::consumer::require_skew(skew)?;
+        }
         let freshness_skew = self
             .freshness_skew
             .and_then(|d| chrono::Duration::from_std(d).ok())
@@ -1126,7 +1142,7 @@ mod tests {
             hmac_signature: None,
         };
         let canonical = serde_json::to_vec(&message).unwrap();
-        message.hmac_signature = Some(crate::amqp::hmac::sign_payload(key, &canonical));
+        message.hmac_signature = Some(crate::amqp::hmac::sign_payload(key, &canonical).unwrap());
         serde_json::to_vec(&message).unwrap()
     }
 
@@ -1276,7 +1292,10 @@ mod tests {
 
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Allow);
-        assert!(reply.signature_valid(&key), "the reply must be signed");
+        assert!(
+            reply.signature_valid(&key).unwrap(),
+            "the reply must be signed"
+        );
         assert_eq!(reply.key_version, 2);
         assert!(!reply.require_mfa);
 
@@ -1379,7 +1398,7 @@ mod tests {
 
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Mutate);
-        assert!(reply.signature_valid(&key));
+        assert!(reply.signature_valid(&key).unwrap());
         let patch = reply.patch.expect("a patch");
         assert_eq!(patch.get("sub").map(String::as_str), Some("root"));
         assert_eq!(patch.get("ext.department").map(String::as_str), Some("eng"));
@@ -1402,7 +1421,7 @@ mod tests {
         let reply = delivery.published_reply();
         assert_eq!(reply.decision, ReplyDecision::Allow);
         assert!(reply.require_mfa);
-        assert!(reply.signature_valid(&key));
+        assert!(reply.signature_valid(&key).unwrap());
     }
 
     /// §22.13 permits an SDK to refuse this client-side. This one does, which
@@ -1807,6 +1826,35 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret-subkey"));
         assert!(!rendered.contains("115, 117, 112")); // byte-rendered form
+    }
+
+    /// The broker URL carries the broker password; `Debug` must not render it,
+    /// on the builder (which holds any string) or on the built config.
+    #[test]
+    fn debug_output_never_renders_the_broker_password() {
+        for url in [
+            "amqps://reactor:hunter2-password@broker.example.com:5671/vhost",
+            "amqps://reactor:hunter2/pass@word@broker.example.com:5671",
+            "reactor:hunter2-password@broker.example.com",
+        ] {
+            let builder = ReactorConfig::builder().amqp_url(url);
+            let rendered = format!("{builder:?}");
+            assert!(!rendered.contains("hunter2"), "got: {rendered}");
+            assert!(rendered.contains("broker.example.com"), "got: {rendered}");
+        }
+        let config = ReactorConfig::builder()
+            .amqp_url("amqps://reactor:hunter2-password@broker.example.com:5671")
+            .tenant_id(Uuid::nil())
+            .reactor_id(Uuid::nil())
+            .signing_key(Sensitive::new(vec![0u8; 32]))
+            .build()
+            .expect("valid config");
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("hunter2"), "got: {rendered}");
+        assert!(
+            rendered.contains("broker.example.com:5671"),
+            "got: {rendered}"
+        );
     }
 
     #[test]

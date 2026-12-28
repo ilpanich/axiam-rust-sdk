@@ -46,7 +46,7 @@ fn secret() -> Sensitive<String> {
 
 /// Required test 1 + 7: the shared vector verifies when fresh.
 #[test]
-fn shared_vector_verifies_and_exposes_the_delivery_id() {
+fn shared_vector_verifies_by_v1_without_echoing_headers() {
     let header = signature_header(SECRET, TIMESTAMP, BODY);
     let opts = WebhookVerifyOptions::new()
         .now(TIMESTAMP + 12)
@@ -60,11 +60,8 @@ fn shared_vector_verifies_and_exposes_the_delivery_id() {
     assert_eq!(event.timestamp, TIMESTAMP);
     assert_eq!(event.body, BODY);
     assert_eq!(event.event_type, Some("user.created"));
-    assert_eq!(
-        event.delivery_id,
-        Some("018f4c1a-0000-7000-8000-0000000000ab"),
-        "the at-least-once dedup key must be reachable from the result"
-    );
+    // Contract 1.75 rule 10: after v1 there is no delivery id.
+    assert_eq!(event.delivery_id, None);
 }
 
 /// Required test 2: one flipped body byte invalidates the MAC.

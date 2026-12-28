@@ -74,7 +74,10 @@ impl<'c> Webhooks<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::WebhookResponse>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/webhooks`

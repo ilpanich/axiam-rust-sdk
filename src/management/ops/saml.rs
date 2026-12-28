@@ -111,7 +111,10 @@ impl<'c> Saml<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::SamlServiceProvider>, AxiamError> {
-        collect_pages(start, |p| self.list_service_providers(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_service_providers(p)).await
     }
 
     /// `POST /api/v1/tenants/{tenant_id}/saml/service-providers`

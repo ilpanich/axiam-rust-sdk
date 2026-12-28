@@ -61,7 +61,7 @@ impl Verb {
     fn apply(self, client: &AxiamClient, url: url::Url) -> reqwest::RequestBuilder {
         let http = client.http();
         match self {
-            Verb::Get => http.get(url),
+            Verb::Get => client.http_read().get(url),
             Verb::Post => http.post(url),
             Verb::Put => http.put(url),
             Verb::Patch => http.patch(url),
@@ -84,6 +84,21 @@ pub(crate) struct Call<'a> {
     /// The same path with ids substituted, ready to send.
     pub path: String,
     pub query: &'a [(&'static str, String)],
+}
+
+/// Whether the call carries something that must not be presented twice: the
+/// caller's password, a second-factor or ceremony proof, or a one-time token.
+fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bool {
+    matches!(
+        operation,
+        "federation.oidc_callback" | "privacy.cancel_delete" | "privacy.download_export"
+    ) || body
+        .and_then(|body| serde_json::to_value(body).ok())
+        .is_some_and(|body| {
+            ["current_password", "totp_code", "state_token"]
+                .iter()
+                .any(|field| body.get(field).is_some_and(|v| !v.is_null()))
+        })
 }
 
 impl AxiamClient {
@@ -134,18 +149,23 @@ impl AxiamClient {
     {
         // §18.1 rule 4: use-after-close is an error, never a silent reconnect.
         self.ensure_open()?;
-
-        // §27.4 rule 1: no session, no wire call. Letting the request go out
-        // trades a clear local error for a 401 that then enters the §9 guard
-        // and fails there, two indirections from the actual mistake.
-        if self.token_manager().cached_access_token().is_none() {
+        self.ensure_not_logged_out()?;
+        // §9 rule 8: the request belongs to the session it is first sent
+        // under. Read before the token and the cookies are.
+        // Read before the token: a sign-in or logout from here on overtakes
+        // this call, its retries and its replay.
+        let epoch = self.session_epoch();
+        let Some(sent_with) = self.token_manager().cached_access_token() else {
             return Err(AxiamError::auth(format!(
                 "{}: no active session — call login() before using the management API",
                 call.operation
             )));
-        }
+        };
 
         let url = self.management_url(&call.path, call.query)?;
+        // CONTRACT.md §5.2 rule 4: a password or a single-use proof is sent
+        // once, and its `401` starts no refresh.
+        let single_use = is_single_use(call.operation, body);
         // Borrowed once, here: the retry runner's closure is `FnMut`, so it may
         // capture references but can never move the call or the URL into itself.
         let call = &call;
@@ -163,10 +183,10 @@ impl AxiamClient {
                 sleeper: &TokioSleeper,
             };
             runner
-                .run(|attempt| async move { self.management_attempt(call, url, body, attempt).await })
+                .run(|attempt| self.management_attempt(call, url, body, epoch, attempt))
                 .await
         } else {
-            self.management_attempt(call, url, body, 0)
+            self.management_attempt(call, url, body, epoch, 0)
                 .await
                 .map_err(|a| a.err)
         };
@@ -180,10 +200,12 @@ impl AxiamClient {
             // §6.1 rule 6: a device credential has no refresh token, so there
             // is nothing for the guard to spend; the `401` is the answer, and
             // `authenticate_device` again is the recovery.
-            Err(err @ AxiamError::Auth { .. }) if self.holds_bearer_credential() => Err(err),
+            Err(err @ AxiamError::Auth { .. }) if single_use || self.holds_bearer_credential() => {
+                Err(err)
+            }
             Err(AxiamError::Auth { .. }) => {
-                self.refresh().await?;
-                self.management_attempt(call, url, body, 1)
+                self.refresh_in(epoch, Some(sent_with)).await?;
+                self.management_attempt(call, url, body, epoch, 1)
                     .await
                     .map_err(|a| a.err)
             }
@@ -200,6 +222,7 @@ impl AxiamClient {
         call: &Call<'_>,
         url: &url::Url,
         body: Option<&B>,
+        epoch: u64,
         attempt: u32,
     ) -> Result<Vec<u8>, Attempt>
     where
@@ -240,7 +263,10 @@ impl AxiamClient {
             request = request.json(b);
         }
 
-        let response = match request.send().await {
+        // The last step before the request leaves: its session, or nothing
+        // (§9 rules 8 and 10).
+        let jar = self.cookies_of(epoch).map_err(Attempt::bare)?;
+        let response = match AxiamClient::send_on(&jar, request).await {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);

@@ -878,3 +878,29 @@ async fn no_helper_re_exchanges_an_externally_exchanged_token() {
         "an externally exchanged token must never become this client's credential"
     );
 }
+
+/// §15.2 rule 11: the end user's address is sent once, and only when given.
+#[tokio::test]
+async fn client_ip_is_sent_once_and_only_when_given() {
+    for address in [None, Some("2001:db8::1")] {
+        let server = MockServer::start().await;
+        mount_discovery(&server).await;
+        let forms = mount_exchange(
+            &server,
+            ResponseTemplate::new(200).set_body_json(exchange_response(json!({}))),
+        )
+        .await;
+
+        build_client(&server.uri(), true)
+            .token_exchange(TokenExchangeParams {
+                client_ip: address.map(str::to_string),
+                ..TokenExchangeParams::new(Sensitive::new(SUBJECT_TOKEN.into()), ACCESS_TOKEN_TYPE)
+            })
+            .await
+            .expect("exchange succeeds");
+
+        let forms = forms.lock().unwrap();
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0].get("axiam_client_ip").map(String::as_str), address);
+    }
+}

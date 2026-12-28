@@ -107,7 +107,7 @@ pub fn require_auth(args: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// - It must be an `async fn`.
 /// - The application must register `web::Data<AxiamClient>` (used to issue the
-///   check) and `web::Data<JwksVerifier>` (used by the §10 extractor) as app
+///   check) and `web::Data<GuardVerifier>` (used by the §10 extractor) as app
 ///   data.
 /// - Any handler parameters must be simple identifiers (so they can be
 ///   forwarded to the original body).

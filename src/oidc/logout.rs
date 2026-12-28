@@ -34,8 +34,12 @@ pub const MAX_LOGOUT_TOKEN_AGE_SECS: i64 = 300;
 struct LogoutTokenClaims {
     iss: String,
     aud: String,
+    #[serde(deserialize_with = "crate::token::jwks::start")]
     iat: i64,
+    #[serde(deserialize_with = "crate::token::jwks::expiry")]
     exp: i64,
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_start")]
+    nbf: Option<i64>,
     jti: String,
     #[serde(default)]
     sid: Option<String>,
@@ -130,7 +134,7 @@ impl AxiamClient {
                 oauth: None,
                 reason: None,
                 set_reason: None,
-                retry_after: None,
+                retry_after: None, refusal: None,
             }
         })?;
 
@@ -170,9 +174,10 @@ impl AxiamClient {
     /// 4. **`nonce` is absent.** Back-Channel Logout 1.0 §2.4 forbids it,
     ///    and its presence is the documented signature of an ID token being
     ///    replayed. Rejected, not ignored.
-    /// 5. **At least one of `sid`/`sub`.** A token naming neither identifies
-    ///    nothing.
-    /// 6. **`exp` in the future, `iat` recent.**
+    /// 5. **At least one of `sid`/`sub`**, and each one present is a non-empty
+    ///    string. A token naming neither identifies nothing.
+    /// 6. **`exp` in the future, `iat` recent**, and no `nbf` beyond the clock
+    ///    allowance.
     ///
     /// Failure is an [`AxiamError::Auth`] carrying a §12.3 reason code and
     /// **never** echoes the token.
@@ -183,7 +188,27 @@ impl AxiamClient {
     ) -> Result<VerifiedLogoutToken, AxiamError> {
         // 1. Signature (and alg/kid discipline) — reused, not reimplemented.
         let verifier = self.oidc_verifier_for(&configuration.jwks_uri)?;
-        let claims: LogoutTokenClaims = verifier.verify_id_token_signature(token).await?;
+        let payload: Value = verifier.verify_id_token_signature(token).await?;
+        // On the raw payload, where `""` and `null` are still distinct from
+        // absent: a `sid` or `sub` that is present is a non-empty string, even
+        // when the other one is good.
+        for name in ["sid", "sub"] {
+            if payload
+                .get(name)
+                .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+            {
+                return Err(AxiamError::id_token_invalid(
+                    IdTokenFailureReason::InvalidSignature,
+                    format!("logout token {name} is present but not a non-empty string"),
+                ));
+            }
+        }
+        let claims = LogoutTokenClaims::deserialize(payload).map_err(|e| {
+            AxiamError::id_token_invalid(
+                IdTokenFailureReason::InvalidSignature,
+                format!("claim decode failed: {e}"),
+            )
+        })?;
 
         // 2. Issuer / audience.
         if claims.iss != configuration.issuer {
@@ -242,6 +267,12 @@ impl AxiamClient {
             return Err(AxiamError::id_token_invalid(
                 IdTokenFailureReason::TokenExpired,
                 "logout token has expired",
+            ));
+        }
+        if claims.nbf.is_some_and(|nbf| nbf - skew > now) {
+            return Err(AxiamError::id_token_invalid(
+                IdTokenFailureReason::TokenExpired,
+                "logout token is not valid yet (nbf is in the future)",
             ));
         }
         if claims.iat - skew > now {

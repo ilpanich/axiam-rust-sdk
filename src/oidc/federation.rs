@@ -377,11 +377,12 @@ impl AxiamClient {
             }
         }
 
-        let response = self
-            .http()
+        let request = self
+            .http_read()
             .get(url)
-            .header("X-Tenant-ID", self.tenant_header_value())
-            .send()
+            .header("X-Tenant-ID", self.tenant_header_value());
+        let response = self
+            .send_current(request)
             .await
             .map_err(|e| network_err("sso_providers request failed", e))?;
 
@@ -462,7 +463,7 @@ impl AxiamClient {
         };
 
         let response = self
-            .post_federation_json(SSO_OAUTH2_START_PATH, "sso_start_oauth2", &body)
+            .post_federation_json(SSO_OAUTH2_START_PATH, "sso_start_oauth2", &body, None)
             .await?;
 
         let wire: OAuth2StartResponseWire = response
@@ -562,14 +563,17 @@ impl AxiamClient {
         body: &B,
         operation: &str,
     ) -> Result<SsoCompleteResult, AxiamError> {
-        let response = self.post_federation_json_url(url, operation, body).await?;
+        let sign_in = self.sign_in()?;
+        let response = self
+            .post_federation_json_url(url, operation, body, Some(&sign_in))
+            .await?;
 
         let wire: SsoLoginSuccessResponseWire = response
             .json()
             .await
             .map_err(|e| network_err(&format!("failed to parse {operation} response"), e))?;
 
-        crate::rest::auth::absorb_session_cookies(self).await?;
+        crate::rest::auth::absorb_session_cookies(self, sign_in, None).await?;
 
         Ok(SsoCompleteResult {
             user_id: wire.user_id,

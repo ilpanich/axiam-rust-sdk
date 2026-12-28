@@ -72,7 +72,10 @@ impl<'c> Federation<'c> {
         &self,
         start: PageRequest,
     ) -> Result<Vec<models::FederationConfigResponse>, AxiamError> {
-        collect_pages(start, |p| self.list_configs(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_configs(p)).await
     }
 
     /// `POST /api/v1/federation-configs`

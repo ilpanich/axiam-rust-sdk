@@ -69,6 +69,10 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
+This SDK conforms to **contract 1.75** (§34.19), which adds to 1.74 the rules the changelog lists: only
+a `204` is a logout, the webhook header rules, `client_ip` on a token exchange,
+`oauth2_clients().revoke_registration_token`, and provider step-up, link offers and managed links.
+
 This SDK conforms to **contract 1.74**: CONTRACT.md §1–§13 and §6.2, §12.7, §14, §15, §17, §19, §20,
 §21, §22, §23, §24, §25, §26, §27, §28, §28.12, §29, §30, §31, §32, §33, §36, §37 and §38 (browser link), with §32.7 and
 §33.2 signed (including §6.1 mTLS, the §10.1 minimum
@@ -79,14 +83,16 @@ including the four public "Sign in with X" entry points, on the same host object
 The MUST-level §16 (retry policy) and §18 (deterministic shutdown) are implemented and so
 are not named — a MUST is not something an SDK opts into.
 
-§27 is implemented **in full**, both halves: the 206-operation imperative surface *and*
+§27 is implemented **in full**, both halves: the 207-operation imperative surface *and*
 the §27.6 declarative manifest with its §27.7 `manifest!` form. The contract asks an SDK
 that ships only one half to say which; this one ships both. (The manifest has no kind for
 the four namespaces contract 1.54–1.57 added, by the contract's design; `network` from contract
 1.62 is a manifest namespace here — see below.)
 
 **Manifest pruning: not offered in any namespace** (§27.10). `plan` never emits a `Delete`, so
-§27.6.2 item 6 and §27.9's "with pruning on" assertion have nothing to bind here.
+§27.6.2 item 6 and §27.9's "with pruning on" assertion have nothing to bind here. A role
+binding's `Remove` (contract 1.75, §27.6 rule 4) is not pruning: it deletes no role, subject or
+resource.
 
 §6.2, §12.7, §14, §15, §17, §19, §20, §22, §24, §25, §26, §27, §28.12, §29, §30, §31, §32, §32.7,
 §33, §36 and §37 are named rather than folded into the range because they landed after this SDK already
@@ -275,6 +281,7 @@ hard `invalid_grant`.
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .retry_enabled(false)
     .build()?;
 ```
@@ -298,6 +305,44 @@ client.close().await;                  // local teardown only
 assert!(client.can("read", id, None).await.is_err());
 ```
 
+After `close()` the client holds no token and no cookie.
+
+### A change of session (§9 rules 8 to 10)
+
+Each session has its own cookies, CSRF token and refresh. A sign-in replaces them in one step, and
+only once it has succeeded: a failed or MFA-challenged sign-in leaves the earlier session as it was.
+A request, retry, auto-paged listing, manifest operation or device or CIBA polling loop belongs to
+the session it started under. After a sign-in, `logout()` or `close()` it sends nothing more and
+returns `AxiamError::Auth` (a closed client may answer with its own error), and the answer of an
+earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
+returns an error and signs nobody in. Sign-ins are ordered by when they were started: one that
+completes after a later-started one has signed the client in returns `AxiamError::Auth` and is not
+adopted, while a later one that fails does not stop an earlier one; an MFA challenge that arrives
+for an older sign-in is not kept either. A REST call answered `401`, `check_access` and the account
+operations (`mfa_enroll`, `resend_own_verification`, `webauthn_register_start`,
+`list_my_provider_links`) included, refreshes once and is sent again.
+
+A request that carries your current password or a single-use proof (a TOTP code, a WebAuthn
+`state_token`, a provider-link or federation `state`, a reset, verification, setup, export or
+cancellation token) is sent once: its `401` is returned and starts no refresh. A redirect is
+followed only for a `GET`, and only within the origin of the base URL; in a browser, redirects are
+the browser's.
+
+With the credential of `authenticate_device`, `logout()` discards it, sends nothing and succeeds:
+that token names no session. An application that holds a refresh token from CIBA or the device
+grant ends that grant with `revoke`.
+
+**`logout()` ends the local session whatever the server answers** (§9 rule 9): tokens, cookies and
+CSRF token are dropped at once, and until the next sign-in an authenticated call fails without a
+request. It then waits for a REST refresh already on the wire (bounded by the request timeout) and
+signs out what that rotated. When the access token is gone or the server answers `401`, it refreshes
+once for itself and sends the logout. If a refresh already on the wire fails, a `401` included, the
+logout is still sent once with the access token held. Only a `204` of the logout is success: every
+other answer, and a refused refresh of its own, is returned as the error. **After a failed
+`logout()` do not tell the person that they are signed out**: say that the sign-out could not be
+confirmed. In a browser the `httpOnly` cookies belong to the
+browser; only the server's answer expires them.
+
 ### Telemetry hooks (§19)
 
 Wire metrics without this crate depending on any metrics library:
@@ -308,6 +353,7 @@ use axiam_sdk::telemetry::TelemetryEvent;
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .telemetry_hook(|event: &TelemetryEvent| match event {
         TelemetryEvent::RequestEnd { operation, duration, outcome, .. } => {
             metrics::histogram!("axiam.request", duration, "op" => *operation, "outcome" => format!("{outcome:?}"));
@@ -344,6 +390,7 @@ An optional TTL-bounded cache for `check_access` results. **Disabled by default*
 let client = AxiamClient::builder()
     .base_url("https://axiam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .decision_memo_ttl(Duration::from_secs(5))   // 0 = off, which is the default
     .build()?;
 ```
@@ -392,8 +439,16 @@ route guard MUST be told which tenant it is guarding:
 ```rust,ignore
 let verifier = JwksVerifier::new(http, &base_url)?
     .expect_tenant_id(tenant_uuid)      // §10.1 rule 4 — required, fails closed without it
-    .expect_audience("axiam:user");     // §10.1 rule 6 — optional, recommended
+    .expect_audience("axiam:user")      // §10.1 rule 6 — required as well
+    .into_guard()?;                     // refuses here, at startup, without an audience
 ```
+
+The audience is what this service is: `axiam:user` for people, `axiam:m2m` for machines, its own
+identifier for an OAuth2 resource server. Several are accepted with `expect_audiences`, and a
+service that really takes any audience of its tenant says so with `accept_any_tenant_audience()`.
+The guard extractor reads `web::Data<GuardVerifier>`, the type `into_guard` returns. UMA
+permission tokens (RPT) are refused unless the verifier opts in with
+`accept_permission_tokens()`; an accepted one is confined to the permissions it lists.
 
 `JwksVerifier::verify_signature_only_unchecked` is the §10.1 raw signature-only
 primitive, for integrators implementing their own policy. It checks the signature and
@@ -436,6 +491,7 @@ use axiam_sdk::token::revocation::RevocationFeed;
 
 let verifier = JwksVerifier::new(http.clone(), &base_url)?
     .expect_tenant_id(tenant_uuid)
+    .expect_audience("axiam:user")
     .with_revocation_feed(RevocationFeed::new(http, &base_url)?);
 ```
 
@@ -590,8 +646,25 @@ let channel = build_channel("https://axiam.example.com:9443", &GrpcChannelConfig
 # }
 ```
 
-See [`examples/grpc_check_access.rs`](examples/grpc_check_access.rs) for the full
-`AuthzGrpcClient` wiring, including the single-flight refresh guard (§9).
+With the `rest` feature, build the gRPC client from the `AxiamClient`, so that both
+transports are one session:
+
+```rust,ignore
+client.login("user@example.com", password).await?;
+let channel = build_channel(&grpc_url, &client.grpc_channel_config())?;
+let authz = AuthzGrpcClient::from_client(channel, &client, tenant_id);
+```
+
+The client's token is sent, an `UNAUTHENTICATED` answer is refreshed by the client's one
+refresh (§9), and its sign-in, `logout()` and `close()` apply to the gRPC calls too.
+`TokenGrpcClient::from_client` and `UserInfoGrpcClient::from_client` do the same.
+
+`new`, which takes a `TokenManager` and a refresh closure, is for an application that holds
+the tokens itself (a `grpc`-only build). That token manager is **not** the one of any
+`AxiamClient`: `AxiamClient::logout` does not clear it, so call `TokenManager::clear()`, and
+never give both the same refresh token.
+
+See [`examples/grpc_check_access.rs`](examples/grpc_check_access.rs).
 
 ### OIDC / SSO relying-party helpers (`rest`)
 
@@ -632,11 +705,11 @@ let request = client.oidc_begin(&configuration, OidcBeginParams::new("https://ap
 |-----------|--------------|
 | `oidc_discover` | `GET /.well-known/openid-configuration`, cached per origin (≥5 min TTL) with single-flight de-duplication |
 | `oidc_begin` | Pure, local PKCE (S256-only) + `state`/`nonce` generation and authorization-URL construction — **no network I/O** |
-| `oidc_exchange` | `grant_type=authorization_code` — exchanges a code for an [`oidc::OidcTokenSet`], validating any `id_token` against the full §12.4 checklist before returning it |
+| `oidc_exchange` | `grant_type=authorization_code` — exchanges a code for an [`oidc::OidcTokenSet`], validating the `id_token` against the full §12.4 checklist before returning it; an answer without one is refused (`id_token_missing`) |
 | `oidc_refresh` | `grant_type=refresh_token`, under a §9-conformant single-flight guard dedicated to the OAuth2 token namespace (§9 rule 5): a burst of N concurrent callers makes **exactly one** wire call and every caller receives *that* call's outcome (§9 rule 2). Distinct from and never merged with the §1 `refresh()` cookie-session path |
 | `login_client_credentials` | `grant_type=client_credentials` — service-account machine-to-machine login |
 | `introspect` | `POST /oauth2/introspect` (RFC 7662) — requires a confidential client |
-| `revoke` | `POST /oauth2/revoke` (RFC 7009) — idempotent; requires a confidential client |
+| `revoke` | `POST /oauth2/revoke` (RFC 7009) — idempotent; a public client sends its `client_id` alone |
 | `sso_start` | `POST /api/v1/auth/federation/oidc/start` — step 1 of upstream-IdP SSO |
 | `sso_complete` | `POST /api/v1/auth/federation/oidc/callback` — step 2; the session arrives via `Set-Cookie` through the same §4 cookie jar every other REST call uses, and the same post-login sync `login()` runs seeds the token manager and resolves `tenant_id`/`org_id`, so `refresh()`/`logout()` work straight afterwards |
 | `sso_providers` | `GET /api/v1/auth/federation/providers` — which "Sign in with X" buttons to render. The identifiers travel as **query** parameters, not a body. An **empty list is a success**, for an unknown organization, a known one with nothing configured, and a request naming no workspace at all alike (§12.1 note 9): the endpoint is shaped so it cannot enumerate organization slugs, and an SDK that told the three apart would rebuild that oracle |
@@ -1004,8 +1077,10 @@ app's own (usually service-account) `AxiamClient` session is never mistaken for
 the end user.
 
 Register a `web::Data<AxiamClient>` (used to issue the check) and a
-`web::Data<JwksVerifier>` (used by the extractor) as app data, then annotate
-handlers:
+`web::Data<GuardVerifier>` (used by the extractor, built with
+`JwksVerifier::into_guard`) as app data, then annotate
+handlers. The client must be signed in, as an account of the application's own that
+holds `authz:check_as`:
 
 ```rust,ignore
 use axiam_sdk::{require_access, require_auth, require_role, require_scope};
@@ -1164,6 +1239,9 @@ let exchanged = client
   named. There is deliberately no `Option`: a field that can hold "no answer"
   forces the SDK to have one ready, and any answer it picks is the guess §15.7
   forbids. `TokenExchangeParams::new` takes it alongside the subject token.
+- **`client_ip`** is the end user's address as your backend saw it, sent as `axiam_client_ip`
+  (§15.2 rule 11). It is a statement, not evidence: the server records it and decides nothing
+  from it.
 - **No actor token.** Delegation across a trust boundary is unsupported in v1;
   sending one is `invalid_request`, which the SDK will not work around by
   dropping it and re-sending.
@@ -1319,7 +1397,8 @@ let verifier = web::Data::new(
     JwksVerifier::new(http, &base)?
         .expect_tenant_id(uuid::Uuid::nil()) // your tenant
         .expect_audience(metadata.document.resource.clone())
-        .with_resource_metadata_url(metadata.metadata_url.clone())?,
+        .with_resource_metadata_url(metadata.metadata_url.clone())?
+        .into_guard()?,
 );
 
 // 3. Publish the document. Passing `Some(&verifier)` is what lets the SDK check
@@ -1522,11 +1601,21 @@ an omission from this port.
 
 ### Webhook signature verification (`rest` or `amqp`)
 
-AXIAM signs every webhook delivery with a Stripe-style signed timestamp:
-`X-Axiam-Signature: t=<unix_seconds>,v1=<hex>`, where
-`v1 = HMAC-SHA256(secret, "<t>.<raw_body>")`. `verify_webhook` recomputes the
-MAC, compares it in constant time, and applies a two-sided 300-second freshness
-window (CONTRACT.md §13).
+AXIAM signs every webhook delivery:
+
+```text
+X-Axiam-Signature: t=<unix_seconds>,v1=<hex>,v2=<hex>
+v1 = HMAC-SHA256(secret, "<t>.<raw_body>")
+v2 = HMAC-SHA-512(secret, "axiam-webhook-v2\n<t>\n<X-Axiam-Delivery>\n<X-Axiam-Event>\n<raw_body>")
+```
+
+`v2` covers the delivery id and the event type; `v1` covers neither. After a secret change the server signs with
+the new and the previous secret until the grace window ends, so a version may occur twice. `verify_webhook`
+compares in constant time and applies a two-sided 300-second freshness window (CONTRACT.md §13).
+
+Pass the `X-Axiam-Delivery` and `X-Axiam-Event` headers. When your server is AXIAM 1.8.0 or later, switch on
+`require_v2`: without it, somebody who captured a delivery can strip the new signature and replay the body for up
+to five minutes under another delivery id.
 
 ```rust,ignore
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -1540,16 +1629,35 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
     let opts = WebhookVerifyOptions::new()
         .event_type(header("X-Axiam-Event"))
         .delivery_id(header("X-Axiam-Delivery"))
-        .timestamp_header(header("X-Axiam-Timestamp"));
+        .timestamp_header(header("X-Axiam-Timestamp"))
+        .require_v2(true); // AXIAM 1.8.0 or later
 
     // `body` is the UNPARSED request body — see the warning below.
     match verify_webhook(&secret, header("X-Axiam-Signature"), &body, &opts) {
         Ok(event) => {
-            if already_seen(event.delivery_id) {
-                return HttpResponse::Ok().finish(); // at-least-once retry
+            // Set only when v2 was verified: deduplicate on (this webhook, delivery id).
+            let key = event.delivery_id.map(|id| format!("orders-webhook:{id}"));
+            if let Some(key) = &key {
+                // Atomic set-if-absent with a short lease.
+                if !try_claim(key, Duration::from_secs(30)).await {
+                    // Done: 2xx, without doing the work again. In progress: 503.
+                    return if is_done(key).await {
+                        HttpResponse::Ok().finish()
+                    } else {
+                        HttpResponse::ServiceUnavailable().finish()
+                    };
+                }
             }
             let payload: serde_json::Value = serde_json::from_slice(event.body).unwrap();
-            let _ = payload;
+            if handle(payload).await.is_err() {
+                if let Some(key) = &key {
+                    release(key).await; // the retry must be able to claim it
+                }
+                return HttpResponse::InternalServerError().finish(); // let it retry
+            }
+            if let Some(key) = &key {
+                mark_done(key, Duration::from_secs(24 * 3600)).await; // only after the work succeeded
+            }
             HttpResponse::Ok().finish()
         }
         // Never echo the error back to the sender.
@@ -1565,9 +1673,19 @@ async fn receive(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 > (`web::Bytes`, `axum::body::Bytes`, `hyper::body::to_bytes`, …), verify, then
 > parse.
 
-> **Deliveries are at-least-once.** A retry replays a *valid* signature inside
-> the freshness window, so a successful verification does not mean a new event.
-> `X-Axiam-Delivery` is the dedup key — keep a short-lived seen-set.
+> **Deduplication.** The SDK ships no store. The key is the webhook plus `delivery_id`, only from a result
+> verified with `v2`. A key that is **done** is answered `2xx` without doing the work again. One that is
+> **in progress** is answered `503`, so that the sender tries again. A **new** one is claimed atomically with a
+> short lease (set-if-absent, for example Redis `SET NX PX`), then the work is done, then the key is marked done
+> and kept at least as long as the webhook retries and never under 24 hours; release it on failure. The server
+> retries at most `retry_policy.max_retries` times (5 by default, possibly 0), so the lease must be shorter than
+> the retry time that remains. Never key on the signature, `t` or the body. With a `v1` result there is no safe
+> key. Give each webhook its own secret.
+>
+> **Event type after `v1`.** `event_type` is then the string member `event` of the signed body, and AXIAM's user
+> events have no such member, so expect none. Do not read the `X-Axiam-Event` header in its place: `v1` does not
+> sign it, and somebody who captured a delivery could change it (for example `user.created` to `user.deleted`).
+> Upgrade the server to AXIAM 1.8.0 first; then `v2` signs the type.
 
 The `tolerance` (default 300 s) and a `now` injection seam for tests are both on
 `WebhookVerifyOptions`.
@@ -1700,6 +1818,52 @@ Start and complete must use **the same client**: the start response sets the
 administrator's invitation. The native ID-token link (§38 row 3) is not implemented (MAY).
 
 §38.6 posture: Rust | MUST — implemented | MAY — not implemented | MUST — implemented.
+
+### Step-up, the choice of proof and link offers (contract 1.75)
+
+The operations above are unchanged; these are added.
+
+- **One proof, chosen by you.** `start_provider_link_with_proof` and `unlink_provider_with_proof` take a
+  `LinkProof`: `LinkProof::password(...)` or `LinkProof::step_up_token(...)`. The SDK never picks one, keeps one
+  or starts a step-up after a `403`.
+- **Step-up.** `list_my_provider_links` says how the account confirms a change (`step_up`, per link
+  `can_step_up`, and `first_password` when it cannot). An account without a password calls
+  `start_provider_link_step_up`, sends the browser to `authorize_url`, and passes `state` and `code` from the
+  return to `complete_provider_link_step_up` on the same client.
+- **Errors.** A `403` is an `AxiamError::Authz` with `error_code()` `step_up_required` or
+  `step_up_unavailable`, `reason_code()` and `server_message()`. Whether an account without a password can set
+  one by 'forgot password' depends on its providers. Show the server's message, or use `first_password`; do not
+  add advice of your own.
+  What a person can do next depends on the reason code: `sign_in_too_old`, sign out at the provider and try
+  again; `sign_in_time_missing` or `provider_cannot_prove_sign_in`, another linked provider or a password (set
+  with an administrator's help); `managed_by_provider`, only an administrator. A step-up return may carry
+  `error` instead of `code` (`another_identity`, `sign_in_time_missing`, `sign_in_too_old`, `provider_error` or
+  the provider's own): an open set. A refused completion uses up its `state`, and a step-up start for an account
+  that has a password is answered `400`.
+- **Managed accounts.** `MyProviderLinks::managed` is `true` when a provider manages the account: it changes
+  none of its links itself, and the server says so with `403` `managed_by_provider`. Show the server's message
+  and offer no other way. The SDK refuses nothing locally: an administrator's invitation still works.
+- **Link offers.** A federation sign-in (`sso_complete`, `sso_complete_oauth2`, `sso_complete_handoff`) whose
+  address already has an account is still refused with `409`; `AxiamError::link_offer()` may now carry an offer.
+  `get_provider_link_offer` describes it, `decline_provider_link_offer` deletes it and
+  `accept_provider_link_offer` links it after an ordinary sign-in on the same client, second factor included. An
+  offer does not mean that the account has a password. The SDK never signs in, accepts or declines on its own.
+  If your application has its own callback page instead (the SAML and Apple returns), read `axiam_link_offer`
+  beside `error=account_exists`, comparing `state` first.
+
+```rust
+let Err(refused) = client.sso_complete(params).await else { return Ok(()) };
+let Some(offer) = refused.link_offer().cloned() else { return Err(refused) }; // an ordinary refusal
+let who = client.get_provider_link_offer(&offer).await?;
+// Show who.provider_name and BOTH who.external_name and who.external_account
+// before asking for a password.
+client.login(&who.email, &password).await?; // and verify_mfa if asked
+let linked = client.accept_provider_link_offer(&offer, None).await?;
+```
+
+A `409` with `reason_code()` `signed_in_to_another_account` leaves the offer valid: sign in with the other
+account on the same client. Do not call `logout` first; it clears every cookie, the offer's browser binding
+included. `link_offer_invalid` means the offer is gone: start the provider sign-in again.
 
 `mfa_confirm` and `webauthn_register_finish` take a trailing optional `current_password`
 (§5.2 rule 4): required by the server once the account already has a confirmed factor.
@@ -2012,6 +2176,12 @@ let enrollment = client.opaque_enrollment("new password").await?;
 // send `enrollment` as the request's `opaque` field
 ```
 
+The typed management API takes its own type for the same two values, so convert it:
+
+```rust,ignore
+request.opaque = Some(enrollment.into()); // CreateUserRequest
+```
+
 One argument, where the SRP verifier this replaces took four. There is no
 `identity`, no group and no KDF: the server names the ciphersuite and the costs
 in its `register/start` response, and the record binds to a credential
@@ -2051,7 +2221,7 @@ why the ~870 lines of group arithmetic the SRP implementation needed are gone.
 Everything above assumes a populated tenant. `login` signs a user in, `check_access` asks
 about a resource, `verify_webhook` checks a delivery signature — and none of them can
 create the user, declare the resource or register the webhook. `client.management` is the
-part that can: **206 operations across 29 namespaces**, generated from
+part that can: **207 operations across 29 namespaces**, generated from
 `management-registry.json`, which is the whole server API minus what other contract
 sections own and minus organization creation and deletion (§27.0 keeps those out of reach
 of a client library on purpose).
@@ -2148,7 +2318,9 @@ bit-for-bit — so a value reused across several calls needs an explicit `.clone
 tenant is ordinary or its organization's own scope, and is `None` on a row written before
 that scope existed. `MtlsTrustAnchorResponse::trusted_anchors` is `None` when nothing was
 reloaded — which is *not* zero: "the listener trusts no CAs" and "there was no listener to
-ask" are different states, and only one is a problem. `Certificate::bound_service_account_id`
+ask" are different states, and only one is a problem. `restart_required` can be `true` beside
+a number (another listener could not be reloaded), so do not derive one from the other;
+`message` explains. `Certificate::bound_service_account_id`
 is resolved by `certificates().list()` and is `None` on `get`; the SDK does not issue a
 second request to fill it in.
 
@@ -2159,7 +2331,7 @@ the whole `list` — taking down every record on the page over one field of one 
 
 ### Declarative manifests (§27.6, §27.7)
 
-Calling 206 operations one at a time is rarely what an application wants. What it does at
+Calling 207 operations one at a time is rarely what an application wants. What it does at
 start-up, in a migration, or in a test fixture is assert a shape:
 
 ```rust
@@ -2195,11 +2367,14 @@ let report = client.manifest().apply(&desired).await?;
 each spec by its natural key — a user's `username`, a role's `name`, a scope's `name`
 within its resource — and returns the ordered actions that would reconcile the tenant.
 
-- **Nothing outside a manifest's own entities is ever deleted.** A manifest is usually a
-  *subset* of a tenant's truth, and a prune would turn "make sure these three roles exist"
-  into "delete the other forty". There is no prune option, deliberately. The one exception is
-  a role binding's own `Update`: there is no update endpoint, so it is performed as
-  **unassign, then assign**, and between the two calls the subject does not hold the role.
+- **Nothing is ever deleted.** A manifest is usually a *subset* of a tenant's truth, and a
+  prune would turn "make sure these three roles exist" into "delete the other forty". There is
+  no prune option, deliberately.
+- **But `apply` removes role assignments.** For a subject and a role the manifest names
+  together, the scopes it lists are the complete list: an assignment of that role to that
+  subject on any other scope, one made by hand included, is a `Change::Remove` in the plan, and
+  `apply` unassigns it. **Run `plan` first and read it.** See
+  "One role on several scopes" below.
 - **A field the manifest does not state is never a difference**, so `apply` is safe against
   a tenant that also holds hand-made state.
 - **Applying twice converges**: the second plan is all `NoChange`. That is what makes
@@ -2209,16 +2384,52 @@ within its resource — and returns the ordered actions that would reconcile the
   which, execution stops rather than continuing blindly. The one exception is a binding
   `Update`'s own assign half: if it fails, `apply` re-assigns the previous binding and reports
   both outcomes (`Outcome::BindingUpdateFailed { restore }`) — restoring one binding is not a
-  transaction over the other 157 endpoints, which still have no rollback.
+  transaction over the other endpoints, which still have no rollback.
 
 Broken manifests are refused before the first request: dangling keys, duplicate keys, a
 cycle in the resource parent graph, a user that would have to be created with no
-`initial_password`, a role bound twice to one subject (the server keys assignments on
-subject and role and answers `409` to a second), and a global role bound with
+`initial_password`, one role bound twice to one subject on the same resource (or twice
+tenant-wide), two specs of one kind with one natural name (username, group, role or
+service-account name), and a global role bound with
 `inherit: false` (the server answers `400`; §27.6.1 lets an SDK say so first) all fail while
 nothing has been changed. One check cannot run this early: a service account's name is not
 unique on the server, so an ambiguous one — more than one existing account sharing a
 manifest entry's name — is caught only once `plan()`'s own `GET`s have run, and fails there.
+
+#### One role on several scopes (contract 1.75)
+
+```rust,ignore
+assign role editor, to user alice;                  // tenant-wide
+assign role editor, to user alice, at documents;    // and on one resource
+assign role editor, to user alice, at archive, here only;
+```
+
+An assignment is keyed on subject, role and resource. `plan` compares the scopes you list with
+all of the subject's direct assignments of that role:
+
+| Scope | Plan entry | What `apply` does |
+|---|---|---|
+| listed and held, same `inherit` | `NoChange` | nothing |
+| listed and held, other `inherit` | `Update` | unassign, then assign, restored on failure |
+| listed, not held | `Create` | assign |
+| held, not listed | `Remove` | unassign that scope |
+
+A role the subject's `roles` do not name is left alone, and a subject with no roles loses
+nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
+leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
+next `apply` removes. A binding on a resource the same manifest is about to create matches no
+existing assignment. AXIAM's own `404` on an unassign (`error` is `not_found`) means the assignment
+is already gone: `apply` counts it as removed and goes on. Any other `404`, a gateway's for example,
+fails the step. A direct `roles().unassign_from_*` call still fails.
+
+A new assignment carries the `tenant_scope` of the ones the subject already holds; where those
+differ, `plan` fails and you make that assignment with `client.roles().assign_to_*`. A subject
+that does not hold the role yet gets no `tenant_scope`, which in an organization's scope reaches
+**every tenant of the organization**.
+
+**This needs AXIAM 1.8.0 or later.** An older server answers `409` to
+a second scope; `apply` stops there with nothing changed, and every further `apply` does the
+same.
 
 #### The `network` namespace (§27.6.2, contract 1.62)
 
@@ -2310,6 +2521,10 @@ means the subject holds the role exactly as before, `restore: Err(reason)` means
 none and says why. `plan()` reports the binding change itself as `Change::Update`, not only
 `apply()`.
 
+Only a change of `inherit` alone, on the same scope, unassigns before it assigns. **If the
+process ends between the two calls, the subject holds neither binding until the next `apply`.**
+If the role has a `deny` grant, losing it for that time widens the subject's access.
+
 ### Examples
 
 - [`examples/management_basics.rs`](examples/management_basics.rs) — the imperative surface
@@ -2365,7 +2580,11 @@ rules in each method's documentation.
 use axiam_sdk::Sensitive;
 use axiam_sdk::management::models;
 
-// §30 — moving the connection (url, start_tls, bind_dn, trust_anchors_pem) needs the
+// §30 — the attribute mapped to `user_attribute_map.external_id` binds an account to its
+// directory entry, so it must be one users cannot write on their own entry (keep the
+// defaults, `entryUUID` / `objectGUID`).
+//
+// Moving the connection (url, start_tls, bind_dn, trust_anchors_pem) needs the
 // secret again; the SDK keeps no copy.
 client.directory().update(&models::UpdateDirectoryConfig {
     url: Some("ldaps://dc2.corp.example".into()),
@@ -2466,7 +2685,17 @@ not return.
 
 The replay store is pluggable (`SsfReceiverConfig::replay_store`). The default
 `MemoryReplayStore` is one process's memory, bounded in time — each `jti` is kept for the
-replay window — and **unbounded in count**: nothing caps how many it holds meanwhile.
+replay window plus ten minutes — and **unbounded in count**: nothing caps how many it holds
+meanwhile. It forgets everything when the process restarts and is not shared between
+instances, so a SET captured inside the window can be accepted once more after a restart, or
+by another instance. A receiver that acts on `session-revoked` or `credential-change` should
+use a store that persists and is shared.
+
+A SET's `iat` is bounded on both sides: no older than the replay window (seven days by
+default) and at most 300 seconds ahead. The receiver therefore **needs a synchronized
+clock**; with one more than 300 s slow it refuses every new event, and the transmitter drops
+what is refused. `SsfReceiver::with_clock` and `MemoryReplayStore::with_clock` inject a clock
+in tests.
 
 A store has three answers — seen, not seen, **cannot answer** — and
 `ReplayStore::check_and_record` returns `Result<bool, ReplayStoreError>` to give all three
@@ -2565,14 +2794,23 @@ server completes the handshake.
 
 ### Post-quantum key exchange (contract 1.70, CONTRACT.md §6.2)
 
-Every TLS connection this SDK dials itself offers the hybrid group **`X25519MLKEM768`**
-(ML-KEM-768 + X25519) as its **first** TLS 1.3 key-exchange preference, with or without a §6.1
-client certificate, and keeps X25519 (sent as a second key share in the same `ClientHello`, so a
-classical server answers without a `HelloRetryRequest`) and P-256 as fallbacks. It never
-*requires* the group: a server that does not select it gets a classical handshake and nothing
-fails. There is no "require post-quantum" switch. AXIAM's own listeners (1.5.0) support the
-group, and rustls picks the first group *in the client's order*, so these connections are
-post-quantum end to end; a broker or proxy in front of AXIAM negotiates whatever it supports.
+Every TLS connection this SDK dials itself, with or without a §6.1 client certificate, offers
+these TLS 1.3 key-exchange groups in this order (§6.2 rules 1 and 7):
+**`X25519MLKEM768`**, `SecP256r1MLKEM768`, X25519, `SecP384r1MLKEM1024`, P-256, P-384. A key share
+is sent for the first and for X25519 (so a classical X25519 server answers without a
+`HelloRetryRequest`); the two further hybrids are for a peer limited to the NIST curves, which asks
+for them with a `HelloRetryRequest`. The pure ML-KEM groups are not offered. No group is
+*required*: a server that selects no hybrid gets a classical handshake and nothing fails. AXIAM's
+own listeners (1.5.0) support `X25519MLKEM768`, and rustls picks the first group *in the client's
+order*, so these connections are post-quantum end to end; a broker or proxy in front of AXIAM
+negotiates whatever it supports.
+
+**`prefer_strongest_kex`** (§6.2 rule 8, off by default) orders `SecP384r1MLKEM1024` first:
+`AxiamClient::builder().prefer_strongest_kex()` for REST and the gRPC channels built from that
+client, `GrpcChannelConfig::prefer_strongest_kex` and `AmqpTlsConfig::prefer_strongest_kex` for
+ones you configure yourself. It is per client, fails no handshake that would otherwise succeed,
+and costs a larger first flight (about 1.7 KB), or one more round trip against a server that does
+not select the group. Neither order is FIPS mode, FIPS compliance or a certification.
 
 | Transport | TLS stack | Offers `X25519MLKEM768` from | Below that floor |
 |---|---|---|---|
@@ -2583,8 +2821,12 @@ post-quantum end to end; a broker or proxy in front of AXIAM negotiates whatever
 **How, without global state.** Each transport builds its own rustls `ClientConfig` with
 `builder_with_provider`, from a *copy* of the provider it would otherwise have used — the
 process-default `CryptoProvider` if the application installed one, else aws-lc-rs (REST, AMQP) or
-*ring* (gRPC, which therefore still signs as before; see §34.15 below) — with `X25519MLKEM768`
-moved first, taken from aws-lc-rs when the provider has none (ring never does). The SDK never
+*ring* (gRPC, which therefore still signs as before; see §34.15 below) — with the groups put in
+the order above, any hybrid the provider lacks taken from aws-lc-rs (ring has none). **This
+overrides a deliberate restriction:** an application that installed a process-default provider with a
+shorter group list (P-384 only, say) still gets X25519, P-256 and the hybrid groups added to this
+SDK's connections. Only a FIPS-mode provider without `X25519MLKEM768` is left as it is, and none is
+added to one that has it. The SDK never
 calls `CryptoProvider::install_default` (lapin's own rustls backend would have, on first connect;
 the SDK no longer uses that path) and never modifies a client, channel or connection you built.
 One provider is left as it is: a FIPS-mode provider that does not list the group, since adding
@@ -2614,6 +2856,7 @@ use axiam_sdk::client::AxiamClient;
 let client = AxiamClient::builder()
     .base_url("https://iam.example.com")?
     .tenant_slug("acme")
+    .org_slug("acme")
     .build()?;
 assert!(client.post_quantum_kex_available().rest);
 client.login("user@example.com", "password").await?;
@@ -2622,7 +2865,7 @@ println!("{:?}", client.negotiated_key_exchange_group()); // Some("X25519MLKEM76
 # Ok(()) }
 ```
 
-`tests/pq_kex_test.rs` runs the three §6.2 tests on all three transports against in-process
+`tests/pq_kex_test.rs` runs the §6.2 tests on all three transports against in-process
 rustls/aws-lc-rs TLS 1.3 servers — hybrid-only (asserted according to the query: success and
 `X25519MLKEM768` where it says `true`, a refused handshake where it says `false`), X25519-only,
 and no process-default provider before or after — so CI needs no OpenSSL 3.5 or Go.
@@ -2863,3 +3106,19 @@ pre-generated into the published tarball.
 `testdata/v2_reference_vectors.json` is generated by the AXIAM server's AMQP sign path and
 vendored here verbatim. It pins this SDK's HMAC implementation byte-for-byte to the server's
 (CONTRACT.md §8); re-vendor it from the server repository whenever §8 changes.
+
+## Server behaviour to know (AXIAM 1.8.0 or later)
+
+- **Strict revocation over gRPC** refuses what REST refuses, with `UNAUTHENTICATED`: a user's token
+  whose session is over or cannot be read (it fails closed), and a user's token that names no
+  session, such as one of the device grant.
+- **`prompt` and `max_age=0`.** For a client registered to honour them, an authorization request
+  can end in `login_required`. Do not retry it automatically, and never send `axiam_login_hop` or
+  `axiam_consent_hop`.
+- **OPAQUE and the password sign-in.** If you fall back from a failed OPAQUE exchange to a password
+  sign-in, one mistyped password counts as **two** failed attempts.
+- **Apple sign-in settings.** Setting or clearing `apple_team_id` / `apple_key_id` on a federation
+  configuration needs `client_secret` in the same request, else `400`.
+- **Lock reports.** While a report is open, a `users.update` that sets `status` to `Active` or
+  `PendingVerification` answers `409`, as `users.unlock` does. After an unlock do not assume that
+  the account is `Active`: read `account_status` of the answer.

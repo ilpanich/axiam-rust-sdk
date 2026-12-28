@@ -15,6 +15,7 @@ pub mod refresh_guard;
 pub mod revocation;
 
 pub use jwks::Claims;
+pub use jwks::RptPermission;
 // §10.1 rule 9 (contract 1.15). Ungated alongside `Claims`, because
 // `Claims::verify_certificate_binding` is pure claim logic a
 // `--no-default-features` consumer must be able to apply.
@@ -27,7 +28,7 @@ pub use jwks::PresentedProofs;
 #[cfg(any(feature = "rest", feature = "actix"))]
 pub use jwks::certificate_thumbprint_s256;
 #[cfg(any(feature = "rest", feature = "actix"))]
-pub use jwks::{CLOCK_SKEW_LEEWAY_SECS, JwksVerifier};
+pub use jwks::{CLOCK_SKEW_LEEWAY_SECS, GuardVerifier, JwksVerifier};
 pub use manager::TokenManager;
 
 // §21.7.2 (contract 1.16). `verify_dpop_proof` returns the proof key's

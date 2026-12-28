@@ -64,7 +64,10 @@ impl<'c> Roles<'c> {
     /// if `total` disagrees, so a misreporting server costs one wasted request
     /// rather than an unbounded loop.
     pub async fn list_all(&self, start: PageRequest) -> Result<Vec<models::Role>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/roles`
@@ -166,6 +169,7 @@ impl<'c> Roles<'c> {
         role_id: Uuid,
         body: &models::AssignRoleToUserRequest,
     ) -> Result<(), AxiamError> {
+        crate::management::checks::user_tenant_scope_not_empty(body)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "roles.assign_to_user",
@@ -230,6 +234,7 @@ impl<'c> Roles<'c> {
         role_id: Uuid,
         body: &models::AssignRoleToGroupRequest,
     ) -> Result<(), AxiamError> {
+        crate::management::checks::group_tenant_scope_not_empty(body)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "roles.assign_to_group",
@@ -354,6 +359,7 @@ impl<'c> Roles<'c> {
         role_id: Uuid,
         body: &models::AssignRoleToServiceAccountRequest,
     ) -> Result<(), AxiamError> {
+        crate::management::checks::service_account_tenant_scope_not_empty(body)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "roles.assign_to_service_account",

@@ -78,6 +78,7 @@ fn auth(message: impl Into<String>) -> AxiamError {
         reason: None,
         set_reason: None,
         retry_after: None,
+        refusal: None,
     }
 }
 
@@ -245,6 +246,7 @@ fn expected_alg(jwk: &serde_json::Value) -> Result<Algorithm, AxiamError> {
 struct DpopClaims {
     htm: Option<String>,
     htu: Option<String>,
+    #[serde(default, deserialize_with = "crate::token::jwks::optional_start")]
     iat: Option<i64>,
     jti: Option<String>,
     ath: Option<String>,
@@ -267,7 +269,7 @@ pub struct DpopRequest<'a> {
     /// check 10 here; omitting it means the caller must do that comparison
     /// itself, which `Claims::verify_token_binding` does.
     pub expected_jkt: Option<&'a str>,
-    /// The `iat` window, both directions.
+    /// The `iat` window, both directions. At most [`crate::MAX_TOLERANCE`].
     pub leeway_secs: u64,
     /// Override for the current UNIX time, for tests.
     pub now_unix: Option<u64>,
@@ -311,6 +313,11 @@ pub fn verify_dpop_proof(
     request: &DpopRequest<'_>,
     jti_store: &dyn JtiStore,
 ) -> Result<String, AxiamError> {
+    if request.leeway_secs > crate::MAX_TOLERANCE.as_secs() {
+        return Err(auth(
+            "DpopRequest::leeway_secs is above the maximum of 365 days (axiam_sdk::MAX_TOLERANCE)",
+        ));
+    }
     if proof.is_empty() {
         return Err(auth("DPoP proof is missing or empty"));
     }
@@ -386,6 +393,13 @@ pub fn verify_dpop_proof(
     let claims = decode::<DpopClaims>(proof, &key, &validation)
         .map_err(|e| auth(format!("DPoP proof signature or claims are invalid: {e}")))?
         .claims;
+    // `exp` and `nbf` play no part in a proof, but a mistyped one is refused
+    // rather than skipped.
+    if let Ok(raw) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(proof)
+        && let Some(name) = crate::token::jwks::bad_time_claim(&raw.claims)
+    {
+        return Err(auth(format!("DPoP proof {name} is not a time")));
+    }
 
     // Check 5 — htm.
     let htm = claims.htm.as_deref().unwrap_or_default();
@@ -458,7 +472,10 @@ pub fn verify_dpop_proof(
     }
     let expires_at = u64::try_from(iat)
         .unwrap_or(0)
-        .saturating_add(request.leeway_secs);
+        .saturating_add(request.leeway_secs)
+        // The proof is still accepted at `iat + leeway`, and a store drops an
+        // entry once its expiry is reached.
+        .saturating_add(1);
     if !jti_store.claim(jti, expires_at) {
         return Err(auth("DPoP proof jti has already been used (replay)"));
     }

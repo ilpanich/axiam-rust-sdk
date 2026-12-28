@@ -444,3 +444,144 @@ async fn unauthenticated_refreshes_the_callers_token_and_retries_once() {
     assert_eq!(seen[1].0, "Bearer rotated-caller-token");
     assert_eq!(seen[1].1, INSPECTED_TOKEN);
 }
+
+// ---------------------------------------------------------------------------
+// §9 rule 8 on the caller's token
+// ---------------------------------------------------------------------------
+
+/// A refresh held on the wire until released, counting its calls.
+#[derive(Clone, Default)]
+struct HeldRefresh {
+    calls: Arc<AtomicUsize>,
+    arrived: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl HeldRefresh {
+    fn refresh_fn(&self) -> axiam_sdk::grpc::RefreshFn {
+        let held = self.clone();
+        Arc::new(move |_refresh: String| {
+            let held = held.clone();
+            Box::pin(async move {
+                held.calls.fetch_add(1, Ordering::SeqCst);
+                held.arrived.notify_one();
+                held.release.notified().await;
+                Ok(RefreshedTokens {
+                    access: Sensitive::new("rotated-caller-token".to_string()),
+                    refresh: Some(Sensitive::new("rotated-refresh".to_string())),
+                    exp: Some(9_999_999_999),
+                    tenant_id: None,
+                })
+            })
+        })
+    }
+}
+
+async fn held_client(script: &Script, held: &HeldRefresh) -> (Arc<TokenManager>, TokenGrpcClient) {
+    let addr = serve(script.clone()).await;
+    let manager = Arc::new(TokenManager::new());
+    manager
+        .set_tokens(
+            Sensitive::new(CALLER_TOKEN.to_string()),
+            Some(Sensitive::new("refresh".to_string())),
+            Some(9_999_999_999),
+            None,
+        )
+        .await;
+    let channel =
+        build_channel(&format!("http://{addr}"), &GrpcChannelConfig::default()).expect("channel");
+    let client = TokenGrpcClient::new(channel, manager.clone(), Uuid::new_v4(), held.refresh_fn());
+    (manager, client)
+}
+
+fn expired_once() -> Script {
+    Script {
+        valid: true,
+        fire_unauthenticated: true,
+        ..Script::default()
+    }
+}
+
+/// A cancelled leader does not abort the refresh: the next caller joins it,
+/// on both operations.
+#[tokio::test]
+async fn a_cancelled_caller_does_not_take_the_refresh_with_it() {
+    for introspect in [false, true] {
+        let (script, held) = (expired_once(), HeldRefresh::default());
+        let (manager, client) = held_client(&script, &held).await;
+        let leader = client.clone();
+        let leader = tokio::spawn(async move {
+            if introspect {
+                leader.introspect_token(&inspected()).await.map(|_| ())
+            } else {
+                leader.validate_token(&inspected()).await.map(|_| ())
+            }
+        });
+        held.arrived.notified().await;
+        leader.abort();
+        let _ = leader.await;
+
+        held.release.notify_one();
+        // A second release, so that an aborted-and-restarted refresh would
+        // finish too and show up as a second call rather than as a hang.
+        held.release.notify_one();
+        let rotated = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while manager.cached_access_token().map(|t| t.expose().clone())
+                != Some("rotated-caller-token".to_string())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            rotated.is_ok(),
+            "introspect={introspect}: the refresh was lost"
+        );
+        assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// `clear` or `set_tokens` overtaking a refresh: the refresh is discarded, the
+/// waiting call fails and is not replayed under the new token. `clear`, the
+/// sign-out, waits for the refresh to end; a new login does not.
+#[tokio::test]
+async fn a_replaced_session_fails_the_waiting_call_without_a_replay() {
+    for new_login in [false, true] {
+        let (script, held) = (expired_once(), HeldRefresh::default());
+        let (manager, client) = held_client(&script, &held).await;
+        let waiting = client.clone();
+        let waiting = tokio::spawn(async move { waiting.validate_token(&inspected()).await });
+        held.arrived.notified().await;
+
+        let writer = manager.clone();
+        let mut write = tokio::spawn(async move {
+            if new_login {
+                writer
+                    .set_tokens(Sensitive::new("token-b".into()), None, None, None)
+                    .await;
+            } else {
+                writer.clear().await;
+            }
+        });
+        let wait = std::time::Duration::from_millis(if new_login { 5000 } else { 200 });
+        let early = tokio::time::timeout(wait, &mut write).await;
+        held.release.notify_one();
+        assert_eq!(
+            early.is_ok(),
+            new_login,
+            "new_login={new_login}: who waits for the refresh"
+        );
+        if !new_login {
+            write.await.expect("join");
+        }
+
+        let result = waiting.await.expect("join");
+        assert!(
+            matches!(result, Err(AxiamError::Auth { .. })),
+            "new_login={new_login}: {result:?}"
+        );
+        assert_eq!(script.calls.load(Ordering::SeqCst), 1, "no replay");
+        let now = manager.cached_access_token().map(|t| t.expose().clone());
+        assert_eq!(now.as_deref(), new_login.then_some("token-b"));
+    }
+}

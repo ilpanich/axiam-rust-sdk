@@ -68,7 +68,10 @@ impl<'c> Groups<'c> {
     /// if `total` disagrees, so a misreporting server costs one wasted request
     /// rather than an unbounded loop.
     pub async fn list_all(&self, start: PageRequest) -> Result<Vec<models::Group>, AxiamError> {
-        collect_pages(start, |p| self.list(p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list(p)).await
     }
 
     /// `POST /api/v1/groups`
@@ -173,7 +176,10 @@ impl<'c> Groups<'c> {
         group_id: Uuid,
         start: PageRequest,
     ) -> Result<Vec<models::UserResponse>, AxiamError> {
-        collect_pages(start, |p| self.list_members(group_id, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_members(group_id, p)).await
     }
 
     /// `POST /api/v1/groups/{group_id}/members`
@@ -262,7 +268,10 @@ impl<'c> Groups<'c> {
         group_id: Uuid,
         start: PageRequest,
     ) -> Result<Vec<models::ServiceAccountResponse>, AxiamError> {
-        collect_pages(start, |p| self.list_service_accounts(group_id, p)).await
+        let client = self.client.pinned();
+        let mut pinned = *self;
+        pinned.client = &client;
+        collect_pages(start, |p| pinned.list_service_accounts(group_id, p)).await
     }
 
     /// `POST /api/v1/groups/{group_id}/service-accounts`
