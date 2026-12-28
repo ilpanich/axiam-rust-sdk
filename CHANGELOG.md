@@ -7,10 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-28
+
 ### Added
 
 - `From<OpaqueEnrollment>` for `management::models::OpaqueEnrollment`, the type
   `CreateUserRequest::opaque` takes: `request.opaque = Some(enrollment.into())`.
+
+- `AuthzGrpcClient::from_client`, `TokenGrpcClient::from_client` and
+  `UserInfoGrpcClient::from_client` (features `rest` and `grpc`): a gRPC client on the session of an
+  `AxiamClient`, with one token and one refresh for both transports, ended by the client's
+  `logout`. The documentation of `new` asked for the client's own `TokenManager`, which an
+  application cannot reach: a manager given to `new` is separate, `AxiamClient::logout` does not
+  clear it, and it must not be given the client's refresh token.
+
+- `GuardVerifier`, `JwksVerifier::into_guard`, `expect_audiences`, `accept_any_tenant_audience`,
+  `accept_permission_tokens`, `expected_audiences`; `Claims::permissions` and
+  `AxiamUser::permissions`.
+- `SsfReceiver::with_clock`, `MemoryReplayStore::with_clock`.
+- TLS offers `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` as well as `X25519MLKEM768`;
+  `AxiamClientBuilder::prefer_strongest_kex` orders `SecP384r1MLKEM1024` first.
+- A manifest binds one role on several scopes of one subject; `Change::Remove`,
+  `Outcome::Removed`. Two entries with one natural name are refused before any request.
+
+- Convert an OPAQUE enrolment for user requests
+
+- Vendor the final contract 1.75; client_ip and registration-token revocation
+
+- MyProviderLinks::managed; document what a person can do next (contract 1.75)
+
+- step-up, proof choice and link offers (contract 1.75)
+
+- Verify the v2 signature (H-131, CA-08)
+
+- Build a gRPC client on the session of an AxiamClient
+
+- Bind one role on several scopes in the manifest (RS-1)
+
+- Offer the NIST-curve hybrids and prefer_strongest_kex (PQ-1)
 
 ### Fixed: an empty tenant scope is refused, not dropped (CONTRACT §5.2.3 rule 1)
 
@@ -189,14 +223,115 @@ Read these before upgrading; several calls that used to succeed now fail.
 - **Management manifests refuse two resources of one name under one parent**, on the server (where
   `plan` took the first) and in the manifest.
 
-### Added
+### Changed
 
-- `AuthzGrpcClient::from_client`, `TokenGrpcClient::from_client` and
-  `UserInfoGrpcClient::from_client` (features `rest` and `grpc`): a gRPC client on the session of an
-  `AxiamClient`, with one token and one refresh for both transports, ended by the client's
-  `logout`. The documentation of `new` asked for the client's own `TokenManager`, which an
-  application cannot reach: a manager given to `new` is separate, `AxiamClient::logout` does not
-  clear it, and it must not be given the client's refresh token.
+- Say that clear() only waits for the lock
+
+- Cookies keeps one doc comment, so its link resolves on Rust 1.89
+
+- Generated keys, nonces and passwords, no sign-in result in output (CodeQL)
+
+- Timeouts a loaded machine does not reach
+
+- Vendor contract 1.75 with the passed empty tenant scope rule
+
+- Put each summary on its own function; the message redacts a link offer
+
+- Name the server version as AXIAM 1.8.0 or later
+
+- Describe what is sent once and what is redirected
+
+- Cover TokenGrpcClient::from_client
+
+- Say what an interrupted change of inherit leaves behind
+
+- Say that sign-in and session renewal do not work in a browser
+
+- Drop a redundant intra-doc link target
+
+- State what abandons a refresh, what pq overrides and what wasm ignores
+
+- Bring examples, benchmark, README and changelog up to the 1.75 changes
+
+### Fixed
+
+- Clippy and rustdoc of Rust 1.101
+
+- Never carry an empty tenant scope as absent, nor send an empty Cookie header
+
+- A sign-in sends nothing of the previous session; refuse an empty tenant scope
+
+- X25519 before SecP384r1MLKEM1024, so it gets the second key share (contract 1.75)
+
+- An element without '=' is a key with no value; 40 vectors (contract 1.75)
+
+- Only a 204 is success; a logout drops the binding cookie (contract 1.75)
+
+- Count only AXIAM's own 404 as removed; review fixes
+
+- Treat a 404 on unassign as removed (S2-R6)
+
+- Let a public client revoke a token
+
+- Log out a device credential without a request
+
+- Do not keep the challenge of an older sign-in
+
+- Refresh the account operations once on a 401
+
+- Send a password or a single-use proof once
+
+- Follow no redirect except for a GET
+
+- Drop the tokens of a poll answered after a session change
+
+- Refuse a code exchange answered without an id_token
+
+- Order sign-ins by when they were started
+
+- Do not take an unsent or failed refresh for an ended session
+
+- Let an application's refresh finish when the session changes
+
+- Refuse two manifest resources of one name under one parent
+
+- Give each session its own state, and end it on any change
+
+- Keep a request in its own session, and end it on any logout
+
+- Keep a jti and a nonce through the last accepted instant
+
+- Show prefer_strongest_kex in AmqpTlsConfig's Debug; test a cancelled waiter
+
+- One audience with a metadata URL, one UUID form in an RPT
+
+- Refuse a tolerance or replay window above 365 days
+
+- Check sid, sub and nbf on logout tokens, and nbf on SETs
+
+- Never let a late refresh bring a session back
+
+- Run the gRPC token client's refresh detached too
+
+- Keep the amqp-only build free of dead code (H-059)
+
+- Rewrite the cancelled-leader test for the detached refresh
+
+- Bound a SET's age on both sides (H-116)
+
+- Let a shared refresh outlive a cancelled caller
+
+- Accept fractional time claims, rounded inwards
+
+- Refuse an empty AMQP key, a token without sub, bad times
+
+- Use a JWK only when its alg is EdDSA (CA-07)
+
+- Make a guard state its audience and refuse RPTs (H-059)
+
+- Refuse an empty webhook secret (H-046)
+
+- Keep broker credentials out of errors and Debug output (H-075)
 
 ### Security
 
@@ -243,17 +378,6 @@ Read these before upgrading; several calls that used to succeed now fail.
   `ReactorConfig`, `ReactorConfigBuilder` and `AmqpTlsConfig` no longer renders the broker password or
   the client private key (H-075).
 - `verify_webhook` refuses an empty secret with `WebhookVerifyError::SignatureMismatch` (H-046).
-
-### Added
-
-- `GuardVerifier`, `JwksVerifier::into_guard`, `expect_audiences`, `accept_any_tenant_audience`,
-  `accept_permission_tokens`, `expected_audiences`; `Claims::permissions` and
-  `AxiamUser::permissions`.
-- `SsfReceiver::with_clock`, `MemoryReplayStore::with_clock`.
-- TLS offers `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` as well as `X25519MLKEM768`;
-  `AxiamClientBuilder::prefer_strongest_kex` orders `SecP384r1MLKEM1024` first.
-- A manifest binds one role on several scopes of one subject; `Change::Remove`,
-  `Outcome::Removed`. Two entries with one natural name are refused before any request.
 
 ## [1.7.1] - 2026-12-22
 
