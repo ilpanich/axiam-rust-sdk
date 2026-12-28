@@ -231,6 +231,12 @@ impl<'c> Manifest<'c> {
     ///
     /// Re-running after fixing the cause is the recovery path, and is safe:
     /// applying twice converges (§27.6 rule 6).
+    ///
+    /// Dropping the returned future stops the run, with one exception: a role
+    /// binding `Update` (unassign, then assign, then on failure restore) that
+    /// has started still runs to its end, in a task of its own, so that the
+    /// subject is not left without the role. Nobody receives its result; `plan`
+    /// again to see it. It cannot outlive the process or the async runtime.
     pub async fn apply(&self, manifest: &ManagementManifest) -> Result<ApplyReport, AxiamError> {
         validate(manifest)?;
         // Every request belongs to the session this started in (§9 rule 10).
@@ -1543,47 +1549,16 @@ impl<'c> Manifest<'c> {
                     &subject,
                     subject_kind.noun(),
                 )?;
-                let resource_id = previous.resource_id;
-
-                // There is no update endpoint: unassign, then assign. A failed
-                // unassign changes nothing and is an ordinary failure.
-                let removed = self
-                    .unassign_for_plan(subject_kind, role_id, subject_id, previous.resource_id)
-                    .await?;
-                if let Err(error) = self
-                    .assign(
-                        subject_kind,
-                        role_id,
-                        subject_id,
-                        resource_id,
-                        inherit,
-                        // Carried across unchanged: the manifest is silent on
-                        // it, and dropping it would widen the subject's reach.
-                        previous.tenant_scope.clone(),
-                    )
-                    .await
-                {
-                    // Nothing was removed by this run: nothing to restore.
-                    if !removed {
-                        return Err(StepError::NothingHeld(error));
-                    }
-                    // §27.6.1 item 2: the subject now holds no such role. Put
-                    // the previous binding back, and report both results.
-                    let restore = self
-                        .assign(
-                            subject_kind,
-                            role_id,
-                            subject_id,
-                            previous.resource_id,
-                            previous.inherit,
-                            previous.tenant_scope,
-                        )
-                        .await;
-                    return Err(StepError::Rebind(Box::new(RebindFailure {
-                        error,
-                        restore,
-                    })));
-                }
+                // A task of its own: dropping `apply` after the unassign must
+                // not leave the subject without the role.
+                let client = self.client.clone();
+                crate::detached::run_detached(async move {
+                    let this = Manifest { client: &client };
+                    Ok(this
+                        .rebind(subject_kind, role_id, subject_id, inherit, previous)
+                        .await)
+                })
+                .await??;
             }
             Step::CreateServiceAccount {
                 key,
@@ -1625,6 +1600,60 @@ impl<'c> Manifest<'c> {
     ///
     /// `inherit` reaches the wire only as `false` (§27.13 S-10 rule 1), so an
     /// inheritable assignment's body stays byte-for-byte a pre-1.51 body.
+    /// §27.6.1 item 2, the `Update` of a binding: unassign, assign, and on a
+    /// failed assign restore what was there. Run through `run_detached`.
+    async fn rebind(
+        &self,
+        subject_kind: Subject,
+        role_id: Uuid,
+        subject_id: Uuid,
+        inherit: bool,
+        previous: Held,
+    ) -> Result<(), StepError> {
+        let resource_id = previous.resource_id;
+
+        // There is no update endpoint: unassign, then assign. A failed
+        // unassign changes nothing and is an ordinary failure.
+        let removed = self
+            .unassign_for_plan(subject_kind, role_id, subject_id, resource_id)
+            .await?;
+        if let Err(error) = self
+            .assign(
+                subject_kind,
+                role_id,
+                subject_id,
+                resource_id,
+                inherit,
+                // Carried across unchanged: the manifest is silent on
+                // it, and dropping it would widen the subject's reach.
+                previous.tenant_scope.clone(),
+            )
+            .await
+        {
+            // Nothing was removed by this run: nothing to restore.
+            if !removed {
+                return Err(StepError::NothingHeld(error));
+            }
+            // The subject now holds no such role. Put the previous
+            // binding back, and report both results.
+            let restore = self
+                .assign(
+                    subject_kind,
+                    role_id,
+                    subject_id,
+                    previous.resource_id,
+                    previous.inherit,
+                    previous.tenant_scope,
+                )
+                .await;
+            return Err(StepError::Rebind(Box::new(RebindFailure {
+                error,
+                restore,
+            })));
+        }
+        Ok(())
+    }
+
     async fn assign(
         &self,
         kind: Subject,

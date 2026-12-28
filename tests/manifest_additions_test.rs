@@ -14,6 +14,7 @@
 mod management_support;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axiam_sdk::management::manifest::{
     Change, GroupSpec, ManagementManifest, ManagementPlan, Outcome, ResourceSpec, RoleBinding,
@@ -61,6 +62,10 @@ struct State {
     not_found_body: Option<String>,
     /// Key assignments on (subject, role) alone, as a server older than AXIAM 1.8.0 did.
     pre_175: bool,
+    /// Refuse the next assign with a 400, whatever it names.
+    refuse_next_assign: bool,
+    /// Answer role writes of this method late. The write itself is applied at once.
+    answer_late: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -171,7 +176,13 @@ impl Respond for Tenant {
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let method = req.method.as_str();
         let mut s = self.state();
-        match (method, segments.as_slice()) {
+        let late = match s.answer_late {
+            Some(m) if m == method && segments.first() == Some(&"roles") => {
+                Duration::from_millis(500)
+            }
+            _ => Duration::ZERO,
+        };
+        let answer = match (method, segments.as_slice()) {
             ("GET", ["resources"]) => page(&s.resources),
             ("GET", ["resources", _, "scopes"]) => {
                 ResponseTemplate::new(200).set_body_json(json!([]))
@@ -235,6 +246,11 @@ impl Respond for Tenant {
                 let resource_id = body["resource_id"]
                     .as_str()
                     .map(|r| Uuid::parse_str(r).unwrap());
+                if std::mem::take(&mut s.refuse_next_assign) {
+                    return ResponseTemplate::new(400)
+                        .set_body_string("refused once")
+                        .set_delay(late);
+                }
                 if resource_id.is_some() && resource_id == s.refuse_assign_at {
                     return ResponseTemplate::new(400)
                         .set_body_string("resource refuses this assignment");
@@ -338,7 +354,8 @@ impl Respond for Tenant {
             }
             _ => ResponseTemplate::new(599)
                 .set_body_string(format!("fake: unhandled {method} {}", req.url.path())),
-        }
+        };
+        answer.set_delay(late)
     }
 }
 
@@ -711,6 +728,49 @@ async fn a_changed_inherit_updates_that_scope_only_and_restores_on_failure() {
         }
         other => panic!("expected BindingUpdateFailed, got {other:?}"),
     }
+}
+
+// ---- §27.6.1: a caller that stops waiting during a rebind ------------------
+
+/// Applies `flipped()`, drops the apply once the server has received a write of
+/// `method`, and returns what the subject holds once the writes have settled.
+async fn dropped_during(method: &'static str, refuse: bool) -> Vec<bool> {
+    let m = a_move().await;
+    {
+        let mut s = m.tenant.state();
+        s.assignments[0].inherit = false;
+        s.refuse_next_assign = refuse;
+        s.answer_late = Some(method);
+    }
+    let at = mark(&m.server).await;
+    let client = m.client.clone();
+    let apply = tokio::spawn(async move { client.manifest().apply(&flipped()).await });
+    while writes_since(&m.server, at)
+        .await
+        .iter()
+        .all(|r| r.method.as_str() != method)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    m.tenant
+        .state()
+        .assignments
+        .iter()
+        .map(|a| a.inherit)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rebind_dropped_after_the_removal_still_assigns() {
+    assert_eq!(dropped_during("DELETE", false).await, vec![true]);
+}
+
+#[tokio::test]
+async fn a_rebind_dropped_before_a_refused_assign_still_restores() {
+    assert_eq!(dropped_during("POST", true).await, vec![false]);
 }
 
 // ---- S2-R6: a 404 on an unassign ------------------------------------------

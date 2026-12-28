@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The SDK's API and `CONTRACT.md` (1.75) are unchanged.
 ### Fixed
 
+- A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
+  assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
+  restore included, now runs to its end in a task of its own, within the client's request timeouts.
 - **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
   session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
   the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
