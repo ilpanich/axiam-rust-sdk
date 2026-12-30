@@ -80,6 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then (`AxiamClient::restore_session` and `SessionUser` in the crate, `wasm32` only). The result of
   a sign-in has `mfaSetupRequired` when the tenant demands a second factor the account does not have.
 
+### Documentation
+
+- README and examples: AXIAM (1.9.0) asks the person before it signs them out without a valid `id_token_hint` for the current session.
+
 ## [1.8.0] - 2026-12-28
 
 ### Added

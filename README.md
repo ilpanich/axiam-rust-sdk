@@ -1287,6 +1287,10 @@ if let Some(sid) = verified.sid {
 }
 ```
 
+Without a valid `id_token_hint` for the browser's current session, AXIAM (1.9.0) asks
+the person "Do you want to sign out?". They may stay signed in, so your
+`post_logout_redirect_uri` is not certain to be called.
+
 The verifier is where the security weight sits — the input arrives unsolicited and
 instructs you to terminate a session. It checks the signature, `iss`, `aud`, that
 `events` carries the back-channel-logout key (**the only thing separating a logout token
