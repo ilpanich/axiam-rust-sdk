@@ -112,6 +112,7 @@ pub use spec::{
 };
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -147,6 +148,9 @@ impl AxiamClient {
         Manifest { client: self }
     }
 }
+
+/// The client's run gate, held (§27.6.1, "Two runs on one client").
+type RunGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 /// The current state a plan is computed against.
 struct Snapshot {
@@ -218,11 +222,15 @@ impl Subject {
 
 impl<'c> Manifest<'c> {
     /// What reconciling `manifest` would do. **Issues no writes.**
+    ///
+    /// It first waits for a `plan` or `apply` of the same client that is under
+    /// way (see [`apply`](Self::apply)).
     pub async fn plan(&self, manifest: &ManagementManifest) -> Result<ManagementPlan, AxiamError> {
         validate(manifest)?;
         // Every request belongs to the session this started in (§9 rule 10).
         let client = self.client.pinned();
         let this = Manifest { client: &client };
+        let _run = this.client.run_gate().lock_owned().await;
         let snapshot = this.read(manifest).await?;
         let (plan, _, _) = this.compute(manifest, &snapshot)?;
         Ok(plan)
@@ -239,6 +247,17 @@ impl<'c> Manifest<'c> {
     /// subject is not left without the role. Nobody receives its result; `plan`
     /// again to see it. It cannot outlive the process or the async runtime.
     ///
+    /// **Two runs on one client wait for each other.** `plan` and `apply` of
+    /// this client, and of every clone and handle of it, run one at a time. A
+    /// dropped `apply` whose pair is still under way keeps the others waiting
+    /// until the pair has ended, so the next run does not plan the missing
+    /// binding as a `Create` without its `tenant_scope`. The wait is bounded by
+    /// the request deadlines of the run it waits for, and dropping the waiting
+    /// future gives it up. That bound needs the run to be polled: an `apply`
+    /// future that is kept but no longer polled holds the others off until it
+    /// is dropped, so drop it rather than leave it. Another client or process
+    /// is not waited for.
+    ///
     /// **`close()`, `logout()` and a new sign-in end that pair too**: what is
     /// left of it is refused locally, and the subject can be left without the
     /// role. An application that wants to close or sign out waits for `apply`
@@ -251,9 +270,11 @@ impl<'c> Manifest<'c> {
         // Every request belongs to the session this started in (§9 rule 10).
         let client = self.client.pinned();
         let this = Manifest { client: &client };
+        // Held for the whole run, and by a pair under way after that.
+        let run = Arc::new(this.client.run_gate().lock_owned().await);
         let snapshot = this.read(manifest).await?;
         let (plan, mut resolved, steps) = this.compute(manifest, &snapshot)?;
-        this.execute(plan, steps, &mut resolved).await
+        this.execute(plan, steps, &mut resolved, &run).await
     }
 
     // -----------------------------------------------------------------
@@ -1218,6 +1239,7 @@ impl<'c> Manifest<'c> {
         plan: ManagementPlan,
         steps: Vec<Step>,
         resolved: &mut Resolved,
+        run: &RunGuard,
     ) -> Result<ApplyReport, AxiamError> {
         let mut out: Vec<(PlannedAction, Outcome)> = Vec::with_capacity(plan.actions.len());
         let mut stopped = false;
@@ -1236,7 +1258,7 @@ impl<'c> Manifest<'c> {
                 _ => Outcome::Updated,
             };
             let several = matches!(step, Step::AssignRole { several: true, .. });
-            match self.run(step, resolved).await {
+            match self.run(step, resolved, run).await {
                 Ok(Done::Plain) => out.push((action, done)),
                 // §27.5 rule 5: the body, secret and all, on this action's
                 // outcome — never summarised as a bare "created".
@@ -1297,7 +1319,12 @@ impl<'c> Manifest<'c> {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn run(&self, step: Step, resolved: &mut Resolved) -> Result<Done, StepError> {
+    async fn run(
+        &self,
+        step: Step,
+        resolved: &mut Resolved,
+        gate: &RunGuard,
+    ) -> Result<Done, StepError> {
         let c = self.client;
         match step {
             Step::Noop => {}
@@ -1558,12 +1585,16 @@ impl<'c> Manifest<'c> {
                     &subject,
                     subject_kind.noun(),
                 )?;
+                // The task keeps the run's gate until it ends, however it
+                // ends: no other run of this client sees the gap.
+                let gate = Arc::clone(gate);
                 // A task of its own: dropping `apply` after the unassign must
                 // not leave the subject without the role.
                 let client = self.client.clone();
                 // Closed once `apply` is dropped, which the task reads.
                 let (caller, _waiting) = tokio::sync::oneshot::channel::<()>();
                 crate::detached::run_detached(async move {
+                    let _gate = gate;
                     let this = Manifest { client: &client };
                     Ok(this
                         .rebind(subject_kind, role_id, subject_id, inherit, previous, caller)

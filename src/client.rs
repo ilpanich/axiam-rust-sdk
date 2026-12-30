@@ -735,6 +735,7 @@ reason: None,
                 decision_memo: crate::memo::DecisionMemo::new(
                     self.decision_memo_ttl.unwrap_or(Duration::ZERO),
                 ),
+                runs: Arc::default(),
                 closed: std::sync::atomic::AtomicBool::new(false),
                 logged_out: std::sync::atomic::AtomicBool::new(false),
                 principal_scope: std::sync::RwLock::new(None),
@@ -908,6 +909,10 @@ pub(crate) struct AxiamClientInner {
     pub(crate) telemetry: crate::telemetry::Telemetry,
     /// CONTRACT.md §17 decision memo. Disabled unless a TTL was configured.
     pub(crate) decision_memo: crate::memo::DecisionMemo,
+    /// CONTRACT.md §27.6.1: held by each manifest `plan` and `apply`, and by
+    /// a rebind task until it ends. Shared by every clone and handle of the
+    /// client.
+    pub(crate) runs: Arc<tokio::sync::Mutex<()>>,
     /// CONTRACT.md §18 shutdown flag. Set once by `close()`; read on every
     /// operation so use-after-close is an error rather than a reconnect.
     pub(crate) closed: std::sync::atomic::AtomicBool,
@@ -1967,6 +1972,11 @@ impl AxiamClient {
     /// Use-after-close is an error, never undefined and never a silent
     /// reconnect: a caller who kept a handle past shutdown has a bug, and
     /// quietly reopening the transport would hide it.
+    /// The lock that lets one manifest run at a time (§27.6.1).
+    pub(crate) fn run_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.inner.runs)
+    }
+
     pub(crate) fn ensure_open(&self) -> Result<(), AxiamError> {
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(AxiamError::network(

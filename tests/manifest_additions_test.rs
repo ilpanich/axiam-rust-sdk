@@ -1107,6 +1107,120 @@ async fn nothing_is_sent_while_the_unassign_of_a_dropped_rebind_is_unanswered() 
     assert_eq!(methods, ["DELETE", "POST"]);
 }
 
+/// Applying again at once, on a clone of the client, waits for the pair that is
+/// still running. Reading the gap would plan a `Create` without the binding's
+/// `tenant_scope`, and so widen the role.
+#[tokio::test]
+async fn applying_again_waits_for_the_pair_and_keeps_tenant_scope() {
+    log_capture::start();
+    let (client, tenant, server, site, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+
+    let again = client.clone();
+    let report = again
+        .manifest()
+        .apply(&binding_manifest("users"))
+        .await
+        .unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    {
+        let state = tenant.state();
+        assert_eq!(state.assignments.len(), 1);
+        assert_eq!(state.assignments[0].tenant_scope, Some(vec![scope]));
+        assert_eq!(state.assignments[0].resource_id, Some(site));
+        assert!(state.assignments[0].inherit);
+    }
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        2,
+        "the pair, no more"
+    );
+    assert_eq!(log_capture::events(), Vec::<String>::new());
+}
+
+/// A pair that `close()` ended holds nobody up.
+#[tokio::test]
+async fn a_pair_ended_by_close_does_not_block_the_next_plan() {
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    client.close().await;
+
+    let plan = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.manifest().plan(&binding_manifest("users")),
+    )
+    .await
+    .expect("the pair has ended");
+    assert!(plan.is_err(), "the client is closed");
+}
+
+/// Two runs on one client wait for each other: the second plans from what the
+/// first left, so it writes nothing.
+#[tokio::test]
+async fn two_applies_at_once_run_one_after_the_other() {
+    let (client, tenant, server, _, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let (first, second) = (binding_manifest("users"), binding_manifest("users"));
+    let (one, two) = (client.manifest(), client.manifest());
+    let both = async { tokio::join!(one.apply(&first), two.apply(&second)) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("neither waits for the other for ever");
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(writes_since(&server, at).await.len(), 2, "one pair");
+    assert_eq!(
+        tenant.state().assignments[0].tenant_scope,
+        Some(vec![scope])
+    );
+}
+
+/// The wait for a run that the caller no longer waits for can be given up, and
+/// a later `plan` sees what that run left.
+#[tokio::test]
+async fn the_wait_for_an_abandoned_apply_can_be_cancelled() {
+    let (client, tenant, server, _, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let manifest = binding_manifest("users");
+    tokio::time::timeout(Duration::from_millis(50), client.manifest().plan(&manifest))
+        .await
+        .expect_err("the plan waits for the run under way");
+    let plan = client.manifest().plan(&manifest).await.unwrap();
+    assert!(plan.is_converged(), "{plan:?}");
+    apply.await.unwrap().unwrap();
+    assert_eq!(
+        tenant.state().assignments[0].tenant_scope,
+        Some(vec![scope])
+    );
+}
+
 /// A pair that ends with the binding in place says nothing.
 #[tokio::test]
 async fn a_dropped_rebind_that_ends_with_the_binding_logs_nothing() {

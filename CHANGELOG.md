@@ -56,7 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previous binding is assigned again; after a refusal nothing is assigned. `close()`, `logout()` and
   a new sign-in still end the pair: wait for `apply` before them. Where nobody receives the result and
   the binding is not known to be in place, one `error` is logged (`tracing` target
-  `axiam_sdk::manifest`). `tracing` is therefore a dependency of the `rest` feature now.
+  `axiam_sdk::manifest`). `tracing` is therefore a dependency of the `rest` feature now. `plan` and
+  `apply` of the same client (its clones included) now run one at a time, a rebind under way from a
+  dropped run included, so applying again right away does not plan the missing binding as a new one
+  without its `tenant_scope`, which widened the role. Another client or process is not waited for. After a rebind
+  whose assign and restore both failed, look at `plan` before applying again.
 - **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
   session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
   the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes

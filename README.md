@@ -2569,7 +2569,9 @@ A binding `Update`'s own re-assignment can itself fail (its unassign already suc
 `apply` re-assigns the previous binding and reports **both** outcomes as data, not only a
 message: `Outcome::BindingUpdateFailed { error, restore: Result<(), String> }` — `restore: Ok`
 means the subject holds the role exactly as before, `restore: Err(reason)` means it holds
-none and says why. `plan()` reports the binding change itself as `Change::Update`, not only
+none and says why. After an `Update` whose assign and restore both failed, run `plan` and look
+before you run `apply` again: the missing binding is then planned as a new one, without the
+`tenant_scope` the old one had, and that widens the role. `plan()` reports the binding change itself as `Change::Update`, not only
 `apply()`.
 
 Only a change of `inherit` alone, on the same scope, unassigns before it assigns. **If the
@@ -2580,6 +2582,14 @@ Dropping the `apply` future (a timeout, a `select!`) once the unassign has been 
 the pair: it runs on in a task of its own, within the client's request timeouts, and restores the
 previous binding if the unassign had not been answered when the future was dropped. It cannot
 outlive the process or the async runtime.
+
+`plan` and `apply` of the same client, its clones and handles included, run one at a time, in the
+browser build as well. A dropped `apply` whose pair is still under way keeps the next one waiting
+until the pair has ended, so applying again right away keeps the binding's `tenant_scope`. The wait
+is bounded by the request timeouts of the run waited for, and you can cancel it by dropping the
+waiting future. Cancel an `apply` rather than leave it: a future that is kept but no longer polled
+(a `select!` on `&mut` it whose other branch calls `plan`) holds the others off until it is dropped.
+Another `AxiamClient` or process is not waited for.
 
 **`close()`, `logout()` and a new sign-in end the pair too**: what is left of it is refused locally,
 and the subject can be left without the role. An application that wants to close or sign out waits
