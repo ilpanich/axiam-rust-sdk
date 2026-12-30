@@ -41,6 +41,7 @@ use futures_util::StreamExt;
 use lapin::Channel;
 use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, QueueDeclareOptions};
 use lapin::types::FieldTable;
+use uuid::Uuid;
 
 use crate::amqp::authz_requester::{cut_trailing_signature, parse_strict_object};
 use crate::amqp::hmac::{require_key, verify_payload};
@@ -101,6 +102,7 @@ impl EventType {
             Self::AuthzRequest => {
                 let m: AuthzRequest = serde_json::from_slice(canonical).ok()?;
                 Some(ReplayFields {
+                    tenant_id: m.tenant_id,
                     key_version: m.key_version,
                     nonce: m.nonce.to_string(),
                     issued_at: m.issued_at,
@@ -109,6 +111,7 @@ impl EventType {
             Self::AuditEvent => {
                 let m: AuditEventMessage = serde_json::from_slice(canonical).ok()?;
                 Some(ReplayFields {
+                    tenant_id: m.tenant_id,
                     key_version: m.key_version,
                     nonce: m.nonce.to_string(),
                     issued_at: m.issued_at,
@@ -123,7 +126,8 @@ impl EventType {
 /// body) and the one type it consumes.
 #[derive(Debug, Clone, Copy)]
 pub struct ConsumerTarget<'a> {
-    /// The consumer's own tenant, whose subkey `signing_key` is.
+    /// The consumer's own tenant, whose subkey `signing_key` is: a UUID. A
+    /// body that names another one is discarded (contract 1.76).
     pub tenant_id: &'a str,
     /// The one signed type this consumer consumes.
     pub event_type: EventType,
@@ -158,6 +162,8 @@ impl DiscardReason {
 /// The v2 replay-protection fields of a body whose HMAC has verified and that
 /// decoded into the configured type.
 struct ReplayFields {
+    /// The tenant the body names, to be compared with the consumer's own.
+    tenant_id: Uuid,
     key_version: u8,
     nonce: String,
     issued_at: DateTime<Utc>,
@@ -357,7 +363,8 @@ fn matches_layout<'a>(mut names: impl Iterator<Item = &'a str>, layout: &[(&str,
 /// (1) not one JSON object → `malformed`; (2) no `hmac_signature` member →
 /// `unsigned`; (3) steps 2a–2c, the typed layout check included → `malformed`;
 /// (4) the HMAC → `signature`; (5) the verified bytes do not decode into the
-/// configured type → `malformed`; (6) `key_version`; (7) freshness; (8) replay.
+/// configured type, or name a tenant other than `tenant_id` → `malformed`;
+/// (6) `key_version`; (7) freshness; (8) replay.
 /// The signature is cut from the received bytes (nothing is re-serialized),
 /// the layout of what is left is checked against the configured type only,
 /// the HMAC is verified over exactly those bytes, and the returned value is
@@ -366,6 +373,7 @@ fn verified_body(
     data: &[u8],
     signing_key: &[u8],
     event_type: EventType,
+    tenant_id: Option<Uuid>,
     replay: &ReplayGuard,
 ) -> Result<serde_json::Value, DiscardReason> {
     use DiscardReason::{Malformed, Signature, Unsigned};
@@ -398,6 +406,12 @@ fn verified_body(
     }
     // (5) 2f: decode from the verified bytes, then (6)-(8) the v2 gates.
     let fields = event_type.decode(&canonical).ok_or(Malformed)?;
+    // Every holder of the subkey can sign, so the signature alone does not show
+    // that the body was meant for this tenant. Before the gates: no nonce is
+    // recorded for it.
+    if Some(fields.tenant_id) != tenant_id {
+        return Err(Malformed);
+    }
     validate_v2_replay_protection(&fields, replay)?;
     Ok(serde_json::Value::Object(members))
 }
@@ -426,7 +440,14 @@ pub(crate) async fn verify_and_dispatch<D, F, Fut>(
     Fut: Future<Output = ()> + Send,
 {
     // §8 step 2: verify over the bytes that arrived, never over a re-serialization.
-    let body = match verified_body(delivery.data(), signing_key, target.event_type, replay) {
+    let tenant = Uuid::parse_str(target.tenant_id).ok();
+    let body = match verified_body(
+        delivery.data(),
+        signing_key,
+        target.event_type,
+        tenant,
+        replay,
+    ) {
         Ok(body) => body,
         Err(reason) => {
             tracing::warn!(
@@ -445,6 +466,19 @@ pub(crate) async fn verify_and_dispatch<D, F, Fut>(
 
     handler(body).await;
     delivery.ack().await;
+}
+
+/// The configured tenant MUST be a UUID, to be compared with the one a body
+/// names (contract 1.76).
+fn require_tenant(tenant_id: &str) -> Result<(), AxiamError> {
+    if Uuid::parse_str(tenant_id).is_err() {
+        return Err(crate::management::error::local_refusal(
+            "amqp",
+            "tenant_id",
+            "the consumer's tenant is not a UUID",
+        ));
+    }
+    Ok(())
 }
 
 /// A `freshness_skew` above [`crate::MAX_TOLERANCE`] is refused.
@@ -469,7 +503,9 @@ pub(crate) fn require_skew(skew: StdDuration) -> Result<(), AxiamError> {
 /// can never be logged accidentally.
 ///
 /// `target.tenant_id` is the tenant whose subkey `signing_key` is: the consumer's
-/// **own** tenant, named in every discard event and never read from a body.
+/// **own** tenant, a UUID, named in every discard event and never read from a
+/// body. Any other value is refused before the broker is dialled, and a verified
+/// body that names another tenant is discarded as `malformed` (contract 1.76).
 /// `target.event_type` is the **one** type this consumer consumes
 /// ([`EventType::AuthzRequest`] or [`EventType::AuditEvent`]); a body with the
 /// other type's layout is refused as `malformed` before the HMAC is computed.
@@ -548,6 +584,7 @@ where
     if let Some(skew) = freshness_skew {
         require_skew(skew)?;
     }
+    require_tenant(target.tenant_id)?;
     // §8b rules 1 and 5: refuse anything but `amqps://`, before a socket is
     // opened and with no fallback path to take. Signed message bodies and the
     // per-tenant context would otherwise cross an unencrypted link — HMAC
@@ -637,15 +674,24 @@ mod tests {
 
     use crate::amqp::hmac::sign_payload;
 
-    const CONSUMER_TENANT: &str = "99999999-9999-9999-9999-999999999999";
-    const AUTHZ_TARGET: ConsumerTarget<'static> = ConsumerTarget {
-        tenant_id: CONSUMER_TENANT,
-        event_type: EventType::AuthzRequest,
-    };
-    const AUDIT_TARGET: ConsumerTarget<'static> = ConsumerTarget {
-        tenant_id: CONSUMER_TENANT,
-        event_type: EventType::AuditEvent,
-    };
+    /// The tenant the hand-built bodies below name.
+    const CONSUMER_TENANT: &str = "22222222-2222-2222-2222-222222222222";
+    /// The tenant the server's reference vectors name.
+    const VECTOR_TENANT: &str = "11111111-1111-1111-1111-111111111111";
+    /// A tenant no body names, so that a discard event naming the configured
+    /// tenant cannot be naming the body's.
+    const FOREIGN_TENANT: &str = "99999999-9999-9999-9999-999999999999";
+
+    const fn target(tenant_id: &'static str, event_type: EventType) -> ConsumerTarget<'static> {
+        ConsumerTarget {
+            tenant_id,
+            event_type,
+        }
+    }
+    const AUTHZ_TARGET: ConsumerTarget<'static> = target(CONSUMER_TENANT, EventType::AuthzRequest);
+    const AUDIT_TARGET: ConsumerTarget<'static> = target(CONSUMER_TENANT, EventType::AuditEvent);
+    const VECTOR_AUTHZ: ConsumerTarget<'static> = target(VECTOR_TENANT, EventType::AuthzRequest);
+    const VECTOR_AUDIT: ConsumerTarget<'static> = target(VECTOR_TENANT, EventType::AuditEvent);
 
     /// A recording fake delivery: never touches a live broker. Records
     /// whether `ack` or `nack` (and with which `requeue` value) was called,
@@ -1181,9 +1227,9 @@ mod tests {
     /// The consumer configured for a fixture vector's own type.
     fn fixture_target(message_type: &str) -> &'static ConsumerTarget<'static> {
         if message_type == "authz_request" {
-            &AUTHZ_TARGET
+            &VECTOR_AUTHZ
         } else {
-            &AUDIT_TARGET
+            &VECTOR_AUDIT
         }
     }
 
@@ -1344,6 +1390,88 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    // --- contract 1.76: the body names the consumer's tenant ----------------
+
+    const OWN_TENANT: &str = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+
+    /// A genuine signed request for `tenant`, with `nonce`.
+    fn signed_for(key: &[u8], tenant: &str, nonce: &str) -> Vec<u8> {
+        let canonical = authz_canonical(2, nonce, Utc::now())
+            .replace("22222222-2222-2222-2222-222222222222", tenant);
+        let sig = sign_payload(key, canonical.as_bytes()).unwrap();
+        wire_bytes_with_signature(&canonical, &sig)
+    }
+
+    #[tokio::test]
+    async fn a_body_of_another_tenant_is_malformed_and_leaves_no_nonce() {
+        let key = b"declaration-order-signing-key";
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let target = ConsumerTarget {
+            tenant_id: OWN_TENANT,
+            event_type: EventType::AuthzRequest,
+        };
+        let replay = ReplayGuard::with_default_skew();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&calls);
+        let handler = move |_v: serde_json::Value| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        init_recording_subscriber();
+        let foreign = RecordingDelivery::new(signed_for(key, &other, &nonce));
+        verify_and_dispatch(&foreign, key, &target, &handler, &replay).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the handler must not run");
+        assert_eq!(foreign.nacked_requeue_false.load(Ordering::SeqCst), 1);
+        assert_eq!(foreign.acked.load(Ordering::SeqCst), 0);
+        let (event, _) = one_discard_event();
+        assert_eq!(event_field(&event, "reason"), "malformed");
+        assert_eq!(event_field(&event, "tenant_id"), OWN_TENANT);
+        assert!(!event.contains(&other), "the event names the body's tenant");
+
+        let own = RecordingDelivery::new(signed_for(key, OWN_TENANT, &nonce));
+        verify_and_dispatch(&own, key, &target, &handler, &replay).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the nonce was not spent");
+        assert_eq!(own.acked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_tenants_are_compared_as_uuids() {
+        let key = b"declaration-order-signing-key";
+        let configured = OWN_TENANT.to_uppercase();
+        let target = ConsumerTarget {
+            tenant_id: &configured,
+            event_type: EventType::AuthzRequest,
+        };
+        let data = signed_for(key, OWN_TENANT, &uuid::Uuid::new_v4().to_string());
+        let (calls, delivery) = dispatch_as(key, data, &target).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(delivery.acked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_that_is_not_a_uuid_is_refused_before_connecting() {
+        // Nothing listens on port 1: a refusal naming the tenant proves no dial.
+        let error = consume(
+            "amqps://127.0.0.1:1",
+            "q",
+            Sensitive::new(b"irrelevant-signing-key".to_vec()),
+            ConsumerTarget {
+                tenant_id: "acme",
+                event_type: EventType::AuthzRequest,
+            },
+            None,
+            |_value: serde_json::Value| async {},
+        )
+        .await
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("tenant_id"), "{error}");
     }
 
     // --- NEW-4: v2 replay-protection gate tests -----------------------------
@@ -1540,7 +1668,7 @@ mod tests {
             }
         };
 
-        verify_and_dispatch(&delivery, &subkey, &AUTHZ_TARGET, &handler, &replay).await;
+        verify_and_dispatch(&delivery, &subkey, &VECTOR_AUTHZ, &handler, &replay).await;
 
         assert_eq!(
             handler_calls.load(Ordering::SeqCst),
@@ -1699,6 +1827,7 @@ mod tests {
     fn gates_apply_in_order_and_record_the_nonce_last() {
         let replay = ReplayGuard::with_default_skew();
         let fields = |key_version, age_secs: i64| ReplayFields {
+            tenant_id: Uuid::nil(),
             key_version,
             nonce: "n-1".into(),
             issued_at: Utc::now() - chrono::Duration::seconds(age_secs),
@@ -1766,8 +1895,8 @@ mod tests {
     async fn each_vectors_wire_json_is_malformed_for_the_other_types_consumer() {
         let (subkey, fixture) = vectors();
         for (message_type, other) in [
-            ("audit_event", &AUTHZ_TARGET),
-            ("authz_request", &AUDIT_TARGET),
+            ("audit_event", &VECTOR_AUTHZ),
+            ("authz_request", &VECTOR_AUDIT),
         ] {
             let wire = fixture[message_type]["wire_json"].as_str().unwrap();
             for (what, data) in [
@@ -1805,16 +1934,18 @@ mod tests {
             .as_str()
             .unwrap();
         assert_ne!(
-            body_tenant, CONSUMER_TENANT,
+            body_tenant, FOREIGN_TENANT,
             "the body's tenant is a different one"
         );
 
         let unsigned = wire.replace(&format!(",\"hmac_signature\":\"{sig}\""), "");
         let wrong_sig = with_signature_digit_changed(wire);
+        let foreign_authz = target(FOREIGN_TENANT, EventType::AuthzRequest);
+        let foreign_audit = target(FOREIGN_TENANT, EventType::AuditEvent);
         for (reason, data, target) in [
-            ("malformed", wire.as_bytes().to_vec(), &AUTHZ_TARGET), // typed
-            ("unsigned", unsigned.into_bytes(), &AUDIT_TARGET),
-            ("signature", wrong_sig, &AUDIT_TARGET),
+            ("malformed", wire.as_bytes().to_vec(), &foreign_authz), // typed
+            ("unsigned", unsigned.into_bytes(), &foreign_audit),
+            ("signature", wrong_sig, &foreign_audit),
         ] {
             init_recording_subscriber();
             let (calls, _) = dispatch_fixture(&subkey, data, target).await;
@@ -1823,7 +1954,7 @@ mod tests {
             assert_eq!(event_field(&event, "reason"), reason);
             assert_eq!(event_field(&event, "exchange"), "axiam.test.exchange");
             assert_eq!(event_field(&event, "routing_key"), "axiam.test.routing");
-            assert_eq!(event_field(&event, "tenant_id"), CONSUMER_TENANT);
+            assert_eq!(event_field(&event, "tenant_id"), FOREIGN_TENANT);
             assert!(event.contains("timestamp="), "{event}");
             for (what, secret) in [
                 ("the signature", sig),

@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The SDK's API and `CONTRACT.md` (1.75) are unchanged.
 ### Fixed
 
+- **AMQP consumer**: a signed body that names another tenant than the consumer's own is discarded
+  (CONTRACT §8 rule 4, contract 1.76). Every holder of a subkey can sign, so the signature alone did
+  not show that a body was meant for this tenant, and the handler ran.
+  **Upgrade note:** `ConsumerTarget::tenant_id` must be the consumer's tenant UUID. `consume` and
+  `consume_with_tls` now refuse any other text (a slug, a label) before dialling, and a UUID that is
+  not the tenant the queue's messages name discards every one of them as `malformed`. The reactor
+  (§22) is not affected.
 - A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
   assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
   restore included, now runs to its end in a task of its own, within the client's request timeouts.

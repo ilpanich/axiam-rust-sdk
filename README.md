@@ -785,7 +785,10 @@ signature (CONTRACT.md §8) is verified over the received bytes before the handl
 re-serialized): the body must end in `,"hmac_signature":"<64 hex>"}` and carry exactly the members
 of the one type the consumer is configured with (`EventType::AuthzRequest` or
 `EventType::AuditEvent`), in order; the other type's layout, signed under the same tenant subkey,
-is refused as `malformed` before the HMAC. Run two consumers for two queues. There is no unsigned
+is refused as `malformed` before the HMAC. Run two consumers for two queues. A verified body whose
+`tenant_id` is not the consumer's own (compared as UUIDs) is discarded as `malformed` before the
+replay gates, so its nonce is not recorded; a `tenant_id` in `ConsumerTarget` that is not a UUID is
+refused before the broker is dialled. There is no unsigned
 or lenient mode; every failure is nacked without requeue and the handler never runs. Each discard
 logs exactly one `warn` event on target `axiam_sdk::security` with `timestamp`, `exchange`,
 `routing_key`, `tenant_id` (the consumer's own, never read from the body) and `reason`
