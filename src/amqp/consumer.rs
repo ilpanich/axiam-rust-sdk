@@ -1401,6 +1401,10 @@ mod tests {
 
     const OWN_TENANT: &str = "abcdefab-cdef-4abc-8def-abcdefabcdef";
 
+    fn random_key() -> Vec<u8> {
+        uuid::Uuid::new_v4().as_bytes().to_vec()
+    }
+
     /// A genuine signed request for `tenant`, with `nonce`.
     fn signed_for(key: &[u8], tenant: &str, nonce: &str) -> Vec<u8> {
         let canonical = authz_canonical(2, nonce, Utc::now())
@@ -1411,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_of_another_tenant_is_malformed_and_leaves_no_nonce() {
-        let key = b"declaration-order-signing-key";
+        let key = &random_key();
         let nonce = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
         let target = ConsumerTarget {
@@ -1447,7 +1451,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_tenants_are_compared_as_uuids() {
-        let key = b"declaration-order-signing-key";
+        let key = &random_key();
         let configured = OWN_TENANT.to_uppercase();
         let target = ConsumerTarget {
             tenant_id: &configured,
@@ -1465,7 +1469,7 @@ mod tests {
         let error = consume(
             "amqps://127.0.0.1:1",
             "q",
-            Sensitive::new(b"irrelevant-signing-key".to_vec()),
+            Sensitive::new(random_key()),
             ConsumerTarget {
                 tenant_id: "acme",
                 event_type: EventType::AuthzRequest,
@@ -1906,7 +1910,7 @@ mod tests {
         let handler = |_: serde_json::Value| async {};
         let replay = ReplayGuard::with_default_skew();
 
-        verify_and_dispatch(&delivery, b"key", &AUTHZ_TARGET, &handler, &replay).await;
+        verify_and_dispatch(&delivery, &random_key(), &AUTHZ_TARGET, &handler, &replay).await;
 
         let (event, _) = one_discard_event();
         assert!(!event.contains(['\n', '\r', '\u{1b}']), "not escaped");
