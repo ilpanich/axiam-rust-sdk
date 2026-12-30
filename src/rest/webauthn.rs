@@ -29,6 +29,7 @@
 //! held as [`serde_json::Value`] precisely so there is nothing to normalize
 //! through.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -342,6 +343,7 @@ impl AxiamClient {
             200 | 201 => http_response
                 .json::<WebauthnCredential>()
                 .await
+                .no_url()
                 .map_err(deser_err),
             status => Err(map_error_response(status, http_response).await),
         }
@@ -448,7 +450,7 @@ impl AxiamClient {
             .await?;
         match response.status().as_u16() {
             200 => {
-                let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
+                let wire: ChallengeWire = response.json().await.no_url().map_err(deser_err)?;
                 Ok(WebauthnChallenge {
                     challenge: wire.challenge,
                     state_token: Sensitive::new(wire.state_token),
@@ -505,7 +507,8 @@ impl AxiamClient {
 
         match http_response.status().as_u16() {
             200 => {
-                let wire: SetupLoginSuccessWire = http_response.json().await.map_err(deser_err)?;
+                let wire: SetupLoginSuccessWire =
+                    http_response.json().await.no_url().map_err(deser_err)?;
                 // Same triple, same call as `mfa_setup_confirm` and every
                 // other login completion (§24.3 rule 2).
                 absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
@@ -534,7 +537,7 @@ impl AxiamClient {
     ) -> Result<WebauthnChallenge, AxiamError> {
         match response.status().as_u16() {
             200 => {
-                let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
+                let wire: ChallengeWire = response.json().await.no_url().map_err(deser_err)?;
                 Ok(WebauthnChallenge {
                     challenge: wire.challenge,
                     state_token: Sensitive::new(wire.state_token),
@@ -571,7 +574,7 @@ impl AxiamClient {
 
         match http_response.status().as_u16() {
             200 => {
-                let wire: LoginWire = http_response.json().await.map_err(deser_err)?;
+                let wire: LoginWire = http_response.json().await.no_url().map_err(deser_err)?;
                 // The server sets the same axiam_access/axiam_refresh/axiam_csrf
                 // triple here as it does on a password login, so adoption is
                 // the same call.

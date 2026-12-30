@@ -15,6 +15,7 @@
 //! all come from the same `post_token`/`oauth2_error_or_fallback` internals
 //! the nine §12 operations use.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -374,6 +375,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("device authorization request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -383,9 +385,10 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: DeviceAuthorizationResponseWire = response.json().await.map_err(|e| {
-            crate::rest::auth::decode_err("failed to parse device authorization response", e)
-        })?;
+        let wire: DeviceAuthorizationResponseWire =
+            response.json().await.no_url().map_err(|e| {
+                crate::rest::auth::decode_err("failed to parse device authorization response", e)
+            })?;
 
         Ok(DeviceAuthorization {
             device_code: Sensitive::new(wire.device_code),
@@ -521,6 +524,7 @@ impl AxiamClient {
                     .form(form)
                     .send()
                     .await
+                    .no_url()
                     .map_err(|e| {
                         // The text names the kind of failure, not the
                         // transport error's own message: the §16 runner hands
@@ -575,6 +579,7 @@ impl AxiamClient {
                 Ok(response
                     .json::<super::exchange::TokenResponseWire>()
                     .await
+                    .no_url()
                     .map_err(|e| {
                         PollFailure::from(crate::rest::auth::decode_err(
                             "failed to parse device token response",

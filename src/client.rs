@@ -22,6 +22,7 @@
 
 #![cfg(feature = "rest")]
 
+use crate::wire::NoUrl as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1578,7 +1579,7 @@ impl AxiamClient {
         into: CookieJar,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
         let (http, request) = request.build_split();
-        let mut request = request?;
+        let mut request = request.no_url()?;
         if !request.headers().contains_key(reqwest::header::COOKIE)
             && let Some(cookies) = from.header(request.url())
         {
@@ -1596,7 +1597,8 @@ impl AxiamClient {
         }
         let response = reqwest::RequestBuilder::from_parts(http, request)
             .send()
-            .await?;
+            .await
+            .no_url()?;
         into.store(response.headers(), response.url());
         Ok(response)
     }
@@ -1647,7 +1649,7 @@ impl AxiamClient {
         let headers = who.headers().clone();
         // Somebody else's token is not kept either: with it, the refresh that
         // follows a `401` would go through, and the request after it.
-        if !jar.is_of(who.json::<MeWire>().await?.user.id) || !live() {
+        if !jar.is_of(who.json::<MeWire>().await.no_url()?.user.id) || !live() {
             return Ok(Response::session_over());
         }
         // No header means no token (§3): the one just refused is not kept.
@@ -1766,7 +1768,7 @@ impl AxiamClient {
         } = cookies;
         let live = || manager.epoch() == epoch;
         let mut changes = manager.changes();
-        let mut request = request.build()?;
+        let mut request = request.build().no_url()?;
         // It may have been built before a refresh that it waited for.
         if request.headers().contains_key("x-csrf-token")
             && let Some(token) = jar.csrf_token(request.url())
@@ -1825,7 +1827,7 @@ impl AxiamClient {
         into: CookieJar,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
         let (http, request) = request.build_split();
-        let mut request = request?;
+        let mut request = request.no_url()?;
         let cookies = self.cookies().header_without_session(request.url());
         let headers = request.headers_mut();
         headers.remove(reqwest::header::AUTHORIZATION);
@@ -1837,7 +1839,8 @@ impl AxiamClient {
         }
         let response = reqwest::RequestBuilder::from_parts(http, request)
             .send()
-            .await?;
+            .await
+            .no_url()?;
         into.store(response.headers(), response.url());
         Ok(response)
     }
@@ -1852,7 +1855,7 @@ impl AxiamClient {
         request: reqwest::RequestBuilder,
         into: CookieJar,
     ) -> Result<crate::wire::Response, crate::wire::Error> {
-        let mut request = request.build()?;
+        let mut request = request.build().no_url()?;
         let headers = request.headers_mut();
         headers.remove(reqwest::header::AUTHORIZATION);
         headers.remove(reqwest::header::COOKIE);

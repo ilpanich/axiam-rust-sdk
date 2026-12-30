@@ -9,6 +9,7 @@
 //!
 //! A §12 extension, not a replacement: `oidc_exchange` afterwards is unchanged.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -249,6 +250,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("pushed authorization request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -262,7 +264,7 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: PushedAuthorizationWire = response.json().await.map_err(|e| {
+        let wire: PushedAuthorizationWire = response.json().await.no_url().map_err(|e| {
             crate::rest::auth::decode_err("failed to parse pushed authorization response", e)
         })?;
 

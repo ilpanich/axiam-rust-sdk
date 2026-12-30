@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `privacy().cancel_delete` is never retried: it is a `GET` that spends its token, so a repeat
+  reported a used token although the first request had worked.
+
 - A `GET` redirected to another port of the server's host was followed, with `X-Tenant-ID`,
   `X-CSRF-Token` and, as the `Referer`, the URL (which for `download_export` holds the token). A
   redirect is now followed only within the origin of the base URL, or from `http` to `https` on the
@@ -38,8 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log.
 - An answer that cannot be read no longer leaves the decoder's error as the source of the
   `AxiamError`: it quotes the value it stopped at, which can be a secret.
-- No error of a management call holds the request URL, which for `download_export` carries the
-  export token.
+- No error of a request holds the request URL: it carried the reset token of
+  `password_reset_context` in its query, and the export token of `download_export` in its path.
 - An AMQP URL that cannot be parsed is refused with a fixed text. The parser's message was repeated,
   and it quotes parts of the URL.
 

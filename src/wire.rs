@@ -7,6 +7,20 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use reqwest::{Error, Response};
 
+/// The one conversion of an error of the HTTP library, applied to every request
+/// and every body read before anything looks at the error: a URL can hold a
+/// secret, the export token in its path or the reset token in its query, and
+/// the library quotes it in the error's text and debug form.
+pub(crate) trait NoUrl {
+    fn no_url(self) -> Self;
+}
+
+impl<T> NoUrl for Result<T, reqwest::Error> {
+    fn no_url(self) -> Self {
+        self.map_err(reqwest::Error::without_url)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) use browser::{Error, Response, after, page_cookie, send};
 
@@ -44,6 +58,12 @@ mod browser {
     }
 
     impl std::error::Error for Error {}
+
+    impl<T> super::NoUrl for Result<T, Error> {
+        fn no_url(self) -> Self {
+            self
+        }
+    }
 
     impl Error {
         /// As `reqwest::Error::without_url`: a `reqwest` error loses its URL

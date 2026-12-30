@@ -51,6 +51,7 @@
 //! can show that a provider is not the tenant's to edit — it is not an
 //! input to anything.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -391,13 +392,15 @@ impl AxiamClient {
             let message = response
                 .text()
                 .await
+                .no_url()
                 .unwrap_or_else(|_| "no response body".to_string());
             return Err(AxiamError::from_http_status(status, message));
         }
 
-        let wire: PublicFederationProvidersResponseWire = response.json().await.map_err(|e| {
-            crate::rest::auth::decode_err("failed to parse sso_providers response", e)
-        })?;
+        let wire: PublicFederationProvidersResponseWire =
+            response.json().await.no_url().map_err(|e| {
+                crate::rest::auth::decode_err("failed to parse sso_providers response", e)
+            })?;
 
         Ok(FederationProviderList {
             providers: wire
@@ -465,7 +468,7 @@ impl AxiamClient {
             .post_federation_json(SSO_OAUTH2_START_PATH, "sso_start_oauth2", &body, None)
             .await?;
 
-        let wire: OAuth2StartResponseWire = response.json().await.map_err(|e| {
+        let wire: OAuth2StartResponseWire = response.json().await.no_url().map_err(|e| {
             crate::rest::auth::decode_err("failed to parse sso_start_oauth2 response", e)
         })?;
 
@@ -566,7 +569,7 @@ impl AxiamClient {
             .post_federation_json_url(url, operation, body, Some(&sign_in))
             .await?;
 
-        let wire: SsoLoginSuccessResponseWire = response.json().await.map_err(|e| {
+        let wire: SsoLoginSuccessResponseWire = response.json().await.no_url().map_err(|e| {
             crate::rest::auth::decode_err(&format!("failed to parse {operation} response"), e)
         })?;
 

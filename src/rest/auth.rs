@@ -5,6 +5,7 @@
 //! delivered exclusively via `Set-Cookie` — `LoginResult` deliberately has
 //! **no** `access_token` field (D-05).
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -546,7 +547,7 @@ impl AxiamClient {
         response: crate::wire::Response,
         sign_in: SignIn,
     ) -> Result<LoginResult, AxiamError> {
-        let wire: LoginSuccessResponseWire = response.json().await.map_err(deser_err)?;
+        let wire: LoginSuccessResponseWire = response.json().await.no_url().map_err(deser_err)?;
         absorb_session_cookies(self, sign_in, Some(&wire.user)).await?;
         Ok(LoginResult::success_with_user(
             wire.session_id,
@@ -595,7 +596,8 @@ impl AxiamClient {
         match response.status().as_u16() {
             200 => self.complete_login_success(response, sign_in).await,
             202 => {
-                let wire: MfaRequiredResponseWire = response.json().await.map_err(deser_err)?;
+                let wire: MfaRequiredResponseWire =
+                    response.json().await.no_url().map_err(deser_err)?;
                 self.challenge(&sign_in, Sensitive::new(wire.challenge_token.clone()))?;
                 Ok(LoginResult::mfa_required(
                     wire.challenge_token,
@@ -620,7 +622,7 @@ impl AxiamClient {
         sign_in: &crate::client::SignIn,
         response: crate::wire::Response,
     ) -> Result<LoginResult, AxiamError> {
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text().await.no_url().unwrap_or_default();
         if let Ok(wire) = serde_json::from_str::<MfaSetupRequiredResponseWire>(&body)
             && wire.mfa_setup_required
             && !wire.setup_token.is_empty()
@@ -829,7 +831,8 @@ impl AxiamClient {
             }),
             #[cfg(not(target_arch = "wasm32"))]
             200 => {
-                let wire: RefreshSuccessResponseWire = response.json().await.map_err(deser_err)?;
+                let wire: RefreshSuccessResponseWire =
+                    response.json().await.no_url().map_err(deser_err)?;
                 let access = jar
                     .access_token(self.base_url())
                     .ok_or_else(|| AxiamError::Auth {
@@ -1107,7 +1110,12 @@ impl AxiamClient {
                     source: Some(Box::new(e)),
                 })?;
         match response.status().as_u16() {
-            200 => Ok(response.json::<MeWire>().await.map_err(deser_err)?.user),
+            200 => Ok(response
+                .json::<MeWire>()
+                .await
+                .no_url()
+                .map_err(deser_err)?
+                .user),
             status => Err(map_error_response(status, response).await),
         }
     }
@@ -1206,7 +1214,7 @@ impl AxiamClient {
             // the ordinary §2 mapping. Neither reaches the refresh guard.
             return Err(map_error_response(status, response).await);
         }
-        let wire: DeviceAuthResponseWire = response.json().await.map_err(deser_err)?;
+        let wire: DeviceAuthResponseWire = response.json().await.no_url().map_err(deser_err)?;
         let access = Sensitive::new(wire.access_token);
 
         // Adopt it (§6.1 rule 6), as `absorb_session_cookies` adopts a login:
@@ -1313,6 +1321,7 @@ pub(crate) async fn map_error_response(
         .into()
         .text()
         .await
+        .no_url()
         .unwrap_or_else(|_| "no response body".to_string());
     AxiamError::from_http_status(status, message)
 }

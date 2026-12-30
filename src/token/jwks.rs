@@ -13,6 +13,8 @@
 #[cfg(any(feature = "rest", feature = "actix"))]
 use crate::time::{Duration, Instant};
 #[cfg(any(feature = "rest", feature = "actix"))]
+use crate::wire::NoUrl as _;
+#[cfg(any(feature = "rest", feature = "actix"))]
 use std::sync::{Arc, RwLock};
 
 #[cfg(any(feature = "rest", feature = "actix"))]
@@ -1923,6 +1925,7 @@ async fn fetch_once(
         .omit_browser_credentials()
         .send()
         .await
+        .no_url()
         .map_err(|e| AxiamError::Network {
             message: format!("JWKS fetch failed: {e}"),
             source: Some(Box::new(e)),
@@ -1961,10 +1964,15 @@ async fn fetch_once(
         // Never stored or echoed: over 256 bytes or with a control character.
         .filter(|v| v.len() <= 256 && !v.bytes().any(|b| b.is_ascii_control()))
         .map(str::to_owned);
-    let document: serde_json::Value = response.json().await.map_err(|e| AxiamError::Network {
-        message: format!("JWKS response parse failed: {e}"),
-        source: Some(Box::new(e)),
-    })?;
+    let document: serde_json::Value =
+        response
+            .json()
+            .await
+            .no_url()
+            .map_err(|e| AxiamError::Network {
+                message: format!("JWKS response parse failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
     // A JWKS document holds at least one JWK object with a string `kty`;
     // `{"keys":[]}`, `{"keys":[{}]}`, `[0]` and `[null]` are not one.
     let has_jwk = document

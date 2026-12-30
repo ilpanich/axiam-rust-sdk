@@ -33,6 +33,7 @@
 //! [`Sensitive`] (§33.5).
 
 use crate::time::{Duration, Instant};
+use crate::wire::NoUrl as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -553,11 +554,12 @@ impl AxiamClient {
             .form(&body)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::network(format!("ciba_initiate request failed: {e}")))?;
         if !response.status().is_success() {
             return Err(oauth2_error_or_fallback(response).await);
         }
-        let wire: CibaInitiateResponseWire = response.json().await.map_err(|e| {
+        let wire: CibaInitiateResponseWire = response.json().await.no_url().map_err(|e| {
             AxiamError::network(format!("failed to parse the ciba_initiate response: {e}"))
         })?;
         Ok(CibaInitiateResponse {
@@ -670,6 +672,7 @@ impl AxiamClient {
                     .form(form)
                     .send()
                     .await
+                    .no_url()
                     .map_err(|e| {
                         Attempt::bare(AxiamError::network(format!(
                             "ciba_poll request failed: {e}"
@@ -685,7 +688,7 @@ impl AxiamClient {
                     // P8: on this operation a 5xx is transient whatever its
                     // body, so it maps by status (§2) rather than by `error`.
                     if status >= 500 {
-                        let text = response.text().await.unwrap_or_default();
+                        let text = response.text().await.no_url().unwrap_or_default();
                         let err = AxiamError::from_http_status(status, text);
                         return Err(Attempt { err, retry_after });
                     }
@@ -704,11 +707,15 @@ impl AxiamClient {
                 // §33.7 rule 7: consume the 200 before anything else — and a
                 // body that does not parse is not retried, since the server
                 // may already have redeemed the request: it is terminal.
-                Ok(response.json::<TokenResponseWire>().await.map_err(|e| {
-                    PollFailure::terminal(AxiamError::network(format!(
-                        "failed to parse the ciba_poll response: {e}"
-                    )))
-                }))
+                Ok(response
+                    .json::<TokenResponseWire>()
+                    .await
+                    .no_url()
+                    .map_err(|e| {
+                        PollFailure::terminal(AxiamError::network(format!(
+                            "failed to parse the ciba_poll response: {e}"
+                        )))
+                    }))
             })
             .await
             .map_err(|ended| {

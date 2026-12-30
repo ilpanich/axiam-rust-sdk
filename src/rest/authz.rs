@@ -5,6 +5,7 @@
 //! `tenant_id` is never sent in the body — the server derives it from the
 //! JWT (§5); the SDK only sends `X-Tenant-ID` as the CONTRACT.md §5 header.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -371,6 +372,7 @@ impl AxiamClient {
             let message = response
                 .text()
                 .await
+                .no_url()
                 .unwrap_or_else(|_| "no response body".to_string());
             finish(Some(status), Outcome::Failure);
             return Err(Attempt {
@@ -380,7 +382,7 @@ impl AxiamClient {
         }
 
         let status = response.status().as_u16();
-        match response.json().await {
+        match response.json().await.no_url() {
             Ok(v) => {
                 finish(Some(status), Outcome::Success);
                 Ok(v)

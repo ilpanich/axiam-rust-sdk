@@ -33,6 +33,7 @@
 //! silently offering one as a PAT — a ticket is bound to the `client_id` that
 //! minted it, and a user token names no client to bind to.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -427,6 +428,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("uma ticket exchange request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -442,6 +444,7 @@ impl AxiamClient {
         let wire: RptResponseWire = response
             .json()
             .await
+            .no_url()
             .map_err(|e| crate::rest::auth::decode_err("failed to parse RPT response", e))?;
 
         Ok(RequestingPartyToken {
@@ -507,6 +510,7 @@ impl AxiamClient {
         response
             .json()
             .await
+            .no_url()
             .map_err(|e| crate::rest::auth::decode_err("failed to parse UMA response", e))
     }
 }

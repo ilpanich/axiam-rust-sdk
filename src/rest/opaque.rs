@@ -18,6 +18,7 @@
 //! `expand_message_xmd`, an envelope construction and a three-message AKE. This
 //! module is the HTTP calls and the policy around them, and nothing else.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -286,7 +287,11 @@ impl AxiamClient {
         if status != 200 {
             return Err(super::auth::map_error_response(status, response).await);
         }
-        let started: LoginStartResponse = response.json().await.map_err(super::auth::deser_err)?;
+        let started: LoginStartResponse = response
+            .json()
+            .await
+            .no_url()
+            .map_err(super::auth::deser_err)?;
         let ksf = started.ksf.build()?;
 
         // The whole of the client's authentication check. A failure here covers
@@ -322,14 +327,20 @@ impl AxiamClient {
 
         match response.status().as_u16() {
             200 => {
-                let wire: FinishSuccessResponse =
-                    response.json().await.map_err(super::auth::deser_err)?;
+                let wire: FinishSuccessResponse = response
+                    .json()
+                    .await
+                    .no_url()
+                    .map_err(super::auth::deser_err)?;
                 absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
                 Ok(LoginResult::success(wire.session_id, wire.expires_in))
             }
             202 => {
-                let wire: FinishMfaRequiredResponse =
-                    response.json().await.map_err(super::auth::deser_err)?;
+                let wire: FinishMfaRequiredResponse = response
+                    .json()
+                    .await
+                    .no_url()
+                    .map_err(super::auth::deser_err)?;
                 self.challenge(&sign_in, Sensitive::new(wire.challenge_token.clone()))?;
                 Ok(LoginResult::mfa_required(
                     wire.challenge_token,
@@ -457,8 +468,11 @@ impl AxiamClient {
         if status != 200 {
             return Err(super::auth::map_error_response(status, response).await);
         }
-        let started: RegisterStartResponse =
-            response.json().await.map_err(super::auth::deser_err)?;
+        let started: RegisterStartResponse = response
+            .json()
+            .await
+            .no_url()
+            .map_err(super::auth::deser_err)?;
         let ksf = started.ksf.build()?;
 
         let outcome = state

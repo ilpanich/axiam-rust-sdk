@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axiam_sdk::client::AxiamClient;
-use axiam_sdk::{AuthzKind, AxiamError};
+use axiam_sdk::{AuthzKind, AxiamError, Sensitive};
 use management_support::*;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,7 +192,7 @@ async fn serve(mut socket: tokio::net::TcpStream, token: String, seen: Arc<Mutex
             if line.contains("/export/ok") {
                 (String::new(), "{}".to_string())
             } else {
-                if !line.contains("/export/drop") {
+                if !line.contains("drop-") && !line.contains("/export/drop") {
                     let cut = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\
                                Connection: close\r\n\r\nshort";
                     let _ = socket.write_all(cut.as_bytes()).await;
@@ -283,52 +283,118 @@ fn said(error: &AxiamError) -> String {
     said
 }
 
-/// The export token is in the path, so no transport error may carry the URL:
-/// refused connection, timeout, broken transfer.
-#[tokio::test]
-async fn a_transport_error_does_not_carry_the_export_token() {
-    let mut errors = Vec::new();
-    let token = |how: &str| format!("{how}-{}", Uuid::new_v4().simple());
+/// The three requests whose URL holds a secret (§12.1 rule 3): the export
+/// token in the path, the cancellation and reset tokens in the query.
+const SECRET_IN_URL: [&str; 3] = ["download_export", "cancel_delete", "password_reset_context"];
 
-    let (cut, dropped) = (token("cut"), token("drop"));
-    let (base, _, _) = breaking_server().await;
-    let client = signed_in(&base).await;
-    for t in [&cut, &dropped] {
-        let error = client.privacy().download_export(t).await.unwrap_err();
-        errors.push((t.clone(), error));
+async fn call(client: &AxiamClient, op: &str, token: &str) -> AxiamError {
+    match op {
+        "download_export" => client.privacy().download_export(token).await.map(drop),
+        "cancel_delete" => client.privacy().cancel_delete(token).await,
+        _ => client
+            .password_reset_context(&Sensitive::new(token.to_string()))
+            .await
+            .map(drop),
     }
+    .unwrap_err()
+}
 
-    let late = token("late");
+/// No transport error carries the token: refused connection, dropped
+/// connection, broken transfer and timeout.
+#[tokio::test]
+async fn a_transport_error_does_not_carry_the_token() {
+    let token = |how: &str| format!("{how}-{}", Uuid::new_v4().simple());
+    let (base, _, listening) = breaking_server().await;
+    let client = signed_in(&base).await;
+
     let server = MockServer::start().await;
-    let client = logged_in_client_with_timeout(&server, Duration::from_millis(300)).await;
+    let late = logged_in_client_with_timeout(&server, Duration::from_millis(300)).await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
         .mount(&server)
         .await;
-    let error = client.privacy().download_export(&late).await.unwrap_err();
-    errors.push((late, error));
 
+    let mut errors = Vec::new();
+    for op in SECRET_IN_URL {
+        for (how, on) in [("cut", &client), ("drop", &client), ("late", &late)] {
+            let token = token(how);
+            let error = call(on, op, &token).await;
+            errors.push((op, token, error));
+        }
+    }
     // A port that nothing listens on any more.
-    let refused = token("refused");
-    let (base, _, listening) = breaking_server().await;
-    let client = signed_in(&base).await;
     listening.abort();
     let _ = listening.await;
-    let error = client
-        .privacy()
-        .download_export(&refused)
-        .await
-        .unwrap_err();
-    errors.push((refused, error));
+    let client = anonymous_client(&base);
+    errors.push({
+        let token = token("refused");
+        let error = client
+            .password_reset_context(&Sensitive::new(token.clone()))
+            .await
+            .map(drop)
+            .unwrap_err();
+        ("password_reset_context", token, error)
+    });
 
-    for (token, error) in errors {
+    for (op, token, error) in errors {
         let how = token.split('-').next().unwrap_or_default();
-        assert!(matches!(error, AxiamError::Network { .. }), "{how}");
+        assert!(matches!(error, AxiamError::Network { .. }), "{op} {how}");
         assert!(
             !said(&error).contains(&token),
-            "{how}: the token is in the error"
+            "{op} {how}: the token is shown"
         );
     }
+}
+
+/// The two management calls need a session, so their refused connection is
+/// that of a client which signed in before the port closed.
+#[tokio::test]
+async fn a_refused_connection_does_not_carry_the_token() {
+    for op in SECRET_IN_URL {
+        let (base, _, listening) = breaking_server().await;
+        let client = signed_in(&base).await;
+        listening.abort();
+        let _ = listening.await;
+        let token = format!("refused-{}", Uuid::new_v4().simple());
+        let error = call(&client, op, &token).await;
+        assert!(!said(&error).contains(&token), "{op}: the token is shown");
+    }
+}
+
+/// `cancel_delete` is a `GET` that spends its token (§16.2): one request after
+/// a `503` and after a broken transfer.
+#[tokio::test]
+async fn cancel_delete_is_never_retried() {
+    let server = MockServer::start().await;
+    let client = logged_in_client_with_retry(&server).await;
+    let at = "/api/v1/auth/account/delete/cancel";
+    answer(&server, "GET", at, 503, "").await;
+    let error = client.privacy().cancel_delete("t").await.unwrap_err();
+    assert!(matches!(error, AxiamError::Network { .. }), "another type");
+    assert_eq!(sent(&server, at).await, 1);
+
+    let (base, asked, _) = breaking_server().await;
+    let client = signed_in(&base).await;
+    for token in ["t", "drop-t"] {
+        let before = asked.lock().unwrap().len();
+        client.privacy().cancel_delete(token).await.unwrap_err();
+        assert_eq!(asked.lock().unwrap().len(), before + 1, "asked twice");
+    }
+}
+
+/// A discovery document is public: no bearer goes with the request for it.
+#[tokio::test]
+async fn discovery_carries_no_bearer() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    let _ = client.oidc_discover().await;
+    let requests = server.received_requests().await.expect("recording");
+    let discovery: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path().starts_with("/.well-known/"))
+        .collect();
+    assert_eq!(discovery.len(), 1);
+    assert!(!discovery[0].headers.contains_key("authorization"));
 }
 
 /// A redirect's `Location` can hold the token: it reaches no error, another

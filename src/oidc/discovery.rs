@@ -9,6 +9,7 @@
 //! primitive family CONTRACT.md §9 already prescribes for this language.
 
 use crate::time::{Duration, Instant};
+use crate::wire::NoUrl as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -380,25 +381,31 @@ impl AxiamClient {
 
         self.oidc_discovery_cache()
             .get(&origin_key, move || async move {
-                let response = http
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| AxiamError::Network {
-                        message: format!("oidc discovery request failed: {e}"),
-                        source: Some(Box::new(e)),
-                    })?;
+                let response =
+                    http.get(url)
+                        .send()
+                        .await
+                        .no_url()
+                        .map_err(|e| AxiamError::Network {
+                            message: format!("oidc discovery request failed: {e}"),
+                            source: Some(Box::new(e)),
+                        })?;
                 if !response.status().is_success() {
                     let status = response.status().as_u16();
                     let message = response
                         .text()
                         .await
+                        .no_url()
                         .unwrap_or_else(|_| "no response body".to_string());
                     return Err(AxiamError::from_http_status(status, message));
                 }
-                response.json::<OidcConfiguration>().await.map_err(|e| {
-                    crate::rest::auth::decode_err("failed to parse discovery document", e)
-                })
+                response
+                    .json::<OidcConfiguration>()
+                    .await
+                    .no_url()
+                    .map_err(|e| {
+                        crate::rest::auth::decode_err("failed to parse discovery document", e)
+                    })
             })
             .await
     }

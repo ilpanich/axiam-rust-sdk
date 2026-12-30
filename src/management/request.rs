@@ -7,6 +7,7 @@
 //! §9 (single-flight refresh), §16 (retry) and §19 (telemetry) by
 //! construction rather than by 147 opportunities to forget one.
 
+use crate::wire::NoUrl as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -116,6 +117,16 @@ pub(crate) struct Call<'a> {
     pub query: &'a [(&'static str, String)],
 }
 
+/// The `GET`s that change state, each spending a single-use token: never
+/// retried (§16.2), or a lost answer is reported as a used token although the
+/// request had worked.
+fn spends_its_token(operation: &str) -> bool {
+    matches!(
+        operation,
+        "privacy.cancel_delete" | "privacy.download_export"
+    )
+}
+
 /// Whether the call carries something that must not be presented twice: the
 /// caller's password, a second-factor or ceremony proof, or a one-time token.
 fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bool {
@@ -222,7 +233,7 @@ impl AxiamClient {
         // §16.2: only reads are retried, and only through the shared runner so
         // the backoff, jitter and `Retry-After` floor are the contract's rather
         // than this module's.
-        let first = if retry && call.verb.is_read_only() {
+        let first = if retry && call.verb.is_read_only() && !spends_its_token(call.operation) {
             let runner = RetryRunner {
                 enabled: self.retry_enabled(),
                 operation: call.operation,
@@ -340,6 +351,7 @@ impl AxiamClient {
             let message = response
                 .text()
                 .await
+                .no_url()
                 .unwrap_or_else(|_| "no response body".to_string());
             finish(Some(status), Outcome::Failure);
             return Err(Attempt {
@@ -348,7 +360,7 @@ impl AxiamClient {
             });
         }
 
-        match response.bytes().await {
+        match response.bytes().await.no_url() {
             Ok(bytes) => {
                 finish(Some(status), Outcome::Success);
                 Ok(bytes.to_vec())

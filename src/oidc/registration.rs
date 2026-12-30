@@ -25,6 +25,7 @@
 //!    its response has already rotated the token; a delete whose `204` was lost
 //!    would read `401` on a retry. Only the read follows §16.
 
+use crate::wire::NoUrl as _;
 use serde_json::{Map, Value};
 
 use super::exchange::oauth2_error_or_fallback;
@@ -311,6 +312,7 @@ impl AxiamClient {
                     .omit_browser_credentials()
                     .send()
                     .await
+                    .no_url()
                     .map_err(|e| {
                         crate::retry::Attempt::bare(AxiamError::network(format!(
                             "read_client_registration request failed: {e}"
@@ -375,6 +377,7 @@ impl AxiamClient {
             .omit_browser_credentials()
             .send()
             .await
+            .no_url()
             .map_err(|e| {
                 AxiamError::network(format!("update_client_registration request failed: {e}"))
             })?;
@@ -404,6 +407,7 @@ impl AxiamClient {
             .omit_browser_credentials()
             .send()
             .await
+            .no_url()
             .map_err(|e| {
                 AxiamError::network(format!("delete_client_registration request failed: {e}"))
             })?;
@@ -421,7 +425,7 @@ async fn decode_registration(
     if !response.status().is_success() {
         return Err(oauth2_error_or_fallback(response).await);
     }
-    let value: Value = response.json().await.map_err(|e| {
+    let value: Value = response.json().await.no_url().map_err(|e| {
         AxiamError::network(format!("{operation}: failed to parse the response: {e}"))
     })?;
     ClientRegistration::from_json(value)
