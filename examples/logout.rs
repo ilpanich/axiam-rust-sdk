@@ -60,7 +60,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // clear this client's own session. Whether your local session ends is
     // your decision — a backend holding a service-account session must not
     // lose it because a *user* logged out.
-    println!("Redirect the user agent to:\n  {url}");
+    // The query holds the ID token: redirect to the URL, do not log it.
+    let endpoint = url.split('?').next().unwrap_or_default();
+    println!("Redirect the user agent to:\n  {endpoint}?… (query withheld)");
 
     // The redirect URI is honoured only if it exactly matches your client's
     // registered `post_logout_redirect_uris` — a separate list from
