@@ -569,6 +569,19 @@ describe('page reload', () => {
   });
 });
 
+describe('a permission denial', () => {
+  test('asks nothing, repeats nothing and is no authentication failure', stubOnly, async () => {
+    await connect();
+    await signIn();
+    const body = JSON.stringify({ error: 'authorization_denied', message: 'not permitted' });
+    site.next(CHECK, { respond: { status: 403, headers: { 'Content-Type': 'application/json' }, body } });
+    assert.match((await can()).error, /^authorization denied/);
+    assert.equal(site.calls(CHECK).length, 1);
+    assert.equal(site.calls(ME).length, 0);
+    assert.equal(site.calls(REFRESH).length, 0);
+  });
+});
+
 describe('a session that is over', () => {
   for (const [where, base] of [['the same origin', () => site], ['another origin', () => api]]) {
     test(`is no permission denial, on ${where}`, async () => {
@@ -654,6 +667,7 @@ describe('two tabs', () => {
     await signInThere();
     assert.deepEqual(await can(), { value: true });
     assert.deepEqual(api.calls(CHECK).map((entry) => entry.status), [403, 200]);
+    assert.equal(api.calls(ME).length, 1, 'who is signed in is asked once');
     await signInThere();
     assert.deepEqual(await call('refresh'), { value: undefined });
     await signInThere();
@@ -823,6 +837,17 @@ describe('another origin of the same site', () => {
     assert.deepEqual(await call('logout'), { value: undefined });
     assert.deepEqual(api.calls(LOGOUT).map((entry) => entry.status), [403, 204]);
     assert.deepEqual(await session(), []);
+  });
+
+  test('a logout after a reload with the access token gone fails, and says so', async () => {
+    await connect('client', api.origin);
+    await signIn();
+    await load();
+    await hideCookies();
+    await expireAccess();
+    await connect('client', api.origin);
+    assert.match((await call('logout')).error, /^authentication failed/);
+    assert.ok((await session()).includes('axiam_refresh'), 'the session is still there');
   });
 
   test('an origin that is not on the list gets no session', stubOnly, async () => {
