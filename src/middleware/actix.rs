@@ -37,7 +37,10 @@
 //!    standardized JSON error body (§10 closing requirement), via
 //!    [`AxiamExtractorError`]'s `actix_web::ResponseError` impl.
 //!    A `401` for a refused credential says `authentication failed` and no more;
-//!    the reason is in [`AxiamExtractorError::error`], for the application.
+//!    the reason is in [`AxiamExtractorError::error`], for the application, and
+//!    in the log (`tracing` target `axiam_sdk::middleware`: `debug` for a
+//!    refused token, `warn` when the keys cannot be fetched). The `500` of a
+//!    misconfigured guard is as terse, with the detail in the log at `error`.
 //!
 //! The verified result is never cached beyond the token's own `exp` — the
 //! [`crate::token::JwksVerifier`] re-checks `exp` on every call, so no
@@ -249,7 +252,10 @@ impl actix_web::ResponseError for AxiamExtractorError {
 
     fn error_response(&self) -> HttpResponse {
         let (error, message) = match &self.error {
-            error if self.misconfigured => ("internal_error", error.to_string()),
+            error if self.misconfigured => {
+                tracing::error!(target: "axiam_sdk::middleware", error = %error, "the guard is misconfigured");
+                ("internal_error", "the server is misconfigured".to_string())
+            }
             AxiamError::Authz { message, .. } => ("authorization_denied", message.clone()),
             AxiamError::Auth { .. } | AxiamError::Network { .. } => (
                 "authentication_failed",
@@ -322,6 +328,7 @@ impl AxiamExtractorError {
     }
 
     fn invalid_claim(name: &str, challenge: Option<String>) -> Self {
+        tracing::debug!(target: "axiam_sdk::middleware", claim = name, "token refused: invalid claim");
         Self::auth(format!("invalid {name} claim"), challenge)
     }
 
@@ -348,6 +355,26 @@ impl AxiamExtractorError {
             misconfigured: false,
             public: None,
         }
+    }
+}
+
+/// Say in the log why a credential was refused, which the `401` body does not.
+///
+/// A refusal's message may go on, after a `:`, with a decoding error that
+/// quotes the token, so only what stands before it is written. Keys that cannot
+/// be fetched are the operator's to mend: that message is the transport's.
+fn log_refusal(error: &AxiamError) {
+    match error {
+        AxiamError::Network { message, .. } => tracing::warn!(
+            target: "axiam_sdk::middleware",
+            reason = %message,
+            "tokens cannot be verified"
+        ),
+        AxiamError::Auth { message, .. } | AxiamError::Authz { message, .. } => tracing::debug!(
+            target: "axiam_sdk::middleware",
+            reason = message.split(':').next().unwrap_or_default(),
+            "token refused"
+        ),
     }
 }
 
@@ -516,6 +543,7 @@ impl actix_web::FromRequest for AxiamUser {
                     },
                 )
                 .await
+                .inspect_err(log_refusal)
                 .map_err(|e| AxiamExtractorError {
                     error: e,
                     challenge: invalid_token_challenge.clone().map(String::into_boxed_str),

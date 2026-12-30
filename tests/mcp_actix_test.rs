@@ -21,6 +21,8 @@
 
 #![cfg(feature = "actix")]
 
+mod log_capture;
+
 use actix_web::dev::Payload;
 use actix_web::{App, FromRequest, HttpRequest, ResponseError, test, web};
 use axiam_sdk::client::AxiamClient;
@@ -273,6 +275,50 @@ async fn a_refused_token_is_answered_with_one_generic_body() {
             err.error().to_string(),
             "authentication error: authentication failed",
             "{what}: the reason is kept for the application"
+        );
+    }
+}
+
+/// The log says why: at `debug` for a refused token, at `warn` when the keys
+/// could not be fetched. Neither line holds the token.
+#[tokio::test]
+async fn why_a_token_was_refused_is_in_the_log() {
+    let server = MockServer::start().await;
+    mount_jwks(&server).await;
+    let without_keys = MockServer::start().await;
+
+    let cases = [
+        (
+            &server,
+            issue_token(Some(EXPECTED_AUDIENCE), true),
+            "DEBUG ",
+            "token expired",
+        ),
+        (
+            &without_keys,
+            issue_token(Some(EXPECTED_AUDIENCE), false),
+            "WARN ",
+            "JWKS",
+        ),
+    ];
+    for (keys, token, level, reason) in cases {
+        let req = test::TestRequest::default()
+            .app_data(web::Data::new(plain_verifier(keys)))
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request();
+        log_capture::start();
+        extract(&req).await.expect_err(reason);
+        let events: Vec<String> = log_capture::events()
+            .into_iter()
+            .filter(|e| e.contains(" axiam_sdk::middleware "))
+            .collect();
+        assert_eq!(events.len(), 1, "{reason}: {events:?}");
+        assert!(events[0].starts_with(level), "{}", events[0]);
+        assert!(events[0].contains(reason), "{}", events[0]);
+        // Never print the token, even on failure.
+        assert!(
+            token.split('.').all(|part| !events[0].contains(part)),
+            "{reason}: the log holds part of the token"
         );
     }
 }

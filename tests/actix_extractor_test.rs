@@ -8,6 +8,8 @@
 
 #![cfg(feature = "actix")]
 
+mod log_capture;
+
 use actix_web::{FromRequest, test::TestRequest, web};
 use axiam_sdk::AxiamError;
 use axiam_sdk::middleware::AxiamUser;
@@ -512,6 +514,24 @@ async fn missing_guard_verifier_app_data_yields_500() {
     assert_eq!(
         err.status_code(),
         actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    log_capture::start();
+    let body = actix_web::body::to_bytes(err.error_response().into_body())
+        .await
+        .expect("readable body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+    assert_eq!(
+        body,
+        json!({"error": "internal_error", "message": "the server is misconfigured"})
+    );
+    // The detail is for the application and its log, not for the caller.
+    assert!(err.error().to_string().contains("GuardVerifier"));
+    let events = log_capture::events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ERROR ") && e.contains("GuardVerifier")),
+        "{events:?}"
     );
 }
 
