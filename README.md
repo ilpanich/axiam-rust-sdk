@@ -537,7 +537,7 @@ dependencies for the transports/integrations it actually uses:
 | `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS/EdDSA verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
 | `grpc` | on | `AuthzGrpcClient` gRPC transport: `check_access`/`batch_check`; `UserInfoGrpcClient` gRPC `get_user_info` (OIDC identity read, CONTRACT §1.1); `TokenGrpcClient` gRPC `validate_token`/`introspect_token` (CONTRACT §1.1.1, reading `cnf` per §10.3) — all over a shared lazily-connected `tonic::Channel`, with the shared single-flight refresh guard driven on `UNAUTHENTICATED` |
 | `amqp` | on | `consume(amqp_url, queue, signing_key, target, skew, handler)` closure-handler AMQP consumer with mandatory pre-handler HMAC-SHA256 verification (CONTRACT.md §8), `AuthzRequester` — signed AMQP authorization requests with verified, bound answers (CONTRACT.md §8), and `reactor_serve(config, handler)` — the CONTRACT.md §22 reactor runtime (hook events, signed in **both** directions) |
-| `observability` | off | Enables `tracing` instrumentation crate-wide beyond the mandatory AMQP security-event logging (which is always emitted regardless of this flag) |
+| `observability` | off | Enables `tracing` instrumentation crate-wide beyond what is always emitted regardless of this flag: the AMQP security events, the error of a role rebind nobody waits for (§27.6.1) and the Actix guard's refusals |
 | — | — | `webhook::verify_webhook` (CONTRACT.md §13) has no feature of its own: it is compiled whenever `rest` **or** `amqp` is on, since both already vendor its `hmac`/`sha2`/`hex`/`subtle` inputs. With the default feature set it is always available |
 | `actix` | off | The `AxiamUser` Actix-Web `FromRequest` extractor (CONTRACT.md §10 route guard). Implies `rest` (shares the same `JwksVerifier`) |
 | `macros` | off | The `#[require_access]` / `#[require_auth]` / `#[require_role]` declarative authorization attribute macros (CONTRACT.md §11), plus the programmatic `middleware::RequireAccess` guard. Implies `actix` |
@@ -1137,7 +1137,9 @@ the standardized `{ "error", "message" }` JSON body: 401 `authentication_failed`
 (unresolvable resource id), and 503 `authz_unavailable` (transport failure —
 **fail closed**, never allow on error). No decision is cached.
 The `401` of a refused token says `authentication failed` and nothing about why; the application
-reads the reason from `AxiamExtractorError::error`.
+reads the reason from `AxiamExtractorError::error`, or from the log: `tracing` target
+`axiam_sdk::middleware`, at `debug` for a refused token and at `warn` when the keys cannot be
+fetched. A misconfigured guard answers `500` with a fixed text and logs the detail at `error`.
 
 For handlers that don't fit the attribute shape, the same logic is available
 programmatically via `middleware::RequireAccess`:
@@ -2251,8 +2253,8 @@ let role  = client.roles().get(role_id).await?;
 client.roles().assign_to_user(role_id, &AssignRoleToUserRequest { user_id, resource_id: None }).await?;
 ```
 
-Operations hang off **namespace handles** rather than the client. Twenty namespaces have a
-`list` and fourteen a `get`, so flattening them would need a disambiguating prefix invented
+Operations hang off **namespace handles** rather than the client. Nineteen namespaces have a
+`list` and nineteen a `get`, so flattening them would need a disambiguating prefix invented
 once per operation — and would bury the eight §1 methods most callers want under five times
 as many they do not. Acquiring a handle performs no I/O.
 
@@ -2267,7 +2269,7 @@ reimplemented, and none of it can be forgotten per-operation.
 use axiam_sdk::management::models::SetEmailTemplateRequest;
 
 // The transactional mail templates, per organization and per tenant. `kind` is an
-// open set ("activation", "password_reset", ...); `set_*` replaces all three texts.
+// open set; `template.kind.as_str()` gives the text of a listed one ("activation", "password_reset", ...); `set_*` replaces all three texts.
 let templates = client.email_templates().list_tenant(tenant_id).await?;
 client.email_templates().set_tenant(tenant_id, "password_reset", &SetEmailTemplateRequest {
     subject, html_body, text_body,
@@ -2296,13 +2298,14 @@ device token) drops that token: it ended with the old secret. Sign in again.
 .rotate_secret()` twice invalidates the secret the first call returned and you already
 stored.
 
-**Seventeen `PUT`s patch, six replace.** A sparse update sends only the fields you set —
+**Seventeen `PUT`s patch, thirteen replace.** A sparse update sends only the fields you set —
 an unset field is *absent* from the wire body, not `null`, so it is left unchanged.
 But `settings().set_org()`, `email_config().set_org()`, `webauthn_policy().set()`,
-`ca_certificates().set_mtls_trust_anchor()` and `email_templates().set_org()` / `set_tenant()`
-**replace**: what you omit is not preserved.
-Their request types have required fields, so a half-filled one does not compile — which is
-the point, since sending a subset of `SetOrgSettings` resets the other eighteen.
+`ca_certificates().set_mtls_trust_anchor()`, `email_templates().set_org()` / `set_tenant()`,
+`directory().set()`, `saml().update_service_provider()`, `ssf().update_stream()`,
+`scim_targets().update()` and `network().replace_segment()` / `replace_profile()` /
+`replace_policy()` **replace**: what you omit is not preserved. Read, convert, change, write.
+Sending a subset of `SetOrgSettings` resets the other eighteen.
 
 **Seven calls return a secret exactly once.** Creating a service account or an OAuth2
 client, minting a SCIM token, generating a certificate, a CA, a signing CA or a PGP key.
@@ -2573,6 +2576,13 @@ Dropping the `apply` future (a timeout, a `select!`) once the unassign has been 
 the pair: it runs on in a task of its own, within the client's request timeouts, and restores the
 previous binding if the unassign had not been answered when the future was dropped. It cannot
 outlive the process or the async runtime.
+
+**`close()`, `logout()` and a new sign-in end the pair too**: what is left of it is refused locally,
+and the subject can be left without the role. An application that wants to close or sign out waits
+for `apply` first: after a timeout or a Ctrl-C, keep awaiting the task that runs it instead of
+dropping its future. Where nobody receives the result and the binding is not known to be in place,
+one `error` is logged (`tracing` target `axiam_sdk::manifest`) with the role, the subject and the
+resource; run `plan` and look before the next `apply`.
 
 ### Examples
 

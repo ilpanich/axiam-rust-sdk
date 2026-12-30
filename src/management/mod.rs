@@ -29,9 +29,9 @@
 //! # }
 //! ```
 //!
-//! §27.2 makes that normative rather than stylistic: twenty namespaces have a
-//! `list` and fourteen a `get`, so a flat surface would need a disambiguating
-//! prefix invented once per operation — and 147 more methods on `AxiamClient`
+//! §27.2 makes that normative rather than stylistic: nineteen namespaces have a
+//! `list` and nineteen a `get`, so a flat surface would need a disambiguating
+//! prefix invented once per operation — and some 200 more methods on `AxiamClient`
 //! would bury the eight most callers actually want.
 //!
 //! Acquiring a handle performs no I/O. It borrows the client, so it cannot

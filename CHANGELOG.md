@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Text put into a management path (an email template `kind`, a data-export or cancel-deletion
-  token, a consent `client_id`, a user's path parameter) is percent-encoded. It was inserted as it
+- Text put into a management path (an email template `kind`, a data-export token, a consent
+  `client_id`, an MFA `method_id`) is percent-encoded. It was inserted as it
   was, so a value holding `/`, `?` or `#` could reach another route. `""`, `"."` and `".."` are
   refused before any request.
 - **AMQP consumer**: a signed body that names another tenant than the consumer's own is discarded
@@ -42,11 +42,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed"}`; a request with no credential or a non-Bearer scheme keeps its message, and the status,
   the `error` code and the `WWW-Authenticate` challenge are unchanged. **Upgrade note:** an
   application that read the reason from the body reads it from `AxiamExtractorError::error` instead.
+  The reason is also logged (`tracing` target `axiam_sdk::middleware`: `debug` for a refused token,
+  `warn` when the keys cannot be fetched).
+- **Actix guard**: the `500` of a misconfigured guard no longer puts the detail in the body; it is
+  logged at `error`.
+- `AccountLockReport`'s `Debug` leaves out `old_email`, `new_email` and `current_email` too.
+- **Browser build**: after a CSRF refusal, an answer of `GET /api/v1/auth/me` without
+  `X-CSRF-Token` is no token; the refused one is not sent again.
 - A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
   assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
   restore included, now runs to its end in a task of its own, within the client's request timeouts.
-  When the future is dropped before the unassign is answered and no answer ever arrives, the previous
-  binding is assigned again.
+  When the future is dropped and the outcome of the unassign stays unknown (no answer, a `5xx`), the
+  previous binding is assigned again; after a refusal nothing is assigned. `close()`, `logout()` and
+  a new sign-in still end the pair: wait for `apply` before them. Where nobody receives the result and
+  the binding is not known to be in place, one `error` is logged (`tracing` target
+  `axiam_sdk::manifest`). `tracing` is therefore a dependency of the `rest` feature now.
 - **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
   session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
   the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
@@ -62,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TemplateKind::as_str()`, for the `kind` the template operations take.
 - The `email_templates` management namespace (eight operations) and
   `privacy().get_oidc_consent_client()`. They need AXIAM 1.9.0 or later.
 - **Browser build**: `restoreSession()` takes up the session after a page reload, and
