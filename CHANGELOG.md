@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `GET` redirected to another port of the server's host was followed, with `X-Tenant-ID`,
+  `X-CSRF-Token` and, as the `Referer`, the URL (which for `download_export` holds the token). A
+  redirect is now followed only within the origin of the base URL; an `http` base URL redirected to
+  `https` is no longer followed either.
+
 - No error of a management call holds the request URL, which for `download_export` carries the
   export token.
 - An AMQP URL that cannot be parsed is refused with a fixed text. The parser's message was repeated,

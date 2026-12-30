@@ -566,35 +566,22 @@ reason: None,
             // so there are two clients: the default one follows none, and the
             // one for reads follows within the origin only.
             //
-            // Host-isolation (3A, defense in depth): never follow a redirect that
-            // leaves our own origin. reqwest strips Authorization/Cookie on a
-            // cross-host redirect but forwards custom headers (X-Tenant-ID /
-            // X-CSRF-Token) — so a redirect to a third-party host would leak the
-            // tenant identifier and CSRF token. Same-host redirects are followed
-            // (capped at 10, matching reqwest's default); cross-host redirects are
-            // not followed (the 3xx is returned as-is).
-            //
-            // Scheme-downgrade isolation (SDK-04): comparing host alone would let a
-            // same-host `https://…` -> `http://…` redirect be followed, re-sending
-            // X-Tenant-ID / X-CSRF-Token over cleartext. So a redirect that drops
-            // from the original secure scheme to a less-secure one (https -> http)
-            // is also refused, even on the same host.
-            let redirect_base_host = base_url.host_str().map(str::to_owned);
-            let redirect_base_scheme = base_url.scheme().to_owned();
+            // Origin isolation: never follow a redirect that leaves our own
+            // origin, another port or scheme of the same host included.
+            // reqwest strips Authorization and Cookie there, but forwards
+            // custom headers (X-Tenant-ID, X-CSRF-Token) and sends the URL,
+            // which can hold a one-time token, as the Referer. Same-origin
+            // redirects are followed (capped at 10, matching reqwest's
+            // default); any other 3xx is returned as-is.
+            let redirect_origin = base_url.origin();
             let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error("too many redirects");
                 }
-                // Refuse a downgrade from the original secure scheme (https) to a
-                // non-https scheme, regardless of host.
-                if redirect_base_scheme.eq_ignore_ascii_case("https")
-                    && !attempt.url().scheme().eq_ignore_ascii_case("https")
-                {
-                    return attempt.stop();
-                }
-                match (attempt.url().host_str(), redirect_base_host.as_deref()) {
-                    (Some(next), Some(base)) if !next.eq_ignore_ascii_case(base) => attempt.stop(),
-                    _ => attempt.follow(),
+                if attempt.url().origin() == redirect_origin {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
                 }
             });
 

@@ -330,3 +330,38 @@ async fn a_transport_error_does_not_carry_the_export_token() {
         );
     }
 }
+
+/// A redirect's `Location` can hold the token: it reaches no error, another
+/// origin is asked nothing, and on the own origin the redirect policy of a
+/// `GET` (§34.2 P11) adds its one request and no more.
+#[tokio::test]
+async fn a_redirected_export_does_not_tell_where_to() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let client = logged_in_client_with_retry(&server).await;
+
+    for (target, followed) in [(other.uri(), 0), (server.uri(), 1)] {
+        let token = Uuid::new_v4().simple().to_string();
+        let at = format!("{EXPORT}{token}");
+        let moved = format!("/moved/{token}");
+        Mock::given(method("GET"))
+            .and(path(at.as_str()))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{target}{moved}").as_str()),
+            )
+            .mount(&server)
+            .await;
+        answer(&server, "GET", &moved, 503, "").await;
+
+        let error = client.privacy().download_export(&token).await.unwrap_err();
+        assert!(
+            !said(&error).contains(&token),
+            "the Location is in the error"
+        );
+        assert_eq!(sent(&server, &at).await, 1);
+        assert_eq!(sent(&server, &moved).await, followed);
+    }
+    let elsewhere = other.received_requests().await.expect("recording");
+    assert!(elsewhere.is_empty(), "the redirect left the origin");
+}
