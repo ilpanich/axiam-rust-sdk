@@ -11,6 +11,7 @@
 
 #![cfg(feature = "rest")]
 
+mod log_capture;
 mod management_support;
 
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,8 @@ struct State {
     /// Never answer the assign that follows the one `refuse_next_assign` refused.
     stall_restore: bool,
     refused_one: bool,
+    /// Refuse every unassign with this status: nothing is removed.
+    refuse_every_unassign: Option<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -305,10 +308,14 @@ impl Respond for Tenant {
                     return ResponseTemplate::new(400).set_body_string("unassign refused");
                 }
                 let before = s.assignments.len();
-                s.assignments.retain(|a| {
-                    !(a.role == role && a.subject == subject && a.resource_id == resource)
-                });
-                if s.lose_unassign_answer {
+                if s.refuse_every_unassign.is_none() {
+                    s.assignments.retain(|a| {
+                        !(a.role == role && a.subject == subject && a.resource_id == resource)
+                    });
+                }
+                if let Some(status) = s.refuse_every_unassign {
+                    ResponseTemplate::new(status).set_body_string("unassign refused")
+                } else if s.lose_unassign_answer {
                     ResponseTemplate::new(502).set_body_string("bad gateway")
                 } else if s.assignments.len() == before || s.unassign_already_gone {
                     ResponseTemplate::new(404).set_body_string(
@@ -986,6 +993,81 @@ async fn drop_apply_once_sent(
     apply.abort();
     assert!(apply.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// A refusal says that nothing was removed, so there is nothing to restore,
+/// cancelled or not: a restore could grant again what somebody else has just
+/// taken away.
+#[tokio::test]
+async fn a_dropped_rebind_restores_nothing_after_a_refused_unassign() {
+    for status in [400, 403, 409, 429] {
+        log_capture::start();
+        let (client, tenant, server, _, _) = a_binding_of("users").await;
+        {
+            let mut state = tenant.state();
+            state.answer_late = Some("DELETE");
+            state.refuse_every_unassign = Some(status);
+        }
+        let at = mark(&server).await;
+        drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+        assert_eq!(writes_since(&server, at).await.len(), 1, "{status}");
+        assert_eq!(log_capture::events(), Vec::<String>::new(), "{status}");
+    }
+}
+
+/// `close()` after a dropped `apply` ends the pair too: what is left of it is
+/// refused locally, and since nobody receives the result, one error says so.
+#[tokio::test]
+async fn a_rebind_ended_by_close_is_logged_once() {
+    log_capture::start();
+    let (client, tenant, server, site, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let (role, user) = {
+        let state = tenant.state();
+        (state.assignments[0].role, state.assignments[0].subject)
+    };
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    client.close().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        1,
+        "nothing after close"
+    );
+    assert!(tenant.state().assignments.is_empty());
+    let events = log_capture::events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.starts_with("ERROR axiam_sdk::manifest "), "{event}");
+    for id in [role, user, site] {
+        assert!(event.contains(&id.to_string()), "{event}");
+    }
+}
+
+/// A pair that ends with the binding in place says nothing.
+#[tokio::test]
+async fn a_dropped_rebind_that_ends_with_the_binding_logs_nothing() {
+    for lost in [false, true] {
+        log_capture::start();
+        let (client, tenant, server, _, _) = a_binding_of("users").await;
+        {
+            let mut state = tenant.state();
+            state.answer_late = Some("DELETE");
+            state.lose_unassign_answer = lost;
+        }
+        drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+        assert_eq!(tenant.state().assignments.len(), 1);
+        assert_eq!(log_capture::events(), Vec::<String>::new(), "lost: {lost}");
+    }
 }
 
 // ---- S2-R6: a 404 on an unassign ------------------------------------------

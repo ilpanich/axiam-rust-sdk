@@ -81,7 +81,10 @@ default = ["rest", "grpc", "amqp", "opaque"]
 # `X25519MLKEM768` first in its own handshakes without installing a
 # process-default provider (rule 3). Both are already in the graph through
 # reqwest's `rustls` feature; this names them.
-rest = ["dep:reqwest", "dep:ring", "dep:zeroize", "dep:sha2", "dep:getrandom", "dep:base64", "dep:hmac", "dep:hex", "dep:subtle", "dep:rustls", "dep:rustls-platform-verifier"]
+# `tracing` is part of `rest`: CONTRACT.md §27.6.1 (contract 1.76) wants an error
+# logged where nobody receives the result of a role rebind, and the Actix guard
+# says in the log why it refused a token.
+rest = ["dep:tracing", "dep:reqwest", "dep:ring", "dep:zeroize", "dep:sha2", "dep:getrandom", "dep:base64", "dep:hmac", "dep:hex", "dep:subtle", "dep:rustls", "dep:rustls-platform-verifier"]
 # CONTRACT.md §23 OPAQUE (RFC 9807). Its own feature, and in `default`, because
 # it is genuinely optional for a consumer: it is the only thing in this crate
 # that pulls an elliptic-curve stack and an Argon2/scrypt implementation, and a

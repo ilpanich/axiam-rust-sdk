@@ -186,7 +186,31 @@ pub(crate) fn from_management_status(
         }
         // 401/403/409/5xx and everything else keep §2's mapping exactly;
         // `from_http_status` already splits 409 into `AuthzKind::Conflict`.
-        other => AxiamError::from_http_status(other, body),
+        other => match AxiamError::from_http_status(other, body) {
+            // §2 folds these into `Network` with the transport failures, so the
+            // status is kept: the server answered, and did nothing (§27.6.1).
+            AxiamError::Network { message, .. } if (400..500).contains(&other) && other != 408 => {
+                AxiamError::network_with_source(message, Box::new(Refused(other)))
+            }
+            error => error,
+        },
+    }
+}
+
+/// A `4xx` answer that no other error type keeps the status of.
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP {0}")]
+struct Refused(u16);
+
+/// Whether a failed write is known to have changed nothing: the server refused
+/// it, or the SDK never sent it. Everything else (no answer, a `408`, a `5xx`)
+/// leaves the outcome unknown.
+pub(crate) fn is_definite_refusal(error: &AxiamError) -> bool {
+    match error {
+        AxiamError::Auth { .. } | AxiamError::Authz { .. } => true,
+        AxiamError::Network { source, .. } => source
+            .as_ref()
+            .is_some_and(|s| s.is::<ValidationError>() || s.is::<Refused>()),
     }
 }
 

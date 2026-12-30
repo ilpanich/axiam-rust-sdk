@@ -117,6 +117,7 @@ use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::client::AxiamClient;
+use crate::management::error::is_definite_refusal;
 use crate::management::models;
 use crate::management::page::PageRequest;
 use plan::{Resolved, topological_order, validate};
@@ -237,6 +238,14 @@ impl<'c> Manifest<'c> {
     /// has started still runs to its end, in a task of its own, so that the
     /// subject is not left without the role. Nobody receives its result; `plan`
     /// again to see it. It cannot outlive the process or the async runtime.
+    ///
+    /// **`close()`, `logout()` and a new sign-in end that pair too**: what is
+    /// left of it is refused locally, and the subject can be left without the
+    /// role. An application that wants to close or sign out waits for `apply`
+    /// first, for example by running it in a task that it awaits instead of
+    /// dropping the future. Where nobody receives the result and the binding is
+    /// not known to be in place, one `error` is logged (`tracing` target
+    /// `axiam_sdk::manifest`) naming the role, the subject and the resource.
     pub async fn apply(&self, manifest: &ManagementManifest) -> Result<ApplyReport, AxiamError> {
         validate(manifest)?;
         // Every request belongs to the session this started in (§9 rule 10).
@@ -1620,10 +1629,13 @@ impl<'c> Manifest<'c> {
             Ok(removed) => removed,
             Err(error) => {
                 // A caller that stopped waiting cannot look and run `apply`
-                // again, and the server may have carried the unassign out
-                // (§27.6.1). If it had not, the server refuses this assign.
-                if caller.is_closed() {
-                    let _ = self
+                // again. Where the server may have carried the unassign out,
+                // the previous binding is assigned again (§27.6.1); if it had
+                // not, the server refuses this assign. After a refusal there is
+                // nothing to restore, and a restore could grant again what
+                // somebody else has just taken away.
+                if caller.is_closed() && self.outcome_unknown(&error) {
+                    let restore = self
                         .assign(
                             subject_kind,
                             role_id,
@@ -1633,6 +1645,9 @@ impl<'c> Manifest<'c> {
                             previous.tenant_scope,
                         )
                         .await;
+                    if !holds_binding(&restore) {
+                        report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+                    }
                 }
                 return Err(error.into());
             }
@@ -1652,6 +1667,9 @@ impl<'c> Manifest<'c> {
         {
             // Nothing was removed by this run: nothing to restore.
             if !removed {
+                if caller.is_closed() {
+                    report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+                }
                 return Err(StepError::NothingHeld(error));
             }
             // The subject now holds no such role. Put the previous
@@ -1666,12 +1684,26 @@ impl<'c> Manifest<'c> {
                     previous.tenant_scope,
                 )
                 .await;
+            if caller.is_closed() && !holds_binding(&restore) {
+                report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+            }
             return Err(StepError::Rebind(Box::new(RebindFailure {
                 error,
                 restore,
             })));
         }
         Ok(())
+    }
+
+    /// Whether the server may have carried out a write that failed with `error`.
+    fn outcome_unknown(&self, error: &AxiamError) -> bool {
+        // In a browser the answer to a request of a session that has ended is
+        // discarded and read as a `401`, so it says nothing about the write.
+        #[cfg(target_arch = "wasm32")]
+        if self.client.cookies_of(self.client.session_epoch()).is_err() {
+            return true;
+        }
+        !is_definite_refusal(error)
     }
 
     /// `roles.assign_to_*`, for whichever kind of subject.
@@ -1804,6 +1836,29 @@ enum StepError {
     /// previous binding did. Boxed: two errors side by side would make every
     /// step's `Result` carry them inline (clippy `result_large_err`).
     Rebind(Box<RebindFailure>),
+}
+
+/// Whether the answer to an assign says that the subject holds the binding: it
+/// was made, or the server already had it.
+fn holds_binding(assigned: &Result<(), AxiamError>) -> bool {
+    assigned
+        .as_ref()
+        .map_or_else(AxiamError::is_conflict, |()| true)
+}
+
+/// §27.6.1 (contract 1.76): nobody receives the result of the pair any more, and
+/// it ended without the binding in place, or without knowing. Names what was
+/// bound and nothing else (§7).
+fn report_lost_binding(kind: Subject, role_id: Uuid, subject_id: Uuid, resource_id: Option<Uuid>) {
+    tracing::error!(
+        target: "axiam_sdk::manifest",
+        role_id = %role_id,
+        subject_kind = ?kind,
+        subject_id = %subject_id,
+        resource_id = %resource_id.map_or_else(|| "none".to_owned(), |id| id.to_string()),
+        "apply was dropped and its role rebind ended without the binding in place, or without \
+         knowing: run plan, and look before the next apply"
+    );
 }
 
 /// The two results a failed binding `Update` reports (§27.6.1 item 2).
