@@ -49,6 +49,33 @@ async fn fetches_and_returns_the_discovery_document() {
     );
 }
 
+/// §21.5 (contract 1.76): a deployment without an absolute issuer leaves the
+/// four `*_signing_alg_values_supported` members out, and `private_key_jwt`
+/// with them.
+#[tokio::test]
+async fn a_document_without_the_four_signing_alg_members_decodes() {
+    let document = oidc_support::discovery_document("https://iam.example.com");
+    let members = [
+        "token_endpoint_auth_signing_alg_values_supported",
+        "revocation_endpoint_auth_signing_alg_values_supported",
+        "introspection_endpoint_auth_signing_alg_values_supported",
+        "backchannel_authentication_request_signing_alg_values_supported",
+    ];
+    for member in members {
+        assert!(document.get(member).is_none(), "{member}");
+    }
+    let configuration: axiam_sdk::oidc::OidcConfiguration =
+        serde_json::from_value(document).expect("decodes");
+    for list in [
+        configuration.token_endpoint_auth_signing_alg_values_supported,
+        configuration.revocation_endpoint_auth_signing_alg_values_supported,
+        configuration.introspection_endpoint_auth_signing_alg_values_supported,
+        configuration.backchannel_authentication_request_signing_alg_values_supported,
+    ] {
+        assert!(list.unwrap_or_default().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn concurrent_cold_cache_calls_collapse_to_one_fetch() {
     let mock_server = MockServer::start().await;

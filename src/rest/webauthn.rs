@@ -105,6 +105,12 @@ pub struct WebauthnCredential {
     pub name: String,
     /// `"passkey"` or `"security_key"`, as the server classified it.
     pub credential_type: String,
+    /// The signature algorithm by name (`ES256`, `EdDSA`, `RS256`, …; an open
+    /// set, so any other string is possible). `None` while it is not recorded,
+    /// and from a server older than contract 1.76 (§27.18 (d)). Read-only: no
+    /// policy depends on it.
+    #[serde(default)]
+    pub algorithm: Option<String>,
     /// RFC 3339 timestamp of enrolment.
     pub created_at: String,
     /// RFC 3339 timestamp of the last successful assertion, if there has been

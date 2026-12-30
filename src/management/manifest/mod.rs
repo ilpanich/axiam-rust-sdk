@@ -1552,10 +1552,12 @@ impl<'c> Manifest<'c> {
                 // A task of its own: dropping `apply` after the unassign must
                 // not leave the subject without the role.
                 let client = self.client.clone();
+                // Closed once `apply` is dropped, which the task reads.
+                let (caller, _waiting) = tokio::sync::oneshot::channel::<()>();
                 crate::detached::run_detached(async move {
                     let this = Manifest { client: &client };
                     Ok(this
-                        .rebind(subject_kind, role_id, subject_id, inherit, previous)
+                        .rebind(subject_kind, role_id, subject_id, inherit, previous, caller)
                         .await)
                 })
                 .await??;
@@ -1605,14 +1607,36 @@ impl<'c> Manifest<'c> {
         subject_id: Uuid,
         inherit: bool,
         previous: Held,
+        caller: tokio::sync::oneshot::Sender<()>,
     ) -> Result<(), StepError> {
         let resource_id = previous.resource_id;
 
         // There is no update endpoint: unassign, then assign. A failed
         // unassign changes nothing and is an ordinary failure.
-        let removed = self
+        let removed = match self
             .unassign_for_plan(subject_kind, role_id, subject_id, resource_id)
-            .await?;
+            .await
+        {
+            Ok(removed) => removed,
+            Err(error) => {
+                // A caller that stopped waiting cannot look and run `apply`
+                // again, and the server may have carried the unassign out
+                // (§27.6.1). If it had not, the server refuses this assign.
+                if caller.is_closed() {
+                    let _ = self
+                        .assign(
+                            subject_kind,
+                            role_id,
+                            subject_id,
+                            previous.resource_id,
+                            previous.inherit,
+                            previous.tenant_scope,
+                        )
+                        .await;
+                }
+                return Err(error.into());
+            }
+        };
         if let Err(error) = self
             .assign(
                 subject_kind,

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::AxiamError;
 use crate::client::AxiamClient;
 use crate::management::models;
-use crate::management::request::{Call, Verb};
+use crate::management::request::{Call, Verb, path_segment};
 use crate::management::scope::Scope;
 
 /// The `email_templates` namespace handle.
@@ -77,6 +77,7 @@ impl<'c> EmailTemplates<'c> {
     /// `GET /api/v1/organizations/{org_id}/email-templates/{kind}`
     pub async fn get_org(&self, kind: &str) -> Result<models::EmailTemplateView, AxiamError> {
         let org_id = self.scope.org(self.client, "email_templates.get_org")?;
+        let kind = path_segment("email_templates.get_org", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.get_org",
@@ -103,6 +104,7 @@ impl<'c> EmailTemplates<'c> {
         body: &models::SetEmailTemplateRequest,
     ) -> Result<models::EmailTemplateView, AxiamError> {
         let org_id = self.scope.org(self.client, "email_templates.set_org")?;
+        let kind = path_segment("email_templates.set_org", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.set_org",
@@ -121,6 +123,7 @@ impl<'c> EmailTemplates<'c> {
     /// issued exactly once, including the ones that look idempotent.
     pub async fn delete_org(&self, kind: &str) -> Result<(), AxiamError> {
         let org_id = self.scope.org(self.client, "email_templates.delete_org")?;
+        let kind = path_segment("email_templates.delete_org", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.delete_org",
@@ -158,6 +161,7 @@ impl<'c> EmailTemplates<'c> {
         tenant_id: Uuid,
         kind: &str,
     ) -> Result<models::EmailTemplateView, AxiamError> {
+        let kind = path_segment("email_templates.get_tenant", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.get_tenant",
@@ -184,6 +188,7 @@ impl<'c> EmailTemplates<'c> {
         kind: &str,
         body: &models::SetEmailTemplateRequest,
     ) -> Result<models::EmailTemplateView, AxiamError> {
+        let kind = path_segment("email_templates.set_tenant", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.set_tenant",
@@ -201,6 +206,7 @@ impl<'c> EmailTemplates<'c> {
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.
     pub async fn delete_tenant(&self, tenant_id: Uuid, kind: &str) -> Result<(), AxiamError> {
+        let kind = path_segment("email_templates.delete_tenant", "kind", kind)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "email_templates.delete_tenant",

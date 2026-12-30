@@ -155,7 +155,10 @@ pub struct OidcConfiguration {
     /// (`PS256`, `ES256`, `EdDSA`); FAPI 2.0 §5.3.1.1 is why they are one
     /// profile.
     ///
-    /// `Option` for [`Self::code_challenge_methods_supported`]'s reason.
+    /// `Option` for [`Self::code_challenge_methods_supported`]'s reason. A
+    /// deployment without an absolute issuer leaves it out, as it does the other
+    /// three `*_signing_alg_values_supported` members of client authentication
+    /// and CIBA (contract 1.76, §21.5): read `None` as an empty list.
     #[serde(default)]
     pub token_endpoint_auth_signing_alg_values_supported: Option<Vec<String>>,
 

@@ -68,6 +68,18 @@ fn encoding_key(fixture: &SigningKeyFixture) -> EncodingKey {
     EncodingKey::from_ed_der(&der)
 }
 
+/// An access token (`typ: at+jwt`, §10.1 rule 10) of `tenant`, signed by `key`.
+pub fn sign_guard_token(key: &SigningKeyFixture, tenant: Uuid) -> String {
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some(key.kid.clone());
+    header.typ = Some("at+jwt".to_string());
+    let claims = json!({
+        "sub": Uuid::new_v4(), "tenant_id": tenant, "org_id": org_id(), "iss": ISSUER,
+        "iat": 0, "exp": 9_999_999_999i64, "jti": Uuid::new_v4(),
+    });
+    jsonwebtoken::encode(&header, &claims, &encoding_key(key)).expect("sign access token")
+}
+
 /// Build a `JwksDocument` body publishing the given keys.
 pub fn jwks_body(keys: &[&SigningKeyFixture]) -> Value {
     json!({

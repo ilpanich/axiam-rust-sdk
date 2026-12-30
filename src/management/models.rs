@@ -58,13 +58,13 @@ pub(crate) fn default_true() -> bool {
 
 /// A report filed by the owner of an old address through an email-change
 /// notice: "this change was not me, lock the account".
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountLockReport {
     /// The address changes of the seven days before the report, oldest first
     /// (#1102), at most 50. For the reviewer to read; the unlock takes no address
     /// from it. Empty for a report filed before schema v148.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address_history: Option<Vec<AddressChange>>,
+    #[serde(default)]
+    pub address_history: Vec<AddressChange>,
     /// The email change the report is about.
     pub change_id: Uuid,
     /// When the email change was made.
@@ -113,6 +113,31 @@ pub struct AccountLockReport {
     pub tenant_id: Uuid,
     /// The locked account.
     pub user_id: Uuid,
+}
+
+/// Personal data (`address_history`) is left out.
+impl std::fmt::Debug for AccountLockReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountLockReport")
+            .field("change_id", &self.change_id)
+            .field("changed_at", &self.changed_at)
+            .field("current_email", &self.current_email)
+            .field("id", &self.id)
+            .field("lock_incomplete", &self.lock_incomplete)
+            .field("new_email", &self.new_email)
+            .field("old_email", &self.old_email)
+            .field("outcome", &self.outcome)
+            .field("previous_address_restored", &self.previous_address_restored)
+            .field("previous_status", &self.previous_status)
+            .field("reported_at", &self.reported_at)
+            .field("resolution_note", &self.resolution_note)
+            .field("resolved_at", &self.resolved_at)
+            .field("resolved_by", &self.resolved_by)
+            .field("status", &self.status)
+            .field("tenant_id", &self.tenant_id)
+            .field("user_id", &self.user_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether a report still waits for a reviewer.
@@ -209,7 +234,7 @@ pub struct AddServiceAccountMemberRequest {
 /// Taken from the email-change notices, which are recorded only for a change
 /// away from a **verified** address: every `old_email` here was verified, and
 /// a change away from an unverified address is not listed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddressChange {
     /// When the change was made.
     pub changed_at: String,
@@ -217,6 +242,15 @@ pub struct AddressChange {
     pub new_email: String,
     /// The verified address the account had before the change.
     pub old_email: String,
+}
+
+/// Personal data (`new_email`, `old_email`) is left out.
+impl std::fmt::Debug for AddressChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressChange")
+            .field("changed_at", &self.changed_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// API-based provider configuration (SendGrid, Postmark, Resend, Brevo).

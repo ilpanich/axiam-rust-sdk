@@ -102,6 +102,29 @@ DEFAULT_FALSE_WHEN_ABSENT = {
 }
 
 
+# Optional list members that an SDK model reads as empty when absent, instead of
+# as `None`.
+#
+# CONTRACT.md §27.18 (c): `AccountLockReport.address_history` is absent from a
+# server older than contract 1.76, and "an SDK model reads an absent member as
+# empty".
+EMPTY_WHEN_ABSENT = {("AccountLockReport", "address_history")}
+
+# Members `Debug` leaves out: personal data that does not belong in a log line
+# (CONTRACT.md §27.18 (c)). The type gets a hand-written `Debug` instead of the
+# derived one.
+NOT_IN_DEBUG: dict[str, set[str]] = {
+    "AccountLockReport": {"address_history"},
+    "AddressChange": {"old_email", "new_email"},
+}
+
+# Operations after whose success the client itself has something to do, by name
+# of a method of `AxiamClient` taking the path parameter.
+ON_SUCCESS: dict[str, tuple[str, str]] = {
+    # CONTRACT.md §12.1 (contract 1.76): the rotation ends the account's tokens.
+    "service_accounts.rotate_secret": ("drop_token_of", "sa_id"),
+}
+
 # Request members the registry's OpenAPI types as `format: uuid` and this SDK
 # nevertheless models as a plain optional string.
 #
@@ -1060,6 +1083,8 @@ def emit_struct(
                 "Option<"
             ):
                 ty = f"Option<{ty}>"
+            if (name, pname) in EMPTY_WHEN_ABSENT:
+                ty = ty.removeprefix("Option<").removesuffix(">")
             if (name, pname) in EXPLICIT_NULL_FIELDS:
                 ty = f"Option<{ty}>"
                 pschema = dict(pschema)
@@ -1091,6 +1116,9 @@ def emit_struct(
     derives = ["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"]
     if all_optional:
         derives.insert(3, "Default")
+    hidden = NOT_IN_DEBUG.get(name, set())
+    if hidden:
+        derives.remove("Debug")
     lines.append(f"#[derive({', '.join(derives)})]")
     lines.append(f"pub struct {rname} {{")
     if not fields:
@@ -1105,9 +1133,26 @@ def emit_struct(
             lines.append('    #[serde(default = "default_true")]')
         elif (ty == "bool" or ty.startswith("Vec<")) and ident in DEFAULT_FALSE_WHEN_ABSENT:
             lines.append("    #[serde(default)]")
+        elif (name, ident) in EMPTY_WHEN_ABSENT:
+            lines.append("    #[serde(default)]")
         lines.append(f"    pub {ident}: {ty},")
     lines.append("}\n")
+    if hidden:
+        lines.append(emit_debug_without(rname, [f[0] for f in fields], hidden))
     return "\n".join(lines)
+
+
+def emit_debug_without(rname: str, idents: list[str], hidden: set[str]) -> str:
+    """A `Debug` that leaves out `hidden`, and says that something is left out."""
+    out = [
+        f"/// Personal data (`{'`, `'.join(sorted(hidden))}`) is left out.",
+        f"impl std::fmt::Debug for {rname} {{",
+        "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {",
+        f'        f.debug_struct("{rname}")',
+    ]
+    out += [f'            .field("{i}", &self.{i})' for i in idents if i not in hidden]
+    out += ["            .finish_non_exhaustive()", "    }", "}\n"]
+    return "\n".join(out)
 
 
 def emit_sensitive_struct(
@@ -1341,7 +1386,8 @@ def emit_namespace(
               if re.search(rf"\b{n}\b", body.split(import_marker, 1)[1])]
     if paging:
         imports.append(f"use crate::management::page::{{{', '.join(sorted(paging))}}};")
-    imports.append("use crate::management::request::{Call, Verb};")
+    names = "Call, Verb, path_segment" if "path_segment(" in body else "Call, Verb"
+    imports.append(f"use crate::management::request::{{{names}}};")
     imports.append("use crate::management::scope::Scope;")
     head = "use uuid::Uuid;\n\n" if re.search(r"\bUuid\b", body.split(import_marker, 1)[1]) else ""
     body = body.replace(import_marker, head + "\n".join(imports) + "\n", 1)
@@ -1401,6 +1447,12 @@ def emit_operation(
             )
         else:
             args.append(f'{p["name"]}: {param_rust_type(p["format"])}')
+            if p["format"] != "uuid":
+                # A caller's string is one path segment, never a part of the route.
+                prelude.append(
+                    f'        let {p["name"]} = path_segment("{canonical}", '
+                    f'"{p["name"]}", {p["name"]})?;'
+                )
 
     query_extra = extra_query_params(op)
     required_q = [q for q in query_extra if q["required"]]
@@ -1518,7 +1570,14 @@ def emit_operation(
     lines.append("        };")
 
     body_expr = body_arg if body_arg else "None::<&()>"
-    if kind == "none":
+    hook = ON_SUCCESS.get(canonical)
+    if hook:
+        lines.append(
+            f"        let wire: {wire_ty} = self.client.management_send(call, {body_expr}).await?;"
+        )
+        lines.append(f"        self.client.{hook[0]}({hook[1]});")
+        lines.append(f"        Ok({public_ty}::from(wire))")
+    elif kind == "none":
         lines.append(f"        self.client.management_send_no_content(call, {body_expr}).await")
     elif wire_ty != public_ty:
         lines.append(

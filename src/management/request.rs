@@ -12,9 +12,39 @@ use serde::de::DeserializeOwned;
 
 use crate::AxiamError;
 use crate::client::AxiamClient;
+use crate::management::error::local_refusal;
 use crate::rest::auth::{CsrfHeaderExt, TenantHeadersExt};
 use crate::retry::{Attempt, RetryRunner, ThreadRngJitter, TokioSleeper, parse_retry_after};
 use crate::telemetry::{Outcome, TelemetryEvent};
+
+/// A caller's string as **one** path segment (RFC 3986 unreserved characters
+/// stay, everything else is percent-encoded), so a `/`, `?` or `#` in it cannot
+/// reach another route.
+///
+/// Empty, `.` and `..` are refused before any request: a URL drops or resolves
+/// them whether they are encoded or not, which would name another route too.
+pub(crate) fn path_segment(
+    operation: &'static str,
+    name: &str,
+    value: &str,
+) -> Result<String, AxiamError> {
+    if matches!(value, "" | "." | "..") {
+        return Err(local_refusal(
+            operation,
+            name,
+            "an empty value, \".\" and \"..\" are not path segments",
+        ));
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(out)
+}
 
 /// The HTTP verbs this surface uses.
 ///

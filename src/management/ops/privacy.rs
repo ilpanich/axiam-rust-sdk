@@ -12,7 +12,7 @@
 use crate::AxiamError;
 use crate::client::AxiamClient;
 use crate::management::models;
-use crate::management::request::{Call, Verb};
+use crate::management::request::{Call, Verb, path_segment};
 use crate::management::scope::Scope;
 
 /// The `privacy` namespace handle.
@@ -63,6 +63,7 @@ impl<'c> Privacy<'c> {
 
     /// `GET /api/v1/account/export/{token}`
     pub async fn download_export(&self, token: &str) -> Result<(), AxiamError> {
+        let token = path_segment("privacy.download_export", "token", token)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "privacy.download_export",
@@ -169,6 +170,7 @@ impl<'c> Privacy<'c> {
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.
     pub async fn withdraw_scope_consent(&self, client_id: &str) -> Result<(), AxiamError> {
+        let client_id = path_segment("privacy.withdraw_scope_consent", "client_id", client_id)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "privacy.withdraw_scope_consent",

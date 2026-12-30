@@ -823,6 +823,16 @@ fn rest_tls_config(
     Ok(config)
 }
 
+/// The `sub` of the token this client holds, when it is a UUID. Read without
+/// verification: it only decides whether to drop the client's own token.
+#[cfg(feature = "rest")]
+fn subject_of(token: &str) -> Option<Uuid> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
+    Uuid::parse_str(claims.get("sub")?.as_str()?).ok()
+}
+
 /// Concatenate a PEM cert chain and a PEM private key into the single buffer
 /// `reqwest::Identity::from_pem` expects (cert(s) first, then key), ensuring a
 /// newline separates the two so an already-trailing-newline-less cert does not
@@ -1424,6 +1434,22 @@ impl AxiamClient {
         self.set_bearer_credential(false);
         self.decision_memo().clear();
         previous
+    }
+
+    #[cfg(feature = "rest")]
+    /// CONTRACT.md §12.1 (contract 1.76): a rotation of a service account's
+    /// secret ends every access token of the account, so drop the one held here
+    /// when it is that account's (`authenticate_device` keeps one). The next call
+    /// fails without a wire call until the client signs in again.
+    pub(crate) fn drop_token_of(&self, account: Uuid) {
+        let mut state = self.inner.token_manager.lock();
+        let held = state.access.as_ref().and_then(|t| subject_of(t.expose()));
+        if held != Some(account) {
+            return;
+        }
+        // A session change, not an end: a sign-in already started still counts.
+        self.inner.token_manager.replace(&mut state);
+        self.forget_around(self.next_jar());
     }
 
     /// The cookie store of the current session.

@@ -133,7 +133,8 @@ pub(crate) struct LoginUserInfoWire {
     principal_tenant_slug: Option<String>,
     /// CONTRACT.md §5.2.2 — the caller's organization as a UUID, so a client
     /// holding only the slug does not have to reach `GET
-    /// /api/v1/organizations` (`super-admin`-only) to address the
+    /// /api/v1/organizations` (`super-admin`-only, and a list of possibly
+    /// several) to address the
     /// `/organizations/{org_id}/…` routes.
     #[serde(default)]
     org_id: Option<Uuid>,
@@ -318,8 +319,9 @@ pub struct LoginResult {
     /// The caller's organization as a UUID — CONTRACT.md §5.2.2 rule 3.
     ///
     /// Read this rather than resolving a slug through `GET
-    /// /api/v1/organizations`, which is `super-admin`-only and returns only
-    /// the caller's own organization.
+    /// /api/v1/organizations`, which is `super-admin`-only and, for a
+    /// deployment operator, lists every organization (§27.18 (a)): never take
+    /// the first item for the caller's own.
     pub org_id: Option<Uuid>,
     /// The tenants this caller's roles reach, when restricted — CONTRACT.md
     /// §5.2.3.
