@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `consume_with_tls` now refuse any other text (a slug, a label) before dialling, and a UUID that is
   not the tenant the queue's messages name discards every one of them as `malformed`. The reactor
   (§22) is not affected.
+- **Actix guard**: the body of a `401` no longer says why a token was refused (an expired token, a
+  wrong audience, a missing claim, a JWKS that could not be fetched, with the transport's error
+  text). Every refused token now answers `{"error":"authentication_failed","message":"authentication
+  failed"}`; a request with no credential or a non-Bearer scheme keeps its message, and the status,
+  the `error` code and the `WWW-Authenticate` challenge are unchanged. **Upgrade note:** an
+  application that read the reason from the body reads it from `AxiamExtractorError::error` instead.
 - A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
   assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
   restore included, now runs to its end in a task of its own, within the client's request timeouts.

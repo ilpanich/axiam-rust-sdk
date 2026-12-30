@@ -36,6 +36,8 @@
 //! 4. Map `AuthError` -> HTTP 401 and `AuthzError` -> HTTP 403 with a
 //!    standardized JSON error body (§10 closing requirement), via
 //!    [`AxiamExtractorError`]'s `actix_web::ResponseError` impl.
+//!    A `401` for a refused credential says `authentication failed` and no more;
+//!    the reason is in [`AxiamExtractorError::error`], for the application.
 //!
 //! The verified result is never cached beyond the token's own `exp` — the
 //! [`crate::token::JwksVerifier`] re-checks `exp` on every call, so no
@@ -199,7 +201,14 @@ pub struct AxiamExtractorError {
     challenge: Option<Box<str>>,
     /// The application, not the caller, is at fault: answer `500`.
     misconfigured: bool,
+    /// What the `401` body may say. Only the guard's own refusals of a request
+    /// that carries no usable credential set it; see [`GENERIC_401_MESSAGE`].
+    public: Option<&'static str>,
 }
+
+/// The message of every other `401` body. An unauthenticated caller is not told
+/// why a credential was refused: each distinction is something to probe with.
+const GENERIC_401_MESSAGE: &str = "authentication failed";
 
 impl From<AxiamError> for AxiamExtractorError {
     fn from(err: AxiamError) -> Self {
@@ -207,6 +216,7 @@ impl From<AxiamError> for AxiamExtractorError {
             error: err,
             challenge: None,
             misconfigured: false,
+            public: None,
         }
     }
 }
@@ -240,9 +250,11 @@ impl actix_web::ResponseError for AxiamExtractorError {
     fn error_response(&self) -> HttpResponse {
         let (error, message) = match &self.error {
             error if self.misconfigured => ("internal_error", error.to_string()),
-            AxiamError::Auth { message, .. } => ("authentication_failed", message.clone()),
             AxiamError::Authz { message, .. } => ("authorization_denied", message.clone()),
-            AxiamError::Network { message, .. } => ("authentication_failed", message.clone()),
+            AxiamError::Auth { .. } | AxiamError::Network { .. } => (
+                "authentication_failed",
+                self.public.unwrap_or(GENERIC_401_MESSAGE).to_string(),
+            ),
         };
         let mut builder = HttpResponse::build(self.status_code());
         if let Some(challenge) = &self.challenge {
@@ -260,7 +272,8 @@ impl actix_web::ResponseError for AxiamExtractorError {
 }
 
 impl AxiamExtractorError {
-    /// The wrapped [`AxiamError`] this failure carries.
+    /// The wrapped [`AxiamError`] this failure carries, with the reason. A `401`
+    /// body does not repeat that reason, so do not echo it to the caller either.
     pub fn error(&self) -> &AxiamError {
         &self.error
     }
@@ -277,15 +290,24 @@ impl AxiamExtractorError {
             },
             challenge: challenge.map(String::into_boxed_str),
             misconfigured: false,
+            public: None,
+        }
+    }
+
+    /// A refusal that says only what the caller's own request shows.
+    fn about_the_request(message: &'static str, challenge: Option<String>) -> Self {
+        Self {
+            public: Some(message),
+            ..Self::auth(message, challenge)
         }
     }
 
     fn missing_credentials(challenge: Option<String>) -> Self {
-        Self::auth("missing authentication credentials", challenge)
+        Self::about_the_request("missing authentication credentials", challenge)
     }
 
     fn invalid_scheme(challenge: Option<String>) -> Self {
-        Self::auth("invalid Authorization scheme, expected Bearer", challenge)
+        Self::about_the_request("invalid Authorization scheme, expected Bearer", challenge)
     }
 
     fn misconfigured() -> Self {
@@ -324,6 +346,7 @@ impl AxiamExtractorError {
             },
             challenge: None,
             misconfigured: false,
+            public: None,
         }
     }
 }
@@ -497,6 +520,7 @@ impl actix_web::FromRequest for AxiamUser {
                     error: e,
                     challenge: invalid_token_challenge.clone().map(String::into_boxed_str),
                     misconfigured: false,
+                    public: None,
                 })?;
 
             // §10.3: build and inject the authenticated identity.

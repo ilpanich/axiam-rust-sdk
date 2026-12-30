@@ -1128,6 +1128,8 @@ the standardized `{ "error", "message" }` JSON body: 401 `authentication_failed`
 (unauthenticated), 403 `authorization_denied` (denied), 400 `invalid_request`
 (unresolvable resource id), and 503 `authz_unavailable` (transport failure —
 **fail closed**, never allow on error). No decision is cached.
+The `401` of a refused token says `authentication failed` and nothing about why; the application
+reads the reason from `AxiamExtractorError::error`.
 
 For handlers that don't fit the attribute shape, the same logic is available
 programmatically via `middleware::RequireAccess`:

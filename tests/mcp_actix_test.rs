@@ -225,6 +225,58 @@ async fn a_request_with_an_expired_token_answers_vector_2_and_says_nothing_else_
     assert!(!challenge.to_lowercase().contains("expired"));
 }
 
+/// The body tells an unauthenticated caller no more than the challenge does:
+/// every refused token reads alike, a JWKS that cannot be fetched included.
+/// The application still reads the reason from [`AxiamExtractorError::error`].
+#[tokio::test]
+async fn a_refused_token_is_answered_with_one_generic_body() {
+    let server = MockServer::start().await;
+    mount_jwks(&server).await;
+    let without_keys = MockServer::start().await;
+
+    let cases = [
+        (
+            "expired",
+            &server,
+            issue_token(Some(EXPECTED_AUDIENCE), true),
+        ),
+        (
+            "wrong audience",
+            &server,
+            issue_token(Some("urn:other"), false),
+        ),
+        ("not a token", &server, Uuid::new_v4().to_string()),
+        (
+            "keys unavailable",
+            &without_keys,
+            issue_token(Some(EXPECTED_AUDIENCE), false),
+        ),
+    ];
+    for (what, keys, token) in cases {
+        let req = test::TestRequest::default()
+            .app_data(web::Data::new(plain_verifier(keys)))
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request();
+        let err = extract(&req).await.expect_err(what);
+
+        assert_eq!(err.error_response().status(), 401, "{what}");
+        let body = actix_web::body::to_bytes(err.error_response().into_body())
+            .await
+            .expect("readable body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(
+            body,
+            json!({"error": "authentication_failed", "message": "authentication failed"}),
+            "{what}"
+        );
+        assert_ne!(
+            err.error().to_string(),
+            "authentication error: authentication failed",
+            "{what}: the reason is kept for the application"
+        );
+    }
+}
+
 #[tokio::test]
 async fn serves_the_document_with_no_credential_and_identically_to_an_authenticated_caller() {
     let server = MockServer::start().await;
