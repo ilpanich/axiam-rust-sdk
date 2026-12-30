@@ -15,6 +15,7 @@ pub mod ca_certificates;
 pub mod certificates;
 pub mod directory;
 pub mod email_config;
+pub mod email_templates;
 pub mod federation;
 pub mod groups;
 pub mod network;
@@ -220,6 +221,18 @@ impl AxiamClient {
     #[must_use]
     pub fn email_config(&self) -> email_config::EmailConfig<'_> {
         email_config::EmailConfig::new(self)
+    }
+
+    /// The `email_templates` management namespace.
+    ///
+    /// The texts of AXIAM's mails (contract 1.76, §27.18 (f)): the effective
+    /// template of each kind, and its replacement at organization level or per
+    /// tenant.
+    ///
+    /// Acquiring the handle performs no I/O (§27.2 rule 1).
+    #[must_use]
+    pub fn email_templates(&self) -> email_templates::EmailTemplates<'_> {
+        email_templates::EmailTemplates::new(self)
     }
 
     /// The `directory` management namespace.

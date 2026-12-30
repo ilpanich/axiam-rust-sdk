@@ -61,6 +61,7 @@ fn set_body(bind_secret: Option<String>) -> models::SetDirectoryConfig {
         group_member_attribute: None,
         group_nesting_depth: None,
         jit_provisioning: None,
+        link_deletion_grace_days: None,
         kind: models::DirectoryKind::ActiveDirectory,
         start_tls: false,
         sync_interval_secs: None,

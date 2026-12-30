@@ -33,7 +33,7 @@ fn example_id() -> Uuid {
 ///
 /// §27.9: assert the count and the names, so a partial regeneration fails
 /// here instead of quietly shipping 140 of 147.
-const EXERCISED: [&str; 207] = [
+const EXERCISED: [&str; 216] = [
     "organizations.list",
     "organizations.get",
     "organizations.update",
@@ -169,6 +169,14 @@ const EXERCISED: [&str; 207] = [
     "email_config.set_tenant",
     "email_config.delete_tenant",
     "email_config.test_tenant",
+    "email_templates.list_org",
+    "email_templates.get_org",
+    "email_templates.set_org",
+    "email_templates.delete_org",
+    "email_templates.list_tenant",
+    "email_templates.get_tenant",
+    "email_templates.set_tenant",
+    "email_templates.delete_tenant",
     "directory.get",
     "directory.set",
     "directory.update",
@@ -235,6 +243,7 @@ const EXERCISED: [&str; 207] = [
     "privacy.request_delete",
     "privacy.cancel_delete",
     "privacy.list_consents",
+    "privacy.get_oidc_consent_client",
     "privacy.grant_scope_consent",
     "privacy.withdraw_scope_consent",
     "platform.health",
@@ -2070,6 +2079,106 @@ async fn email_config_surface() {
         .expect("email_config.test_tenant");
 }
 
+/// Reaches every operation in the `email_templates` namespace.
+#[tokio::test]
+async fn email_templates_surface() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+
+    // email_templates.list_org
+    mount(&server, "GET", &format!("/api/v1/organizations/{ORG_ID}/email-templates"), 200, r#"[{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}]"#).await;
+    client
+        .email_templates()
+        .list_org()
+        .await
+        .expect("email_templates.list_org");
+
+    // email_templates.get_org
+    mount(&server, "GET", &format!("/api/v1/organizations/{ORG_ID}/email-templates/example"), 200, r#"{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}"#).await;
+    client
+        .email_templates()
+        .get_org("example")
+        .await
+        .expect("email_templates.get_org");
+
+    // email_templates.set_org
+    mount(&server, "PUT", &format!("/api/v1/organizations/{ORG_ID}/email-templates/example"), 200, r#"{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}"#).await;
+    client
+        .email_templates()
+        .set_org(
+            "example",
+            &models::SetEmailTemplateRequest {
+                html_body: "example".to_string(),
+                subject: "example".to_string(),
+                text_body: "example".to_string(),
+            },
+        )
+        .await
+        .expect("email_templates.set_org");
+
+    // email_templates.delete_org
+    mount(
+        &server,
+        "DELETE",
+        &format!("/api/v1/organizations/{ORG_ID}/email-templates/example"),
+        204,
+        "",
+    )
+    .await;
+    client
+        .email_templates()
+        .delete_org("example")
+        .await
+        .expect("email_templates.delete_org");
+
+    // email_templates.list_tenant
+    mount(&server, "GET", &format!("/api/v1/tenants/{EXAMPLE_ID}/email-templates"), 200, r#"[{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}]"#).await;
+    client
+        .email_templates()
+        .list_tenant(example_id())
+        .await
+        .expect("email_templates.list_tenant");
+
+    // email_templates.get_tenant
+    mount(&server, "GET", &format!("/api/v1/tenants/{EXAMPLE_ID}/email-templates/example"), 200, r#"{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}"#).await;
+    client
+        .email_templates()
+        .get_tenant(example_id(), "example")
+        .await
+        .expect("email_templates.get_tenant");
+
+    // email_templates.set_tenant
+    mount(&server, "PUT", &format!("/api/v1/tenants/{EXAMPLE_ID}/email-templates/example"), 200, r#"{"html_body": "example", "kind": "activation", "placeholders": [], "required_placeholders": [], "source": "tenant", "subject": "example", "text_body": "example"}"#).await;
+    client
+        .email_templates()
+        .set_tenant(
+            example_id(),
+            "example",
+            &models::SetEmailTemplateRequest {
+                html_body: "example".to_string(),
+                subject: "example".to_string(),
+                text_body: "example".to_string(),
+            },
+        )
+        .await
+        .expect("email_templates.set_tenant");
+
+    // email_templates.delete_tenant
+    mount(
+        &server,
+        "DELETE",
+        &format!("/api/v1/tenants/{EXAMPLE_ID}/email-templates/example"),
+        204,
+        "",
+    )
+    .await;
+    client
+        .email_templates()
+        .delete_tenant(example_id(), "example")
+        .await
+        .expect("email_templates.delete_tenant");
+}
+
 /// Reaches every operation in the `directory` namespace.
 #[tokio::test]
 async fn directory_surface() {
@@ -2096,6 +2205,7 @@ async fn directory_surface() {
             group_nesting_depth: None,
             jit_provisioning: None,
             kind: models::DirectoryKind::OpenLdap,
+            link_deletion_grace_days: None,
             start_tls: true,
             sync_interval_secs: None,
             trust_anchors_pem: None,
@@ -3026,6 +3136,21 @@ async fn privacy_surface() {
         .list_consents()
         .await
         .expect("privacy.list_consents");
+
+    // privacy.get_oidc_consent_client
+    mount(
+        &server,
+        "GET",
+        "/api/v1/account/consents/oidc-client",
+        200,
+        r#"{"client_id": "example", "name": "example", "redirect_origins": [], "verified": true}"#,
+    )
+    .await;
+    client
+        .privacy()
+        .get_oidc_consent_client("example", None)
+        .await
+        .expect("privacy.get_oidc_consent_client");
 
     // privacy.grant_scope_consent
     mount(

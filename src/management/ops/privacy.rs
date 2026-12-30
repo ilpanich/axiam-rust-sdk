@@ -123,6 +123,28 @@ impl<'c> Privacy<'c> {
             .await
     }
 
+    /// `GET /api/v1/account/consents/oidc-client`
+    pub async fn get_oidc_consent_client(
+        &self,
+        client_id: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<models::ConsentClientInfo, AxiamError> {
+        let mut query: Vec<(&'static str, String)> = vec![("client_id", client_id.to_string())];
+        if let Some(v) = redirect_uri {
+            query.push(("redirect_uri", v.to_string()));
+        }
+        let call = Call {
+            operation: "privacy.get_oidc_consent_client",
+            verb: Verb::Get,
+            path_template: "/api/v1/account/consents/oidc-client",
+            path: "/api/v1/account/consents/oidc-client".to_string(),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::ConsentClientInfo>(call, None::<&()>)
+            .await
+    }
+
     /// `POST /api/v1/account/consents/oidc-scopes`
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.

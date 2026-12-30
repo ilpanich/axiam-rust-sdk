@@ -60,6 +60,11 @@ pub(crate) fn default_true() -> bool {
 /// notice: "this change was not me, lock the account".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountLockReport {
+    /// The address changes of the seven days before the report, oldest first
+    /// (#1102), at most 50. For the reviewer to read; the unlock takes no address
+    /// from it. Empty for a report filed before schema v148.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_history: Option<Vec<AddressChange>>,
     /// The email change the report is about.
     pub change_id: Uuid,
     /// When the email change was made.
@@ -197,6 +202,21 @@ pub struct AddMemberRequest {
 pub struct AddServiceAccountMemberRequest {
     /// `service_account_id`.
     pub service_account_id: Uuid,
+}
+
+/// One address change, as copied onto a report when it was filed (#1102).
+///
+/// Taken from the email-change notices, which are recorded only for a change
+/// away from a **verified** address: every `old_email` here was verified, and
+/// a change away from an unverified address is not listed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddressChange {
+    /// When the change was made.
+    pub changed_at: String,
+    /// The address the change wrote.
+    pub new_email: String,
+    /// The verified address the account had before the change.
+    pub old_email: String,
 }
 
 /// API-based provider configuration (SendGrid, Postmark, Resend, Brevo).
@@ -1103,6 +1123,9 @@ pub struct ComplianceReportEntry {
     /// `aaguid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aaguid: Option<Uuid>,
+    /// The signature algorithm, by name; an open set, absent while unrecorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
     /// `authenticator_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticator_name: Option<String>,
@@ -1122,6 +1145,21 @@ pub struct ComplianceReportEntry {
     pub reason: Option<String>,
     /// `user_id`.
     pub user_id: Uuid,
+}
+
+/// What a consent screen may show about a client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsentClientInfo {
+    /// `client_id`.
+    pub client_id: String,
+    /// The registered name, without control or direction characters and at most
+    /// 100 characters. A self-registered client chose it itself.
+    pub name: String,
+    /// The origin of the registered redirect URI matching `redirect_uri`, or
+    /// every registered origin when none matches or none was given.
+    pub redirect_origins: Vec<String>,
+    /// `true` only for a client an administrator registered.
+    pub verified: bool,
 }
 
 /// One consent record, as the subject sees it.
@@ -2059,6 +2097,11 @@ pub struct DirectoryConfig {
     pub jit_provisioning: bool,
     /// The kind of directory, which selects defaults.
     pub kind: DirectoryKind,
+    /// Days the sign-in links of an account are kept after the sync first found
+    /// its entry gone. `0`: the next full run deletes them. The account is
+    /// deactivated at once either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_deletion_grace_days: Option<i32>,
     /// Upgrade an `ldap://` connection with StartTLS before any bind.
     pub start_tls: bool,
     /// Seconds between incremental sync runs.
@@ -2204,6 +2247,28 @@ pub struct EmailConfigOverride {
     pub reply_to: Option<String>,
 }
 
+/// The effective mail template of one kind, at one level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmailTemplateView {
+    /// `html_body`.
+    pub html_body: String,
+    /// `kind`.
+    pub kind: TemplateKind,
+    /// The `{{name}}` placeholders this mail is given.
+    pub placeholders: Vec<String>,
+    /// The placeholders a replacement must keep in both bodies.
+    pub required_placeholders: Vec<String>,
+    /// `source`.
+    pub source: TemplateSource,
+    /// `subject`.
+    pub subject: String,
+    /// `text_body`.
+    pub text_body: String,
+    /// When the stored texts were last saved; absent for the built-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
 /// What a test send did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmailTestResult {
@@ -2219,9 +2284,12 @@ pub struct EmailTestResult {
 /// Email verification requirements.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmailVerificationPolicy {
-    /// `email_verification_grace_period_hours`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
     pub email_verification_grace_period_hours: i32,
-    /// `email_verification_required`.
+    /// Stored and returned by the settings API, but not read by the server:
+    /// password sign-in refuses an unverified account after the deployment's
+    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
     pub email_verification_required: bool,
 }
 
@@ -3111,6 +3179,10 @@ pub struct MdsStatusResponse {
 /// `MfaMethodResponse` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MfaMethodResponse {
+    /// The signature algorithm of a passkey or security key (`ES256`, `EdDSA`,
+    /// `RS256`, …; an open set). Absent for TOTP and while unrecorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
     /// `created_at`.
     pub created_at: String,
     /// `last_used_at`.
@@ -3155,7 +3227,8 @@ pub enum MfaMethodType {
 /// Multi-factor authentication policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MfaPolicy {
-    /// `mfa_challenge_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
     pub mfa_challenge_lifetime_secs: i64,
     /// `mfa_enforced`.
     pub mfa_enforced: bool,
@@ -3500,7 +3573,8 @@ pub enum NotificationEventType {
 /// Admin notification preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationPolicy {
-    /// `admin_notifications_enabled`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// tenant's notification rules decide what is mailed.
     pub admin_notifications_enabled: bool,
 }
 
@@ -5572,6 +5646,10 @@ pub struct ServiceAccountResponse {
     pub status: UserStatus,
     /// `tenant_id`.
     pub tenant_id: Uuid,
+    /// Set by a rotation of the secret: a token of this account issued in this
+    /// second or before is refused. Absent while the secret was never rotated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_valid_after: Option<String>,
     /// `updated_at`.
     pub updated_at: String,
 }
@@ -5654,6 +5732,9 @@ pub struct SetDirectoryConfig {
     pub jit_provisioning: Option<bool>,
     /// Chooses defaults only.
     pub kind: DirectoryKind,
+    /// Days the sign-in links of an account whose entry vanished are kept; `0`
+    /// deletes them at the next full sync run. Defaults to 7.
+    pub link_deletion_grace_days: Option<i32>,
     /// Upgrade an `ldap://` connection with StartTLS before any bind.
     pub start_tls: bool,
     /// `300..=86400`, default 3600.
@@ -5691,6 +5772,8 @@ pub(crate) struct SetDirectoryConfigWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) jit_provisioning: Option<bool>,
     pub(crate) kind: DirectoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) link_deletion_grace_days: Option<i32>,
     pub(crate) start_tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sync_interval_secs: Option<i64>,
@@ -5719,6 +5802,7 @@ impl From<&SetDirectoryConfig> for SetDirectoryConfigWire {
             group_nesting_depth: v.group_nesting_depth,
             jit_provisioning: v.jit_provisioning,
             kind: v.kind.clone(),
+            link_deletion_grace_days: v.link_deletion_grace_days,
             start_tls: v.start_tls,
             sync_interval_secs: v.sync_interval_secs,
             trust_anchors_pem: v.trust_anchors_pem.clone(),
@@ -5727,6 +5811,17 @@ impl From<&SetDirectoryConfig> for SetDirectoryConfigWire {
             user_filter: v.user_filter.clone(),
         }
     }
+}
+
+/// The texts of a replacement template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetEmailTemplateRequest {
+    /// `html_body`.
+    pub html_body: String,
+    /// `subject`.
+    pub subject: String,
+    /// `text_body`.
+    pub text_body: String,
 }
 
 /// Body for `PUT .../ca-certificates/{id}/mtls-trust-anchor`.
@@ -5755,9 +5850,11 @@ pub struct SetOrgEmailConfig {
 /// Input for setting organization-level security settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetOrgSettings {
-    /// `access_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
     pub access_token_lifetime_secs: i64,
-    /// `admin_notifications_enabled`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// tenant's notification rules decide what is mailed.
     pub admin_notifications_enabled: bool,
     /// T21.5 — defaulted, so an API client written before this task lands on
     /// `enabled: false`, which is what every deployment did before client ID
@@ -5787,9 +5884,12 @@ pub struct SetOrgSettings {
     /// `dynamic_registration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_registration: Option<String>,
-    /// `email_verification_grace_period_hours`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
     pub email_verification_grace_period_hours: i32,
-    /// `email_verification_required`.
+    /// Stored and returned by the settings API, but not read by the server:
+    /// password sign-in refuses an unverified account after the deployment's
+    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
     pub email_verification_required: bool,
     /// `external_client_allowed_resources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5806,7 +5906,8 @@ pub struct SetOrgSettings {
     pub max_failed_login_attempts: i32,
     /// `max_lockout_duration_secs`.
     pub max_lockout_duration_secs: i64,
-    /// `mfa_challenge_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
     pub mfa_challenge_lifetime_secs: i64,
     /// `mfa_enforced`.
     pub mfa_enforced: bool,
@@ -5830,7 +5931,8 @@ pub struct SetOrgSettings {
     /// `revoke_session` — the stricter direction (F4-W1-06).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_reuse_response: Option<RefreshReuseResponse>,
-    /// `refresh_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
     pub refresh_token_lifetime_secs: i64,
     /// `require_digits`.
     pub require_digits: bool,
@@ -6327,6 +6429,95 @@ pub enum SubjectAltName {
     Ip(String),
 }
 
+/// Which email template this is.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`TemplateKind::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TemplateKind {
+    /// `activation`
+    #[serde(rename = "activation")]
+    Activation,
+    /// `password_reset`
+    #[serde(rename = "password_reset")]
+    PasswordReset,
+    /// `mfa_setup_reminder`
+    #[serde(rename = "mfa_setup_reminder")]
+    MfaSetupReminder,
+    /// `admin_notification`
+    #[serde(rename = "admin_notification")]
+    AdminNotification,
+    /// `deletion_scheduled`
+    #[serde(rename = "deletion_scheduled")]
+    DeletionScheduled,
+    /// `export_ready`
+    #[serde(rename = "export_ready")]
+    ExportReady,
+    /// `ciba_approval`
+    #[serde(rename = "ciba_approval")]
+    CibaApproval,
+    /// `email_change_notice`
+    #[serde(rename = "email_change_notice")]
+    EmailChangeNotice,
+    /// `federation_linked`
+    #[serde(rename = "federation_linked")]
+    FederationLinked,
+    /// `federation_link_invitation`
+    #[serde(rename = "federation_link_invitation")]
+    FederationLinkInvitation,
+    /// `federation_unlinked`
+    #[serde(rename = "federation_unlinked")]
+    FederationUnlinked,
+    /// `password_changed`
+    #[serde(rename = "password_changed")]
+    PasswordChanged,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+/// Where the effective texts of a kind come from.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`TemplateSource::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TemplateSource {
+    /// `tenant`
+    #[serde(rename = "tenant")]
+    Tenant,
+    /// `organization`
+    #[serde(rename = "organization")]
+    Organization,
+    /// `builtin`
+    #[serde(rename = "builtin")]
+    Builtin,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
 /// A tenant is an isolated context within an organization.
 ///
 /// Each tenant has its own set of users, roles, permissions, resources,
@@ -6399,10 +6590,12 @@ pub enum TenantKind {
 /// `..Default::default()`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TenantSettingsOverride {
-    /// `access_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token_lifetime_secs: Option<i64>,
-    /// `admin_notifications_enabled`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// tenant's notification rules decide what is mailed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_notifications_enabled: Option<bool>,
     /// `cimd`.
@@ -6433,10 +6626,13 @@ pub struct TenantSettingsOverride {
     /// `dynamic_registration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_registration: Option<String>,
-    /// `email_verification_grace_period_hours`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verification_grace_period_hours: Option<i32>,
-    /// `email_verification_required`.
+    /// Stored and returned by the settings API, but not read by the server:
+    /// password sign-in refuses an unverified account after the deployment's
+    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verification_required: Option<bool>,
     /// `external_client_allowed_resources`.
@@ -6460,7 +6656,8 @@ pub struct TenantSettingsOverride {
     /// `max_lockout_duration_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lockout_duration_secs: Option<i64>,
-    /// `mfa_challenge_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mfa_challenge_lifetime_secs: Option<i64>,
     /// `mfa_enforced`.
@@ -6484,7 +6681,8 @@ pub struct TenantSettingsOverride {
     /// `refresh_reuse_response`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_reuse_response: Option<RefreshReuseResponse>,
-    /// `refresh_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token_lifetime_secs: Option<i64>,
     /// `require_digits`.
@@ -6624,9 +6822,11 @@ pub struct TokenExchangeTrustResponse {
 /// Token lifetime configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenPolicy {
-    /// `access_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
     pub access_token_lifetime_secs: i64,
-    /// `refresh_token_lifetime_secs`.
+    /// Stored and returned by the settings API, but not read by the server: the
+    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
     pub refresh_token_lifetime_secs: i64,
 }
 
@@ -6769,6 +6969,8 @@ pub struct UpdateDirectoryConfig {
     pub jit_provisioning: Option<bool>,
     /// `kind`.
     pub kind: Option<DirectoryKind>,
+    /// See \[`SetDirectoryConfig::link_deletion_grace_days`\].
+    pub link_deletion_grace_days: Option<i32>,
     /// See \[`SetDirectoryConfig::start_tls`\].
     pub start_tls: Option<bool>,
     /// See \[`SetDirectoryConfig::sync_interval_secs`\].
@@ -6819,6 +7021,8 @@ pub(crate) struct UpdateDirectoryConfigWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<DirectoryKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) link_deletion_grace_days: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) start_tls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sync_interval_secs: Option<i64>,
@@ -6849,6 +7053,7 @@ impl From<&UpdateDirectoryConfig> for UpdateDirectoryConfigWire {
             group_nesting_depth: v.group_nesting_depth,
             jit_provisioning: v.jit_provisioning,
             kind: v.kind.clone(),
+            link_deletion_grace_days: v.link_deletion_grace_days,
             start_tls: v.start_tls,
             sync_interval_secs: v.sync_interval_secs,
             trust_anchors_pem: v.trust_anchors_pem.clone(),
