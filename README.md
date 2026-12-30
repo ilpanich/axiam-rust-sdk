@@ -2598,6 +2598,24 @@ dropping its future. Where nobody receives the result and the binding is not kno
 one `error` is logged (`tracing` target `axiam_sdk::manifest`) with the role, the subject and the
 resource; run `plan` and look before the next `apply`.
 
+### The two exports
+
+`privacy().download_export` and `tenants().export_audit` return the body as received, as bytes.
+Both hold personal data.
+
+```rust,ignore
+// The link works once: store the bytes, and request a new export if the answer was lost.
+let export: Vec<u8> = client.privacy().download_export(&token).await?;
+std::fs::write("export.json", &export)?;
+
+// Held in memory as a whole. Store it before deleting the tenant, which this export allows.
+let trail: Vec<u8> = client.tenants().export_audit(tenant_id).await?;
+std::fs::write("audit.ndjson", &trail)?;
+```
+
+`download_export` is never retried. For a trail too large for memory, send the request yourself and
+stream the answer.
+
 ### Examples
 
 - [`examples/management_basics.rs`](examples/management_basics.rs) — the imperative surface

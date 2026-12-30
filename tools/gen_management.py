@@ -1295,6 +1295,22 @@ def implicit_params(namespace: str, op: dict[str, Any]) -> set[str]:
     return out
 
 
+# What a caller must know about each operation that answers bytes (§27.8).
+BYTES_NOTES = {
+    "privacy.download_export": (
+        "Returns the export (JSON) exactly as received. **It is personal data.** "
+        "The download link works once: store the bytes, and request a new export "
+        "if the answer was lost. For that reason this call is never retried."
+    ),
+    "tenants.export_audit": (
+        "Returns the tenant's audit trail (NDJSON) exactly as received. **It holds "
+        "personal data**, and the whole trail is held in memory: for a very large "
+        "one, send the request directly and stream the answer. Store it before "
+        "deleting the tenant, which this export allows."
+    ),
+}
+
+
 def response_type(op: dict[str, Any], secrets: dict[str, set[str]]) -> tuple[str, str, str]:
     """`(public type, wire type, kind)` for an operation's success body.
 
@@ -1306,6 +1322,10 @@ def response_type(op: dict[str, Any], secrets: dict[str, set[str]]) -> tuple[str
     kind = resp["kind"]
     if kind == "none":
         return "()", "()", "none"
+    if kind == "bytes":
+        return "Vec<u8>", "Vec<u8>", "bytes"
+    if kind not in ("array", "page", "object"):
+        raise SystemExit(f"unknown response kind {kind!r}: teach the generator about it")
     schema = resp["schema"]
     public = f"models::{pascal(schema)}"
     wire = f"models::{pascal(schema)}Wire" if schema in secrets else public
@@ -1567,6 +1587,12 @@ def emit_operation(
             "surface is issued exactly once, including the ones that look "
             "idempotent.", "    "))
 
+    if canonical in BYTES_NOTES:
+        lines.append("    ///")
+        lines.extend(doc_lines(BYTES_NOTES[canonical], "    "))
+    elif kind == "bytes":
+        raise SystemExit(f"{canonical} answers bytes: add its note to BYTES_NOTES")
+
     signature = f"    pub async fn {method}(&self"
     if args:
         signature += ", " + ", ".join(args)
@@ -1592,6 +1618,8 @@ def emit_operation(
         )
         lines.append(f"        self.client.{hook[0]}({hook[1]});")
         lines.append(f"        Ok({public_ty}::from(wire))")
+    elif kind == "bytes":
+        lines.append(f"        self.client.management_send_bytes(call, {body_expr}).await")
     elif kind == "none":
         lines.append(f"        self.client.management_send_no_content(call, {body_expr}).await")
     elif wire_ty != public_ty:
@@ -1787,6 +1815,8 @@ def example_response(op: dict[str, Any], types: Types) -> str:
     resp = op["response"]
     if resp["kind"] == "none":
         return '""'
+    if resp["kind"] == "bytes":
+        return '"{}\\n"'
     one = example_json(types.schemas[resp["schema"]], types)
     if resp["kind"] == "array":
         body: Any = [one]

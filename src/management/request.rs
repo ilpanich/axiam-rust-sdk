@@ -121,7 +121,7 @@ pub(crate) struct Call<'a> {
 fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bool {
     matches!(
         operation,
-        "federation.oidc_callback" | "privacy.cancel_delete" | "privacy.download_export"
+        "federation.oidc_callback" | "privacy.cancel_delete"
     ) || body
         .and_then(|body| serde_json::to_value(body).ok())
         .is_some_and(|body| {
@@ -142,7 +142,7 @@ impl AxiamClient {
         B: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let raw = self.management_raw(call, body).await?;
+        let raw = self.management_raw(call, body, true).await?;
         // An empty body where one was expected is a server contract violation,
         // not a `None` — surfacing it as a parse failure names the actual
         // problem instead of handing back a defaulted struct.
@@ -165,7 +165,24 @@ impl AxiamClient {
     where
         B: Serialize + ?Sized,
     {
-        self.management_raw(call, body).await.map(|_| ())
+        self.management_raw(call, body, true).await.map(|_| ())
+    }
+
+    /// Send a management request whose body is data for the caller, and hand
+    /// it back exactly as received (§27.8, "Raw bodies").
+    ///
+    /// Never retried by §16, a `GET` included: `download_export` spends its
+    /// link with the answer, so a retry after a broken transfer would report a
+    /// `404` in place of the cause.
+    pub(crate) async fn management_send_bytes<B>(
+        &self,
+        call: Call<'_>,
+        body: Option<&B>,
+    ) -> Result<Vec<u8>, AxiamError>
+    where
+        B: Serialize + ?Sized,
+    {
+        self.management_raw(call, body, false).await
     }
 
     /// The shared body: precondition, retry envelope, and the one 401 refresh.
@@ -173,6 +190,7 @@ impl AxiamClient {
         &self,
         call: Call<'_>,
         body: Option<&B>,
+        retry: bool,
     ) -> Result<Vec<u8>, AxiamError>
     where
         B: Serialize + ?Sized,
@@ -204,7 +222,7 @@ impl AxiamClient {
         // §16.2: only reads are retried, and only through the shared runner so
         // the backoff, jitter and `Retry-After` floor are the contract's rather
         // than this module's.
-        let first = if call.verb.is_read_only() {
+        let first = if retry && call.verb.is_read_only() {
             let runner = RetryRunner {
                 enabled: self.retry_enabled(),
                 operation: call.operation,

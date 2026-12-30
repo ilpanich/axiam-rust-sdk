@@ -62,7 +62,11 @@ impl<'c> Privacy<'c> {
     }
 
     /// `GET /api/v1/account/export/{token}`
-    pub async fn download_export(&self, token: &str) -> Result<(), AxiamError> {
+    ///
+    /// Returns the export (JSON) exactly as received. **It is personal data.**
+    /// The download link works once: store the bytes, and request a new export if
+    /// the answer was lost. For that reason this call is never retried.
+    pub async fn download_export(&self, token: &str) -> Result<Vec<u8>, AxiamError> {
         let token = path_segment("privacy.download_export", "token", token)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
@@ -72,9 +76,7 @@ impl<'c> Privacy<'c> {
             path: format!("/api/v1/account/export/{token}"),
             query: &query,
         };
-        self.client
-            .management_send_no_content(call, None::<&()>)
-            .await
+        self.client.management_send_bytes(call, None::<&()>).await
     }
 
     /// `POST /api/v1/account/delete`

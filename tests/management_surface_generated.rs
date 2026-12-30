@@ -368,7 +368,7 @@ async fn tenants_surface() {
         "POST",
         &format!("/api/v1/organizations/{ORG_ID}/tenants/{EXAMPLE_ID}/audit-export"),
         200,
-        "",
+        "{}\n",
     )
     .await;
     client
@@ -3099,7 +3099,14 @@ async fn privacy_surface() {
         .expect("privacy.request_export");
 
     // privacy.download_export
-    mount(&server, "GET", "/api/v1/account/export/example", 200, "").await;
+    mount(
+        &server,
+        "GET",
+        "/api/v1/account/export/example",
+        200,
+        "{}\n",
+    )
+    .await;
     client
         .privacy()
         .download_export("example")

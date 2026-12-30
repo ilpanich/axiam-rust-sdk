@@ -165,7 +165,12 @@ impl<'c> Tenants<'c> {
     /// `POST /api/v1/organizations/{org_id}/tenants/{tenant_id}/audit-export`
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.
-    pub async fn export_audit(&self, tenant_id: Uuid) -> Result<(), AxiamError> {
+    ///
+    /// Returns the tenant's audit trail (NDJSON) exactly as received. **It holds
+    /// personal data**, and the whole trail is held in memory: for a very large
+    /// one, send the request directly and stream the answer. Store it before
+    /// deleting the tenant, which this export allows.
+    pub async fn export_audit(&self, tenant_id: Uuid) -> Result<Vec<u8>, AxiamError> {
         let org_id = self.scope.org(self.client, "tenants.export_audit")?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
@@ -175,8 +180,6 @@ impl<'c> Tenants<'c> {
             path: format!("/api/v1/organizations/{org_id}/tenants/{tenant_id}/audit-export"),
             query: &query,
         };
-        self.client
-            .management_send_no_content(call, None::<&()>)
-            .await
+        self.client.management_send_bytes(call, None::<&()>).await
     }
 }

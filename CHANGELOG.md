@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `privacy().download_export` and `tenants().export_audit` return the export (`Vec<u8>`), exactly as
+  received (CONTRACT §27.8, "Raw bodies"). They returned `()` and threw it away, which lost a
+  personal export for good (the link works once) and allowed a tenant to be deleted without its
+  audit trail having been kept. `download_export` is never retried, and its `401` now starts the
+  one refresh and replay of any other call.
+  **Upgrade note:** code that binds the result to `()`, for example by returning it from a
+  `Result<(), _>` function, no longer compiles.
+
 - Text put into a management path (an email template `kind`, a data-export token, a consent
   `client_id`, an MFA `method_id`) is percent-encoded. It was inserted as it
   was, so a value holding `/`, `?` or `#` could reach another route. `""`, `"."` and `".."` are
