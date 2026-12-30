@@ -9,11 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Re-vendored `openapi.json` and `management-registry.json`. The spec gains the browser-only
-  `POST /oauth2/authorize/logout`, AXIAM's own sign-out confirmation, which no SDK operation calls.
-  The SDK's API and `CONTRACT.md` (1.75) are unchanged.
+- **Contract 1.76** (AXIAM 1.9.0): re-vendored `CONTRACT.md`, `openapi.json`,
+  `management-registry.json` and `proto/`, and regenerated the management surface (216 operations in
+  30 namespaces). The spec also gains the browser-only `POST /oauth2/authorize/logout`, AXIAM's own
+  sign-out confirmation, which no SDK operation calls.
+- New optional model members: `ServiceAccountResponse::tokens_valid_after`,
+  `AccountLockReport::address_history` (empty when absent, and left out of `Debug`),
+  `DirectoryConfig::link_deletion_grace_days` (also on the two request types, and carried by
+  `SetDirectoryConfig::from(&config)` so that a replace keeps it), and `algorithm` on the three
+  passkey models, `WebauthnCredential` included.
+  **Upgrade note:** code that builds one of these types with a struct literal and no
+  `..Default::default()` needs the new field.
+- A `service_accounts().rotate_secret()` of the account this client is signed in as drops the kept
+  service-account token, which ended with the old secret; the next call needs a new sign-in.
+
 ### Fixed
 
+- Text put into a management path (an email template `kind`, a data-export or cancel-deletion
+  token, a consent `client_id`, a user's path parameter) is percent-encoded. It was inserted as it
+  was, so a value holding `/`, `?` or `#` could reach another route. `""`, `"."` and `".."` are
+  refused before any request.
 - **AMQP consumer**: a signed body that names another tenant than the consumer's own is discarded
   (CONTRACT §8 rule 4, contract 1.76). Every holder of a subkey can sign, so the signature alone did
   not show that a body was meant for this tenant, and the handler ran.
@@ -30,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
   assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
   restore included, now runs to its end in a task of its own, within the client's request timeouts.
+  When the future is dropped before the unassign is answered and no answer ever arrives, the previous
+  binding is assigned again.
 - **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
   session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
   the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
@@ -45,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The `email_templates` management namespace (eight operations) and
+  `privacy().get_oidc_consent_client()`. They need AXIAM 1.9.0 or later.
 - **Browser build**: `restoreSession()` takes up the session after a page reload, and
   `AxiamWasmClient.withIds(baseUrl, orgId, tenantId)` builds a client that can renew an expired one
   then (`AxiamClient::restore_session` and `SessionUser` in the crate, `wasm32` only). The result of

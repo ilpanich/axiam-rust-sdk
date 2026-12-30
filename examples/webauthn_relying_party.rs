@@ -91,8 +91,11 @@ async fn enrol_a_passkey(
     {
         Ok(credential) => {
             println!(
-                "enrolled {} {:?}",
-                credential.credential_type, credential.name
+                "enrolled {} {:?} (algorithm: {})",
+                credential.credential_type,
+                credential.name,
+                // Absent from a server older than AXIAM 1.9.0; an open set.
+                credential.algorithm.as_deref().unwrap_or("not reported")
             );
             Ok(())
         }

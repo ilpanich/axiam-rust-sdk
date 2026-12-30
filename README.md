@@ -69,6 +69,14 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
+This SDK conforms to **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
+`email_templates` namespace (eight operations) and `privacy().get_oidc_consent_client()`, optional
+new model members (`tokens_valid_after`, `address_history`, `link_deletion_grace_days`, and
+`algorithm` on the three passkey models), discovery members that can be absent, verification against
+a JWKS with several keys, a role rebind that survives a dropped `apply`, the event consumer's tenant
+check, and in the browser build a page on another origin than the API. **The nine new operations
+need AXIAM 1.9.0 or later.** Everything else works against an older server too.
+
 This SDK conforms to **contract 1.75** (§34.19), which adds to 1.74 the rules the changelog lists: only
 a `204` is a logout, the webhook header rules, `client_ip` on a token exchange,
 `oauth2_clients().revoke_registration_token`, and provider step-up, link offers and managed links.
@@ -83,7 +91,7 @@ including the four public "Sign in with X" entry points, on the same host object
 The MUST-level §16 (retry policy) and §18 (deterministic shutdown) are implemented and so
 are not named — a MUST is not something an SDK opts into.
 
-§27 is implemented **in full**, both halves: the 207-operation imperative surface *and*
+§27 is implemented **in full**, both halves: the 216-operation imperative surface *and*
 the §27.6 declarative manifest with its §27.7 `manifest!` form. The contract asks an SDK
 that ships only one half to say which; this one ships both. (The manifest has no kind for
 the four namespaces contract 1.54–1.57 added, by the contract's design; `network` from contract
@@ -2228,7 +2236,7 @@ why the ~870 lines of group arithmetic the SRP implementation needed are gone.
 Everything above assumes a populated tenant. `login` signs a user in, `check_access` asks
 about a resource, `verify_webhook` checks a delivery signature — and none of them can
 create the user, declare the resource or register the webhook. `client.management` is the
-part that can: **207 operations across 29 namespaces**, generated from
+part that can: **216 operations across 30 namespaces**, generated from
 `management-registry.json`, which is the whole server API minus what other contract
 sections own and minus organization creation and deletion (§27.0 keeps those out of reach
 of a client library on purpose).
@@ -2253,6 +2261,34 @@ forwarding (§3), the cookie jar (§4), the `X-Tenant-ID` header (§5), the TLS 
 single-flight refresh (§9), the retry policy (§16) and telemetry (§19). None of it is
 reimplemented, and none of it can be forgotten per-operation.
 
+### New in AXIAM 1.9.0 (contract 1.76)
+
+```rust,ignore
+use axiam_sdk::management::models::SetEmailTemplateRequest;
+
+// The transactional mail templates, per organization and per tenant. `kind` is an
+// open set ("activation", "password_reset", ...); `set_*` replaces all three texts.
+let templates = client.email_templates().list_tenant(tenant_id).await?;
+client.email_templates().set_tenant(tenant_id, "password_reset", &SetEmailTemplateRequest {
+    subject, html_body, text_body,
+}).await?;
+client.email_templates().delete_tenant(tenant_id, "password_reset").await?; // back to inherited
+
+// What a consent screen may show about a client, for the signed-in person.
+let info = client.privacy().get_oidc_consent_client(client_id, None).await?;
+```
+
+An older server answers these `404`. Text passed into a path (`kind`, a token, a `client_id`) is
+percent-encoded, and `""`, `"."` and `".."` are refused before a request is sent.
+
+The new model members are optional and absent from an older server. `algorithm` is an open set of
+strings. `AccountLockReport::address_history` is personal data: it is empty when absent and left out
+of `Debug`. `DirectoryConfig::link_deletion_grace_days` is carried by the read-modify-write
+conversion, so a replace does not reset it to the default.
+
+`service_accounts().rotate_secret()` on the account this client itself is signed in as (the §6.1
+device token) drops that token: it ended with the old secret. Sign in again.
+
 ### Five things that bite
 
 **Reads retry; writes never do.** Not even the idempotent-looking ones.
@@ -2260,10 +2296,11 @@ reimplemented, and none of it can be forgotten per-operation.
 .rotate_secret()` twice invalidates the secret the first call returned and you already
 stored.
 
-**Seventeen `PUT`s patch, four replace.** A sparse update sends only the fields you set —
+**Seventeen `PUT`s patch, six replace.** A sparse update sends only the fields you set —
 an unset field is *absent* from the wire body, not `null`, so it is left unchanged.
-But `settings().set_org()`, `email_config().set_org()`, `webauthn_policy().set()` and
-`ca_certificates().set_mtls_trust_anchor()` **replace**: what you omit is not preserved.
+But `settings().set_org()`, `email_config().set_org()`, `webauthn_policy().set()`,
+`ca_certificates().set_mtls_trust_anchor()` and `email_templates().set_org()` / `set_tenant()`
+**replace**: what you omit is not preserved.
 Their request types have required fields, so a half-filled one does not compile — which is
 the point, since sending a subset of `SetOrgSettings` resets the other eighteen.
 
@@ -2338,7 +2375,7 @@ the whole `list` — taking down every record on the page over one field of one 
 
 ### Declarative manifests (§27.6, §27.7)
 
-Calling 207 operations one at a time is rarely what an application wants. What it does at
+Calling 216 operations one at a time is rarely what an application wants. What it does at
 start-up, in a migration, or in a test fixture is assert a shape:
 
 ```rust
@@ -2531,6 +2568,11 @@ none and says why. `plan()` reports the binding change itself as `Change::Update
 Only a change of `inherit` alone, on the same scope, unassigns before it assigns. **If the
 process ends between the two calls, the subject holds neither binding until the next `apply`.**
 If the role has a `deny` grant, losing it for that time widens the subject's access.
+
+Dropping the `apply` future (a timeout, a `select!`) once the unassign has been sent does not stop
+the pair: it runs on in a task of its own, within the client's request timeouts, and restores the
+previous binding if the unassign had not been answered when the future was dropped. It cannot
+outlive the process or the async runtime.
 
 ### Examples
 
