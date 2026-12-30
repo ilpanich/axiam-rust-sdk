@@ -297,11 +297,9 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: TokenExchangeResponseWire =
-            response.json().await.map_err(|e| AxiamError::Network {
-                message: format!("failed to parse token exchange response: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let wire: TokenExchangeResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse token exchange response", e)
+        })?;
 
         Ok(ExchangedToken {
             access_token: Sensitive::new(wire.access_token),

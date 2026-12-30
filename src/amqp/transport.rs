@@ -227,6 +227,15 @@ pub(crate) fn redact_userinfo(url: &str) -> String {
 /// a hypothetical `amqpsomething://`.
 pub fn ensure_amqps(amqp_url: &str) -> Result<(), AxiamError> {
     if amqp_url.trim().to_ascii_lowercase().starts_with("amqps://") {
+        // As the parser does, which drops tabs and line breaks first.
+        let url = amqp_url.trim().replace(['\t', '\n', '\r'], "");
+        let after = &url["amqps://".len()..];
+        let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() || host.starts_with(':') {
+            // The parser would read `localhost`, and sign in there as `guest`.
+            return Err(AxiamError::network("invalid AMQP url: it names no host"));
+        }
         return Ok(());
     }
     Err(AxiamError::network(
@@ -320,6 +329,33 @@ pub async fn connect_amqps_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// lapin reads a URL without a host as `localhost`, and signs in there as
+    /// `guest`.
+    #[test]
+    fn a_url_without_a_host_is_refused() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        for url in [
+            "amqps://".to_string(),
+            "amqps:///v".to_string(),
+            "amqps://:5671/v".to_string(),
+            "amqps://\t\n/v".to_string(),
+            format!("amqps://u:{secret}@/v"),
+            format!("amqps://u:{secret}@:5671/v"),
+            format!("amqps://?heartbeat={secret}"),
+        ] {
+            let said = ensure_amqps(&url).expect_err("no host").to_string();
+            assert!(said.contains("names no host"), "another refusal");
+            assert!(!said.contains(&secret), "the URL is quoted");
+        }
+        for url in [
+            "amqps://broker.test/v",
+            "amqps://[::1]:5671",
+            "amqps://u:p@h",
+        ] {
+            ensure_amqps(url).expect("a host is named");
+        }
+    }
 
     /// The parser's message quotes what it could not read, and a URL holds the
     /// broker password.

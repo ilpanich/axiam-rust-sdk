@@ -27,9 +27,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `GET` redirected to another port of the server's host was followed, with `X-Tenant-ID`,
   `X-CSRF-Token` and, as the `Referer`, the URL (which for `download_export` holds the token). A
-  redirect is now followed only within the origin of the base URL; an `http` base URL redirected to
-  `https` is no longer followed either.
-
+  redirect is now followed only within the origin of the base URL, or from `http` to `https` on the
+  default ports of the same host. Any other `3xx` is an `AxiamError::Network` that shows neither the
+  `Location` nor the body.
+  **Upgrade note:** a deployment that answers a read, discovery included, with a redirect to another
+  host or port must be configured with that address as its base URL.
+- A broker URL without a host (`amqps:///vhost`) is refused. It was read as `localhost`, with the
+  `guest` user.
+- A discarded AMQP message's exchange and routing key, which its publisher chose, are escaped in the
+  log.
+- An answer that cannot be read no longer leaves the decoder's error as the source of the
+  `AxiamError`: it quotes the value it stopped at, which can be a secret.
 - No error of a management call holds the request URL, which for `download_export` carries the
   export token.
 - An AMQP URL that cannot be parsed is refused with a fixed text. The parser's message was repeated,

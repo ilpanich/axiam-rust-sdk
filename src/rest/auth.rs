@@ -1318,11 +1318,15 @@ pub(crate) async fn map_error_response(
 }
 
 pub(crate) fn deser_err(e: impl Into<crate::wire::Error>) -> AxiamError {
-    let e = e.into();
-    AxiamError::Network {
-        message: format!("failed to parse response body: {e}"),
-        source: Some(Box::new(e)),
-    }
+    decode_err("failed to parse response body", e)
+}
+
+/// An answer that could not be read. The error chain of a decoder quotes the
+/// value it stopped at, which can be a secret, so none is kept as the source;
+/// the URL, which can hold one too, is left out.
+pub(crate) fn decode_err(context: &str, e: impl Into<crate::wire::Error>) -> AxiamError {
+    let e = e.into().without_url();
+    AxiamError::network(format!("{context}: {e}"))
 }
 
 /// Small extension trait so state-changing request builders can forward the

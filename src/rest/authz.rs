@@ -387,10 +387,10 @@ impl AxiamClient {
             }
             Err(e) => {
                 finish(Some(status), Outcome::Failure);
-                Err(Attempt::bare(AxiamError::Network {
-                    message: format!("failed to parse authz response body: {e}"),
-                    source: Some(Box::new(e)),
-                }))
+                Err(Attempt::bare(crate::rest::auth::decode_err(
+                    "failed to parse authz response body",
+                    e,
+                )))
             }
         }
     }

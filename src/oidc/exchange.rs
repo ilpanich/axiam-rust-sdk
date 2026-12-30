@@ -674,7 +674,7 @@ impl AxiamClient {
         response
             .json::<TokenResponseWire>()
             .await
-            .map_err(|e| network_err("failed to parse token response", e))
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse token response", e))
     }
 
     /// Convert a `TokenResponse` into an [`OidcTokenSet`], validating any
@@ -1058,7 +1058,7 @@ impl AxiamClient {
         let wire: IntrospectionResponseWire = response
             .json()
             .await
-            .map_err(|e| network_err("failed to parse introspect response", e))?;
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse introspect response", e))?;
 
         Ok(IntrospectionResult {
             active: wire.active,
@@ -1163,7 +1163,7 @@ impl AxiamClient {
         let wire: OidcStartResponseWire = response
             .json()
             .await
-            .map_err(|e| network_err("failed to parse sso_start response", e))?;
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse sso_start response", e))?;
 
         Ok(SsoStartResult {
             authorize_url: wire.authorize_url,
@@ -1210,10 +1210,9 @@ impl AxiamClient {
             .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body, Some(&sign_in))
             .await?;
 
-        let wire: SsoLoginSuccessResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse sso_complete response", e))?;
+        let wire: SsoLoginSuccessResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse sso_complete response", e)
+        })?;
 
         // Addendum judgment call 16 / §4 + §3: mark the session authenticated
         // by running the *same* post-login sync login()/verify_mfa() run —

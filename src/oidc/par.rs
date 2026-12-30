@@ -262,11 +262,9 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: PushedAuthorizationWire =
-            response.json().await.map_err(|e| AxiamError::Network {
-                message: format!("failed to parse pushed authorization response: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let wire: PushedAuthorizationWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse pushed authorization response", e)
+        })?;
 
         // §26.2 rule 2: exactly two *authorization* parameters. The server
         // REFUSES a request carrying both a `request_uri` and any inline

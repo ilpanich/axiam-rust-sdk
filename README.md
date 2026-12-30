@@ -331,11 +331,13 @@ operations (`mfa_enroll`, `resend_own_verification`, `webauthn_register_start`,
 `list_my_provider_links`) included, refreshes once and is sent again.
 
 A request that carries your current password or a single-use proof (a TOTP code, a WebAuthn
-`state_token`, a provider-link or federation `state`, a reset, verification, setup, export or
+`state_token`, a provider-link or federation `state`, a reset, verification, setup or
 cancellation token) is sent once: its `401` is returned and starts no refresh. A redirect is
-followed only for a `GET`, and only within the origin of the base URL. In a browser the SDK sees the
-target of a redirect only afterwards: an answer from another origin is then an error, and no request
-that carries a CSRF token is redirected.
+followed only for a `GET`, and only within the origin of the base URL (scheme, host and port), or
+from `http` to `https` on the default ports of the same host; any other `3xx` is a
+`NetworkError` without the `Location`. A browser owns its redirects: there the SDK sees the target
+of one only afterwards, an answer from another origin is then an error, and no request that carries a
+CSRF token is redirected.
 
 With the credential of `authenticate_device`, `logout()` discards it, sends nothing and succeeds:
 that token names no session. An application that holds a refresh token from CIBA or the device

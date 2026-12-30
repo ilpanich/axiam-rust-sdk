@@ -383,11 +383,9 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: DeviceAuthorizationResponseWire =
-            response.json().await.map_err(|e| AxiamError::Network {
-                message: format!("failed to parse device authorization response: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let wire: DeviceAuthorizationResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse device authorization response", e)
+        })?;
 
         Ok(DeviceAuthorization {
             device_code: Sensitive::new(wire.device_code),
@@ -578,10 +576,10 @@ impl AxiamClient {
                     .json::<super::exchange::TokenResponseWire>()
                     .await
                     .map_err(|e| {
-                        PollFailure::from(AxiamError::Network {
-                            message: format!("failed to parse device token response: {e}"),
-                            source: Some(Box::new(e)),
-                        })
+                        PollFailure::from(crate::rest::auth::decode_err(
+                            "failed to parse device token response",
+                            e,
+                        ))
                     }))
             })
             .await

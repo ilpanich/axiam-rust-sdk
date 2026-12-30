@@ -453,8 +453,10 @@ pub(crate) async fn verify_and_dispatch<D, F, Fut>(
             tracing::warn!(
                 target: "axiam_sdk::security",
                 timestamp = %Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-                exchange = %delivery.exchange(),
-                routing_key = %delivery.routing_key(),
+                // Escaped: the message is not verified, and whoever
+                // published it chose both.
+                exchange = ?delivery.exchange(),
+                routing_key = ?delivery.routing_key(),
                 tenant_id = %target.tenant_id,
                 reason = reason.as_str(),
                 "AMQP message discarded; nacking without requeue"
@@ -700,6 +702,8 @@ mod tests {
     #[derive(Clone)]
     struct RecordingDelivery {
         data: Vec<u8>,
+        /// Exchange and routing key: what a publisher chose.
+        names: [&'static str; 2],
         acked: Arc<AtomicUsize>,
         nacked_requeue_true: Arc<AtomicUsize>,
         nacked_requeue_false: Arc<AtomicUsize>,
@@ -709,6 +713,7 @@ mod tests {
         fn new(data: Vec<u8>) -> Self {
             Self {
                 data,
+                names: ["axiam.test.exchange", "axiam.test.routing"],
                 acked: Arc::new(AtomicUsize::new(0)),
                 nacked_requeue_true: Arc::new(AtomicUsize::new(0)),
                 nacked_requeue_false: Arc::new(AtomicUsize::new(0)),
@@ -722,11 +727,11 @@ mod tests {
         }
 
         fn exchange(&self) -> &str {
-            "axiam.test.exchange"
+            self.names[0]
         }
 
         fn routing_key(&self) -> &str {
-            "axiam.test.routing"
+            self.names[1]
         }
 
         async fn ack(&self) {
@@ -1889,6 +1894,22 @@ mod tests {
         let at = bytes.len() - 3; // `...<hex>"}`: the last hex digit
         bytes[at] = if bytes[at] == b'0' { b'1' } else { b'0' };
         bytes
+    }
+
+    /// Anyone who can publish chooses both names, and the message is not
+    /// verified: a line break in one must not start a line of the log.
+    #[tokio::test]
+    async fn the_discard_event_escapes_what_the_publisher_chose() {
+        init_recording_subscriber();
+        let mut delivery = RecordingDelivery::new(b"{}".to_vec());
+        delivery.names = ["x\nERROR forged", "k\r\u{1b}[2J"];
+        let handler = |_: serde_json::Value| async {};
+        let replay = ReplayGuard::with_default_skew();
+
+        verify_and_dispatch(&delivery, b"key", &AUTHZ_TARGET, &handler, &replay).await;
+
+        let (event, _) = one_discard_event();
+        assert!(!event.contains(['\n', '\r', '\u{1b}']), "not escaped");
     }
 
     #[tokio::test]

@@ -395,10 +395,9 @@ impl AxiamClient {
             return Err(AxiamError::from_http_status(status, message));
         }
 
-        let wire: PublicFederationProvidersResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse sso_providers response", e))?;
+        let wire: PublicFederationProvidersResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse sso_providers response", e)
+        })?;
 
         Ok(FederationProviderList {
             providers: wire
@@ -466,10 +465,9 @@ impl AxiamClient {
             .post_federation_json(SSO_OAUTH2_START_PATH, "sso_start_oauth2", &body, None)
             .await?;
 
-        let wire: OAuth2StartResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse sso_start_oauth2 response", e))?;
+        let wire: OAuth2StartResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse sso_start_oauth2 response", e)
+        })?;
 
         Ok(SsoStartResult {
             authorize_url: wire.authorize_url,
@@ -568,10 +566,9 @@ impl AxiamClient {
             .post_federation_json_url(url, operation, body, Some(&sign_in))
             .await?;
 
-        let wire: SsoLoginSuccessResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err(&format!("failed to parse {operation} response"), e))?;
+        let wire: SsoLoginSuccessResponseWire = response.json().await.map_err(|e| {
+            crate::rest::auth::decode_err(&format!("failed to parse {operation} response"), e)
+        })?;
 
         crate::rest::auth::absorb_session_cookies(self, sign_in, None).await?;
 

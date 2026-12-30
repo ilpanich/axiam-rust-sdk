@@ -439,10 +439,10 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: RptResponseWire = response.json().await.map_err(|e| AxiamError::Network {
-            message: format!("failed to parse RPT response: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        let wire: RptResponseWire = response
+            .json()
+            .await
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse RPT response", e))?;
 
         Ok(RequestingPartyToken {
             access_token: Sensitive::new(wire.access_token),
@@ -504,10 +504,10 @@ impl AxiamClient {
         if !response.status().is_success() {
             return Err(oauth2_error_or_fallback(response).await);
         }
-        response.json().await.map_err(|e| AxiamError::Network {
-            message: format!("failed to parse UMA response: {e}"),
-            source: Some(Box::new(e)),
-        })
+        response
+            .json()
+            .await
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse UMA response", e))
     }
 }
 

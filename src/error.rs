@@ -389,6 +389,11 @@ impl AxiamError {
                     },
                 }
             }
+            // A redirect that was not followed. Its body names the target as
+            // often as its `Location` does, and that URL can hold a secret.
+            300..=399 => {
+                AxiamError::network(format!("HTTP {status}: a redirect that is not followed"))
+            }
             _ => AxiamError::Network {
                 message,
                 source: None,

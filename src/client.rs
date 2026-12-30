@@ -567,18 +567,19 @@ reason: None,
             // one for reads follows within the origin only.
             //
             // Origin isolation: never follow a redirect that leaves our own
-            // origin, another port or scheme of the same host included.
-            // reqwest strips Authorization and Cookie there, but forwards
+            // origin, another port or scheme of the same host included, except
+            // for the upgrade of [`may_follow`]. reqwest strips Authorization and Cookie there, but forwards
             // custom headers (X-Tenant-ID, X-CSRF-Token) and sends the URL,
-            // which can hold a one-time token, as the Referer. Same-origin
-            // redirects are followed (capped at 10, matching reqwest's
-            // default); any other 3xx is returned as-is.
-            let redirect_origin = base_url.origin();
+            // which can hold a one-time token, as the Referer. A redirect that
+            // may be followed is (capped at 10, matching reqwest's default);
+            // any other 3xx is returned as-is.
+            let redirect_base = base_url.clone();
             let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error("too many redirects");
                 }
-                if attempt.url().origin() == redirect_origin {
+                let from = attempt.previous().last().unwrap_or(&redirect_base);
+                if may_follow(&redirect_base, from, attempt.url()) {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -835,6 +836,25 @@ fn concat_cert_and_key(cert_pem: &[u8], key_pem: &[u8]) -> Vec<u8> {
     }
     combined.extend_from_slice(key_pem);
     combined
+}
+
+/// Whether a redirected `GET` of a client at `base` is followed from `from`
+/// to `next`:
+/// within the origin of `base`, or from `http` on its default port to `https`
+/// on its default port of the same host, which a proxy in front of the server
+/// answers for an `http` base URL. Once on `https`, a chain stays there.
+#[cfg(not(target_arch = "wasm32"))]
+fn may_follow(base: &url::Url, from: &url::Url, next: &url::Url) -> bool {
+    if from.scheme() == "https" && next.scheme() != "https" {
+        return false;
+    }
+    // `port()` is `None` for the default port of the scheme.
+    let upgrade = base.scheme() == "http"
+        && next.scheme() == "https"
+        && base.host() == next.host()
+        && base.port().is_none()
+        && next.port().is_none();
+    upgrade || base.origin() == next.origin()
 }
 
 pub(crate) struct AxiamClientInner {
@@ -2518,5 +2538,54 @@ mod close_tests {
         client.close().await;
 
         assert!(client.cookies().access_token(client.base_url()).is_none());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod redirect_policy_tests {
+    use super::may_follow;
+
+    fn follows(base: &str, next: &str) -> bool {
+        let base = base.parse().unwrap();
+        may_follow(&base, &base, &next.parse().unwrap())
+    }
+
+    #[test]
+    fn a_chain_that_reached_https_does_not_leave_it() {
+        let url = |s: &str| s.parse::<url::Url>().unwrap();
+        let base = url("http://iam.test");
+        let on_https = url("https://iam.test/moved");
+        assert!(may_follow(&base, &on_https, &url("https://iam.test/again")));
+        assert!(!may_follow(&base, &on_https, &url("http://iam.test/again")));
+    }
+
+    #[test]
+    fn the_origin_and_the_upgrade_on_default_ports_are_followed() {
+        for (base, next) in [
+            ("https://iam.test", "https://iam.test/moved"),
+            ("https://iam.test", "https://IAM.test:443/moved"),
+            ("http://127.0.0.1:8090", "http://127.0.0.1:8090/moved"),
+            ("http://iam.test", "https://iam.test/moved"),
+            ("http://iam.test:80", "https://iam.test:443/moved"),
+        ] {
+            assert!(follows(base, next), "{base} -> {next}");
+        }
+    }
+
+    #[test]
+    fn everything_else_is_refused() {
+        for (base, next) in [
+            ("https://iam.test", "https://other.test/"),
+            ("https://iam.test", "https://iam.test:8443/"),
+            ("https://iam.test", "http://iam.test/"),
+            ("http://iam.test", "https://other.test/"),
+            ("http://iam.test", "https://iam.test:8443/"),
+            ("http://iam.test", "http://iam.test:8080/"),
+            ("http://iam.test:8080", "https://iam.test/"),
+            ("http://iam.test:8080", "https://iam.test:8080/"),
+            ("http://iam.test:443", "https://iam.test/"),
+        ] {
+            assert!(!follows(base, next), "{base} -> {next}");
+        }
     }
 }

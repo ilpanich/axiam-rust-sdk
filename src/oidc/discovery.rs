@@ -396,13 +396,9 @@ impl AxiamClient {
                         .unwrap_or_else(|_| "no response body".to_string());
                     return Err(AxiamError::from_http_status(status, message));
                 }
-                response
-                    .json::<OidcConfiguration>()
-                    .await
-                    .map_err(|e| AxiamError::Network {
-                        message: format!("failed to parse discovery document: {e}"),
-                        source: Some(Box::new(e)),
-                    })
+                response.json::<OidcConfiguration>().await.map_err(|e| {
+                    crate::rest::auth::decode_err("failed to parse discovery document", e)
+                })
             })
             .await
     }

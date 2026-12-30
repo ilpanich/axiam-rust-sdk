@@ -340,7 +340,9 @@ async fn a_redirected_export_does_not_tell_where_to() {
     let other = MockServer::start().await;
     let client = logged_in_client_with_retry(&server).await;
 
-    for (target, followed) in [(other.uri(), 0), (server.uri(), 1)] {
+    // Another port, another name for this host, and the own origin.
+    let named = server.uri().replace("127.0.0.1", "localhost");
+    for (target, followed) in [(other.uri(), 0), (named, 0), (server.uri(), 1)] {
         let token = Uuid::new_v4().simple().to_string();
         let at = format!("{EXPORT}{token}");
         let moved = format!("/moved/{token}");
@@ -348,13 +350,16 @@ async fn a_redirected_export_does_not_tell_where_to() {
             .and(path(at.as_str()))
             .respond_with(
                 ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{target}{moved}").as_str()),
+                    .insert_header("Location", format!("{target}{moved}").as_str())
+                    // As many servers answer a redirect.
+                    .set_body_string(format!("<a href=\"{target}{moved}\">Found</a>")),
             )
             .mount(&server)
             .await;
         answer(&server, "GET", &moved, 503, "").await;
 
         let error = client.privacy().download_export(&token).await.unwrap_err();
+        assert!(matches!(error, AxiamError::Network { .. }), "another type");
         assert!(
             !said(&error).contains(&token),
             "the Location is in the error"
