@@ -120,16 +120,22 @@ async fn a_kind_stays_one_path_segment() {
 
     for kind in ["", ".", ".."] {
         let err = templates.delete_tenant(tenant, kind).await.unwrap_err();
-        assert!(
-            matches!(err, axiam_sdk::AxiamError::Authz { .. }) || err.to_string().contains("kind"),
-            "{err:?}"
-        );
+        let parameter = err.validation().map(|v| v.fields[0].field.as_str());
+        assert_eq!(parameter, Some("kind"), "{err:?}");
     }
     assert_eq!(
         writes_and_reads_since_login(&server).await.len(),
         1,
         "nothing sent"
     );
+}
+
+#[test]
+fn a_template_kind_gives_the_text_the_operations_take() {
+    for text in ["password_reset", "a_later_kind"] {
+        let kind: models::TemplateKind = serde_json::from_value(json!(text)).unwrap();
+        assert_eq!(kind.as_str(), text);
+    }
 }
 
 // -- (b) privacy.get_oidc_consent_client --------------------------------------
@@ -194,6 +200,25 @@ fn an_absent_address_history_is_empty_and_no_address_of_it_is_printed() {
     ] {
         assert!(!printed.contains(&old), "an old address is printed");
         assert!(!printed.contains(&new), "a new address is printed");
+    }
+
+    // The report's own three addresses are no more for a log than its history's.
+    let mut body = lock_report();
+    let own: Vec<String> = ["old_email", "new_email", "current_email"]
+        .iter()
+        .map(|member| {
+            let address = format!("{}@example.org", Uuid::new_v4().simple());
+            body[*member] = json!(address);
+            address
+        })
+        .collect();
+    let report: models::AccountLockReport = serde_json::from_value(body).unwrap();
+    let printed = format!("{report:?}");
+    for address in &own {
+        assert!(
+            !printed.contains(address),
+            "an address of the report is printed"
+        );
     }
 }
 

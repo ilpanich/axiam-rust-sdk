@@ -114,9 +114,12 @@ EMPTY_WHEN_ABSENT = {("AccountLockReport", "address_history")}
 # (CONTRACT.md §27.18 (c)). The type gets a hand-written `Debug` instead of the
 # derived one.
 NOT_IN_DEBUG: dict[str, set[str]] = {
-    "AccountLockReport": {"address_history"},
+    "AccountLockReport": {"address_history", "current_email", "new_email", "old_email"},
     "AddressChange": {"old_email", "new_email"},
 }
+
+# Open enums that are also the text of a path parameter.
+AS_STR = {"TemplateKind"}
 
 # Operations after whose success the client itself has something to do, by name
 # of a method of `AxiamClient` taking the path parameter.
@@ -963,7 +966,19 @@ def emit_enum(rname: str, schema: dict[str, Any]) -> str:
     lines.append("    #[serde(untagged)]")
     lines.append("    Unknown(String),")
     lines.append("}\n")
+    if rname in AS_STR:
+        lines.append(emit_as_str(rname, schema))
     return "\n".join(lines)
+
+
+def emit_as_str(rname: str, schema: dict[str, Any]) -> str:
+    """The wire text of an open string enum, for a path parameter typed `&str`."""
+    out = [f"impl {rname} {{"]
+    out += doc_lines("The value as the server writes it, for an operation that takes it as text.", "    ")
+    out += ["    #[must_use]", "    pub fn as_str(&self) -> &str {", "        match self {"]
+    out += [f'            Self::{enum_variant(v)} => "{v}",' for v in schema["enum"]]
+    out += ["            Self::Unknown(value) => value,", "        }", "    }", "}\n"]
+    return "\n".join(out)
 
 
 def emit_union(rname: str, schema: dict[str, Any], arms: list, types: Types) -> str:

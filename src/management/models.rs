@@ -115,17 +115,14 @@ pub struct AccountLockReport {
     pub user_id: Uuid,
 }
 
-/// Personal data (`address_history`) is left out.
+/// Personal data (`address_history`, `current_email`, `new_email`, `old_email`) is left out.
 impl std::fmt::Debug for AccountLockReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountLockReport")
             .field("change_id", &self.change_id)
             .field("changed_at", &self.changed_at)
-            .field("current_email", &self.current_email)
             .field("id", &self.id)
             .field("lock_incomplete", &self.lock_incomplete)
-            .field("new_email", &self.new_email)
-            .field("old_email", &self.old_email)
             .field("outcome", &self.outcome)
             .field("previous_address_restored", &self.previous_address_restored)
             .field("previous_status", &self.previous_status)
@@ -6519,6 +6516,28 @@ pub enum TemplateKind {
     /// understand.
     #[serde(untagged)]
     Unknown(String),
+}
+
+impl TemplateKind {
+    /// The value as the server writes it, for an operation that takes it as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Activation => "activation",
+            Self::PasswordReset => "password_reset",
+            Self::MfaSetupReminder => "mfa_setup_reminder",
+            Self::AdminNotification => "admin_notification",
+            Self::DeletionScheduled => "deletion_scheduled",
+            Self::ExportReady => "export_ready",
+            Self::CibaApproval => "ciba_approval",
+            Self::EmailChangeNotice => "email_change_notice",
+            Self::FederationLinked => "federation_linked",
+            Self::FederationLinkInvitation => "federation_link_invitation",
+            Self::FederationUnlinked => "federation_unlinked",
+            Self::PasswordChanged => "password_changed",
+            Self::Unknown(value) => value,
+        }
+    }
 }
 
 /// Where the effective texts of a kind come from.

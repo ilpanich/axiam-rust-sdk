@@ -155,14 +155,15 @@ impl LoginUserInfoWire {
     }
 }
 
-/// `200 OK` body from `/api/v1/auth/login`, `/api/v1/auth/mfa/verify`, and
-/// (fields overlap) `/api/v1/auth/refresh`.
+/// `200 OK` body from `GET /api/v1/auth/me`.
 #[cfg(target_arch = "wasm32")]
 #[derive(Deserialize)]
 pub(crate) struct MeWire {
     pub(crate) user: LoginUserInfoWire,
 }
 
+/// `200 OK` body from `/api/v1/auth/login`, `/api/v1/auth/mfa/verify`, and
+/// (fields overlap) `/api/v1/auth/refresh`.
 #[derive(Debug, Deserialize)]
 struct LoginSuccessResponseWire {
     user: LoginUserInfoWire,
