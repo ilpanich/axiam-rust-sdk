@@ -6,12 +6,14 @@
 mod management_support;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axiam_sdk::client::AxiamClient;
 use axiam_sdk::{AuthzKind, AxiamError};
 use management_support::*;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -140,20 +142,21 @@ async fn download_export_is_replayed_after_a_refresh() {
 /// A server of its own, for what wiremock cannot do. It keeps connections
 /// open, answers an export for `ok` in full, closes the connection without an
 /// answer for `drop`, and cuts every other export short of its
-/// `Content-Length`. Returns the request lines of the exports it was asked.
-async fn breaking_server() -> (String, Arc<Mutex<Vec<String>>>) {
+/// `Content-Length`. Returns the request lines of the exports it was asked, and
+/// the task that listens: aborting it closes the port.
+async fn breaking_server() -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let token = issue_test_access_token();
     let exports = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&exports);
-    tokio::spawn(async move {
+    let listening = tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
             tokio::spawn(serve(socket, token.clone(), Arc::clone(&seen)));
         }
     });
-    (base, exports)
+    (base, exports, listening)
 }
 
 async fn serve(mut socket: tokio::net::TcpStream, token: String, seen: Arc<Mutex<Vec<String>>>) {
@@ -242,7 +245,7 @@ async fn signed_in(base: &str) -> AxiamClient {
 
 #[tokio::test]
 async fn a_truncated_export_is_an_error() {
-    let (base, exports) = breaking_server().await;
+    let (base, exports, _) = breaking_server().await;
     let client = signed_in(&base).await;
 
     let got = client.privacy().download_export("t").await.map(drop);
@@ -260,11 +263,70 @@ async fn a_truncated_export_is_an_error() {
 /// is closed after the request reached the server.
 #[tokio::test]
 async fn a_reused_connection_that_closes_is_not_asked_again() {
-    let (base, exports) = breaking_server().await;
+    let (base, exports, _) = breaking_server().await;
     let client = signed_in(&base).await;
 
     client.privacy().download_export("ok").await.unwrap();
     let got = client.privacy().download_export("drop").await.map(drop);
     assert!(matches!(got, Err(AxiamError::Network { .. })), "{got:?}");
     assert_eq!(exports.lock().unwrap().len(), 2, "one request per call");
+}
+
+/// Everything an application can print of an error.
+fn said(error: &AxiamError) -> String {
+    let mut said = format!("{error} {error:?}");
+    let mut cause = std::error::Error::source(error);
+    while let Some(c) = cause {
+        said.push_str(&format!(" {c} {c:?}"));
+        cause = c.source();
+    }
+    said
+}
+
+/// The export token is in the path, so no transport error may carry the URL:
+/// refused connection, timeout, broken transfer.
+#[tokio::test]
+async fn a_transport_error_does_not_carry_the_export_token() {
+    let mut errors = Vec::new();
+    let token = |how: &str| format!("{how}-{}", Uuid::new_v4().simple());
+
+    let (cut, dropped) = (token("cut"), token("drop"));
+    let (base, _, _) = breaking_server().await;
+    let client = signed_in(&base).await;
+    for t in [&cut, &dropped] {
+        let error = client.privacy().download_export(t).await.unwrap_err();
+        errors.push((t.clone(), error));
+    }
+
+    let late = token("late");
+    let server = MockServer::start().await;
+    let client = logged_in_client_with_timeout(&server, Duration::from_millis(300)).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let error = client.privacy().download_export(&late).await.unwrap_err();
+    errors.push((late, error));
+
+    // A port that nothing listens on any more.
+    let refused = token("refused");
+    let (base, _, listening) = breaking_server().await;
+    let client = signed_in(&base).await;
+    listening.abort();
+    let _ = listening.await;
+    let error = client
+        .privacy()
+        .download_export(&refused)
+        .await
+        .unwrap_err();
+    errors.push((refused, error));
+
+    for (token, error) in errors {
+        let how = token.split('-').next().unwrap_or_default();
+        assert!(matches!(error, AxiamError::Network { .. }), "{how}");
+        assert!(
+            !said(&error).contains(&token),
+            "{how}: the token is in the error"
+        );
+    }
 }

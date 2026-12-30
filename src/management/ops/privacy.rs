@@ -65,7 +65,9 @@ impl<'c> Privacy<'c> {
     ///
     /// Returns the export (JSON) exactly as received. **It is personal data.**
     /// The download link works once: store the bytes, and request a new export if
-    /// the answer was lost. For that reason this call is never retried.
+    /// the answer was lost. For that reason this call is never retried. The
+    /// client's request timeout (30 seconds unless set) covers the whole
+    /// transfer: a large export can need a longer one.
     pub async fn download_export(&self, token: &str) -> Result<Vec<u8>, AxiamError> {
         let token = path_segment("privacy.download_export", "token", token)?;
         let query: Vec<(&'static str, String)> = Vec::new();

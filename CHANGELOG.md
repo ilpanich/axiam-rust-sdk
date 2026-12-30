@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- No error of a management call holds the request URL, which for `download_export` carries the
+  export token.
+- An AMQP URL that cannot be parsed is refused with a fixed text. The parser's message was repeated,
+  and it quotes parts of the URL.
+
 - `privacy().download_export` and `tenants().export_audit` return the export (`Vec<u8>`), exactly as
   received (CONTRACT §27.8, "Raw bodies"). They returned `()` and threw it away, which lost a
   personal export for good (the link works once) and allowed a tenant to be deleted without its

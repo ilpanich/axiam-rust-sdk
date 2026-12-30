@@ -1300,13 +1300,17 @@ BYTES_NOTES = {
     "privacy.download_export": (
         "Returns the export (JSON) exactly as received. **It is personal data.** "
         "The download link works once: store the bytes, and request a new export "
-        "if the answer was lost. For that reason this call is never retried."
+        "if the answer was lost. For that reason this call is never retried. The "
+        "client's request timeout (30 seconds unless set) covers the whole "
+        "transfer: a large export can need a longer one."
     ),
     "tenants.export_audit": (
         "Returns the tenant's audit trail (NDJSON) exactly as received. **It holds "
         "personal data**, and the whole trail is held in memory: for a very large "
         "one, send the request directly and stream the answer. Store it before "
-        "deleting the tenant, which this export allows."
+        "deleting the tenant, which this export allows. The client's request "
+        "timeout (30 seconds unless set) covers the whole transfer: a large trail "
+        "can need a longer one."
     ),
 }
 

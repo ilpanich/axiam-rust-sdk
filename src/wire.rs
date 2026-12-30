@@ -45,6 +45,14 @@ mod browser {
 
     impl std::error::Error for Error {}
 
+    impl Error {
+        /// As `reqwest::Error::without_url`: a `reqwest` error loses its URL
+        /// on the way in, and what `fetch` says holds none.
+        pub(crate) fn without_url(self) -> Self {
+            self
+        }
+    }
+
     impl From<JsValue> for Error {
         fn from(value: JsValue) -> Self {
             Self(match value.dyn_ref::<js_sys::Error>() {
@@ -58,7 +66,7 @@ mod browser {
 
     impl From<reqwest::Error> for Error {
         fn from(error: reqwest::Error) -> Self {
-            Self(error.to_string())
+            Self(error.without_url().to_string())
         }
     }
 

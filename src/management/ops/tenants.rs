@@ -169,7 +169,9 @@ impl<'c> Tenants<'c> {
     /// Returns the tenant's audit trail (NDJSON) exactly as received. **It holds
     /// personal data**, and the whole trail is held in memory: for a very large
     /// one, send the request directly and stream the answer. Store it before
-    /// deleting the tenant, which this export allows.
+    /// deleting the tenant, which this export allows. The client's request
+    /// timeout (30 seconds unless set) covers the whole transfer: a large trail
+    /// can need a longer one.
     pub async fn export_audit(&self, tenant_id: Uuid) -> Result<Vec<u8>, AxiamError> {
         let org_id = self.scope.org(self.client, "tenants.export_audit")?;
         let query: Vec<(&'static str, String)> = Vec::new();

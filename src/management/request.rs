@@ -318,6 +318,9 @@ impl AxiamClient {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);
+                // The URL can hold a secret, `download_export`'s token, and the
+                // HTTP library quotes it in its text and its debug form.
+                let e = e.without_url();
                 return Err(Attempt::bare(AxiamError::Network {
                     message: format!("{} request failed: {e}", call.operation),
                     source: Some(Box::new(e)),
@@ -352,6 +355,7 @@ impl AxiamClient {
             }
             Err(e) => {
                 finish(Some(status), Outcome::Failure);
+                let e = e.without_url();
                 Err(Attempt::bare(AxiamError::Network {
                     message: format!("failed to read management response body: {e}"),
                     source: Some(Box::new(e)),

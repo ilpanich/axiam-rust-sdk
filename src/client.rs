@@ -1967,16 +1967,16 @@ impl AxiamClient {
         }
     }
 
-    /// Returns an error if [`Self::close`] has been called (§18.1 rule 4).
-    ///
-    /// Use-after-close is an error, never undefined and never a silent
-    /// reconnect: a caller who kept a handle past shutdown has a bug, and
-    /// quietly reopening the transport would hide it.
     /// The lock that lets one manifest run at a time (§27.6.1).
     pub(crate) fn run_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.inner.runs)
     }
 
+    /// Returns an error if [`Self::close`] has been called (§18.1 rule 4).
+    ///
+    /// Use-after-close is an error, never undefined and never a silent
+    /// reconnect: a caller who kept a handle past shutdown has a bug, and
+    /// quietly reopening the transport would hide it.
     pub(crate) fn ensure_open(&self) -> Result<(), AxiamError> {
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(AxiamError::network(

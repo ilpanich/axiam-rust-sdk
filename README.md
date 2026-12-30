@@ -2613,7 +2613,9 @@ let trail: Vec<u8> = client.tenants().export_audit(tenant_id).await?;
 std::fs::write("audit.ndjson", &trail)?;
 ```
 
-`download_export` is never retried. For a trail too large for memory, send the request yourself and
+`download_export` is never retried. The request timeout (30 seconds by default) covers the whole
+transfer, so a large export can need a longer one: `request_timeout` on the builder (the browser
+build has a fixed 30 seconds). For a trail too large for memory, send the request yourself and
 stream the answer.
 
 ### Examples

@@ -265,7 +265,9 @@ pub async fn connect_amqps_with_diagnostics(
     tls.validate()?;
     let uri: AMQPUri = amqp_url
         .parse()
-        .map_err(|e| AxiamError::network(format!("invalid AMQP url: {e}")))?;
+        // The parser's message quotes what it could not read, and the URL holds
+        // the broker password.
+        .map_err(|_| AxiamError::network("invalid AMQP url: it could not be parsed"))?;
     let diagnostics = KexDiagnostics::default();
     let connector = Arc::new(RustlsConnector::from(tls.rustls_config(&diagnostics)?));
 
@@ -318,6 +320,26 @@ pub async fn connect_amqps_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parser's message quotes what it could not read, and a URL holds the
+    /// broker password.
+    #[tokio::test]
+    async fn an_unreadable_url_is_not_quoted() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        for url in [
+            format!("amqps://u:p@broker.test:5671?auth_mechanism={secret}"),
+            format!("amqps://u:p@broker.test:5671?heartbeat={secret}"),
+            format!("amqps://u:{secret}@broker.test:port"),
+        ] {
+            let error = connect_amqps(&url, &AmqpTlsConfig::default())
+                .await
+                .map(drop)
+                .expect_err("not a URL lapin reads");
+            let said = format!("{error} {error:?}");
+            assert!(said.contains("invalid AMQP url"), "another refusal");
+            assert!(!said.contains(&secret), "the URL is quoted");
+        }
+    }
 
     #[test]
     fn amqps_is_accepted_case_insensitively() {
