@@ -10833,12 +10833,13 @@ for a strong method: it is refused with `invalid_client`, not ignored.
    the pushed parameters and the exchange parameters separately has created two
    places for them to disagree.
 
-7. **A `require_par` client that sends no `request_uri` is refused in place (contract 1.60,
-   informative).** The authorization endpoint answers such a request `invalid_request`
-   directly (`400`, never a redirect), before any sign-in page and whether or not the browser
-   is signed in. An SDK that builds the authorization URL for such a client MUST push the
-   request first and send only `client_id` and `request_uri` (rule 2); one that already does
-   needs no change.
+7. **A `require_par` client that sends no `request_uri` is refused (contract 1.60; amended 1.76;
+   informative).** The authorization endpoint refuses such a request with `invalid_request` before any
+   sign-in page and whether or not the browser is signed in. From AXIAM 1.9.0 the refusal goes to the
+   request's `redirect_uri`, with `state` and `iss`, when that is one the client registered; otherwise,
+   and always from an earlier server, it is answered in place (`400`). An SDK that builds the
+   authorization URL for such a client MUST push the request first and send only `client_id` and
+   `request_uri` (rule 2); one that already does needs no change.
 
 8. **`axiam_idp_hint` rides the pushed body and never the redirect (contract 1.65; normative; all
    eleven SDKs that ship `oidc_par`; #817, D-N23).** The optional `idp_hint` of
@@ -11295,6 +11296,14 @@ synchronous and asynchronous twins ships them for all 162 operations (202 since 
    Slugs are **not** accepted — unlike `login`, which takes a tenant slug because it must
    work before the caller knows any UUID. An SDK MUST reject a non-UUID identifier
    client-side (§2 `NetworkError`, "SDK programming error"), with no wire call.
+
+   **Three are text (corrected in contract 1.76, normative).** `openapi.json` declares them `string`
+   without `format: uuid`, and an SDK takes them as text: the `{client_id}` of
+   `privacy.withdraw_scope_consent` (a client may be named by a URL), the `{method_id}` of
+   `users.delete_mfa_method` (`totp`, or a credential's UUID) and the `{token}` of
+   `privacy.download_export`. An SDK that released a UUID parameter for one of them adds a variant that
+   takes text, and may keep the old one, marked as deprecated. **Required test:** `totp` and a URL as
+   client id reach the wire, the URL as one encoded path segment.
 
 3. **Implicit path context.** `{org_id}` and `{tenant_id}` appear in 34 of the 162 routes (56 of 202 since contract 1.62),
    and in almost every call they are the client's own. An SDK MUST default them from the
@@ -11810,9 +11819,16 @@ was an `Update`.)*
   there is bounded by the client's request deadline (a finite default where the client has none), so that a
   server that never answers does not hold the caller for ever. Afterwards the cancellation reaches the
   caller in the language's usual way; a cancelled `apply` need not return a report.
-  - When the cancellation comes before the answer to the **unassign** is known, the server may have carried
-    it out. The SDK then attempts the restore too. A refusal of that restore (`409 already_exists`) means
-    that the binding was never removed, and is not reported as a failure.
+  - **The cancellation does not abort an unassign that has been sent.** The SDK waits for its answer,
+    where the cancellation does not reach and for at most the request deadline, and then goes on as for any
+    other answer. An aborted request is not a request undone: the server goes on with it, and a restore sent
+    meanwhile overtakes it. That restore is answered `409 already_exists`, the removal follows, and the
+    subject is left without the role.
+  - Only when that answer stays unknown (the deadline passed, the connection broke, `408`, `5xx`) does the
+    SDK attempt the restore without knowing. A `409 already_exists` to **this** restore says that the binding
+    was there at that moment, not that it stays: it counts as "without knowing" below. **Required test:** the
+    mock holds the unassign, the caller is cancelled, no other request is sent until the unassign is answered
+    `204`, and then the assign or the restore follows.
   - Nothing is restored after a `404` on the unassign (above), nor for a `Remove`.
   - The rule cannot outlive the process or the language's runtime; the README sentence above still
     stands.

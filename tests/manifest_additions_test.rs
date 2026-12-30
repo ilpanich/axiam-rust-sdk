@@ -1053,6 +1053,60 @@ async fn a_rebind_ended_by_close_is_logged_once() {
     }
 }
 
+/// An unassign whose outcome stays unknown, and a restore answered `409`: the
+/// binding was there at that moment, which does not say that it stays.
+#[tokio::test]
+async fn a_conflict_to_a_restore_of_an_unknown_removal_is_logged() {
+    log_capture::start();
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    {
+        let mut state = tenant.state();
+        state.answer_late = Some("DELETE");
+        state.refuse_every_unassign = Some(502);
+    }
+    let at = mark(&server).await;
+    drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        2,
+        "the restore was tried"
+    );
+    let events = log_capture::events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].starts_with("ERROR axiam_sdk::manifest "));
+}
+
+/// The cancellation does not abort a sent unassign: nothing else is sent until
+/// it is answered, and then the assign follows.
+#[tokio::test]
+async fn nothing_is_sent_while_the_unassign_of_a_dropped_rebind_is_unanswered() {
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    // The fake holds the answer for 500 ms.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        1,
+        "only the unassign"
+    );
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let methods: Vec<String> = writes_since(&server, at)
+        .await
+        .iter()
+        .map(|r| r.method.to_string())
+        .collect();
+    assert_eq!(methods, ["DELETE", "POST"]);
+}
+
 /// A pair that ends with the binding in place says nothing.
 #[tokio::test]
 async fn a_dropped_rebind_that_ends_with_the_binding_logs_nothing() {

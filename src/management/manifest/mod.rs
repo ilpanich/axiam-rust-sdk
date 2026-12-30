@@ -1630,8 +1630,9 @@ impl<'c> Manifest<'c> {
             Err(error) => {
                 // A caller that stopped waiting cannot look and run `apply`
                 // again. Where the server may have carried the unassign out,
-                // the previous binding is assigned again (§27.6.1); if it had
-                // not, the server refuses this assign. After a refusal there is
+                // the previous binding is assigned again (§27.6.1). The removal
+                // may still follow, so a `409` to this assign does not show that
+                // the binding stays. After a refusal there is
                 // nothing to restore, and a restore could grant again what
                 // somebody else has just taken away.
                 if caller.is_closed() && self.outcome_unknown(&error) {
@@ -1645,7 +1646,7 @@ impl<'c> Manifest<'c> {
                             previous.tenant_scope,
                         )
                         .await;
-                    if !holds_binding(&restore) {
+                    if restore.is_err() {
                         report_lost_binding(subject_kind, role_id, subject_id, resource_id);
                     }
                 }

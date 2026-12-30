@@ -138,6 +138,39 @@ fn a_template_kind_gives_the_text_the_operations_take() {
     }
 }
 
+/// §27.4 rule 2, "three are text".
+#[tokio::test]
+async fn the_three_text_parameters_reach_the_wire() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    let user = Uuid::new_v4();
+    let token = Uuid::new_v4().simple().to_string() + "+/=";
+
+    let _ = client.users().delete_mfa_method(user, "totp", None).await;
+    let _ = client
+        .privacy()
+        .withdraw_scope_consent("https://app.example/client.json")
+        .await;
+    let _ = client.privacy().download_export(&token).await;
+
+    let paths: Vec<String> = writes_and_reads_since_login(&server)
+        .await
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert_eq!(paths[0], format!("/api/v1/users/{user}/mfa-methods/totp"));
+    assert!(
+        paths[1].ends_with("/https%3A%2F%2Fapp.example%2Fclient.json"),
+        "{}",
+        paths[1]
+    );
+    assert!(
+        paths[2].contains(&token.replace("+/=", "%2B%2F%3D")),
+        "the token is not one encoded segment"
+    );
+}
+
 // -- (b) privacy.get_oidc_consent_client --------------------------------------
 
 #[tokio::test]
