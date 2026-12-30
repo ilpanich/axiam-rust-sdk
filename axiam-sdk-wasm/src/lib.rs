@@ -122,6 +122,7 @@ impl From<axiam_sdk::rest::auth::LoginResult> for JsLoginResult {
 }
 
 /// Whose session the browser holds, in the shape JavaScript expects.
+#[cfg(target_arch = "wasm32")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsSessionUser {
@@ -188,7 +189,11 @@ impl AxiamWasmClient {
     /// unconfigured and its §10 route-guard path fails closed — which is
     /// correct, and irrelevant in a browser, where there is no route to guard.
     #[wasm_bindgen(constructor)]
-    pub fn new(base_url: &str, org_slug: &str, tenant_slug: &str) -> Result<AxiamWasmClient, JsValue> {
+    pub fn new(
+        base_url: &str,
+        org_slug: &str,
+        tenant_slug: &str,
+    ) -> Result<AxiamWasmClient, JsValue> {
         install_panic_hook();
         let inner = AxiamClient::builder()
             .base_url(base_url)
@@ -208,7 +213,11 @@ impl AxiamWasmClient {
     /// reload only a client built here can renew one; `restoreSession` returns
     /// them as `orgId` and `tenantId`, for the page to keep.
     #[wasm_bindgen(js_name = withIds)]
-    pub fn with_ids(base_url: &str, org_id: &str, tenant_id: &str) -> Result<AxiamWasmClient, JsValue> {
+    pub fn with_ids(
+        base_url: &str,
+        org_id: &str,
+        tenant_id: &str,
+    ) -> Result<AxiamWasmClient, JsValue> {
         install_panic_hook();
         let inner = AxiamClient::builder()
             .base_url(base_url)
@@ -220,38 +229,17 @@ impl AxiamWasmClient {
         Ok(Self { inner })
     }
 
-    /// Take up the session the browser holds, after a page reload.
-    ///
-    /// Resolves to `{ userId, username, email, tenantId, orgId }`, or to
-    /// `undefined` when nobody is signed in: then show the sign-in form. A
-    /// session whose access token has expired is renewed first where that is
-    /// possible, on the API's own origin and with a client built by
-    /// `withIds`; otherwise it is `undefined` too.
-    ///
-    /// Call it too when the page gets the focus back, and after a call that
-    /// rejected with an authentication error: another tab may have signed in as
-    /// somebody else, or have renewed the session at the same moment.
-    #[wasm_bindgen(js_name = restoreSession)]
-    pub async fn restore_session(&self) -> Result<JsValue, JsValue> {
-        let Some(user) = self.inner.restore_session().await.map_err(to_js)? else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        to_js_value(&JsSessionUser {
-            user_id: user.user_id.to_string(),
-            username: user.username,
-            email: user.email,
-            tenant_id: user.tenant_id.map(|id| id.to_string()),
-            org_id: user.org_id.map(|id| id.to_string()),
-        })
-    }
-
     /// `POST /api/v1/auth/login` — password login.
     ///
     /// Prefer [`Self::loginOpaque`] where the tenant offers it: this method puts
     /// the password in the request body, where every TLS-terminating hop
     /// between the browser and AXIAM can read it.
     #[wasm_bindgen(js_name = login)]
-    pub async fn login(&self, username_or_email: String, password: String) -> Result<JsValue, JsValue> {
+    pub async fn login(
+        &self,
+        username_or_email: String,
+        password: String,
+    ) -> Result<JsValue, JsValue> {
         let result = self
             .inner
             .login(&username_or_email, &password)
@@ -368,8 +356,11 @@ impl AxiamWasmClient {
     /// N.
     #[wasm_bindgen(js_name = batchCheck)]
     pub async fn batch_check(&self, checks: JsValue) -> Result<JsValue, JsValue> {
-        let parsed: Vec<Vec<String>> = serde_wasm_bindgen::from_value(checks)
-            .map_err(|e| js_sys::Error::new(&format!("batchCheck expects an array of [action, resource, scope?] tuples: {e}")))?;
+        let parsed: Vec<Vec<String>> = serde_wasm_bindgen::from_value(checks).map_err(|e| {
+            js_sys::Error::new(&format!(
+                "batchCheck expects an array of [action, resource, scope?] tuples: {e}"
+            ))
+        })?;
 
         let mut requests = Vec::with_capacity(parsed.len());
         for (index, tuple) in parsed.iter().enumerate() {
@@ -436,6 +427,37 @@ impl AxiamWasmClient {
     #[wasm_bindgen(js_name = close)]
     pub async fn close(&self) {
         self.inner.close().await;
+    }
+}
+
+/// Apart, because the SDK has `restore_session` on `wasm32` only, and this crate
+/// is compiled natively by `cargo test`.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl AxiamWasmClient {
+    /// Take up the session the browser holds, after a page reload.
+    ///
+    /// Resolves to `{ userId, username, email, tenantId, orgId }`, or to
+    /// `undefined` when nobody is signed in: then show the sign-in form. A
+    /// session whose access token has expired is renewed first where that is
+    /// possible, on the API's own origin and with a client built by
+    /// `withIds`; otherwise it is `undefined` too.
+    ///
+    /// Call it too when the page gets the focus back, and after a call that
+    /// rejected with an authentication error: another tab may have signed in as
+    /// somebody else, or have renewed the session at the same moment.
+    #[wasm_bindgen(js_name = restoreSession)]
+    pub async fn restore_session(&self) -> Result<JsValue, JsValue> {
+        let Some(user) = self.inner.restore_session().await.map_err(to_js)? else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        to_js_value(&JsSessionUser {
+            user_id: user.user_id.to_string(),
+            username: user.username,
+            email: user.email,
+            tenant_id: user.tenant_id.map(|id| id.to_string()),
+            org_id: user.org_id.map(|id| id.to_string()),
+        })
     }
 }
 
@@ -535,4 +557,3 @@ pub fn conformance_round_trip() -> Result<bool, JsValue> {
     }
     Ok(true)
 }
-
