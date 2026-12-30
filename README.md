@@ -2269,6 +2269,11 @@ forwarding (§3), the cookie jar (§4), the `X-Tenant-ID` header (§5), the TLS 
 single-flight refresh (§9), the retry policy (§16) and telemetry (§19). None of it is
 reimplemented, and none of it can be forgotten per-operation.
 
+Every operation needs a session except three, which also work on a client that never signed in or
+has signed out: `platform().health()`, `platform().ready()` and `privacy().cancel_delete(token)`.
+**`cancel_delete` needs no session**: whoever cancels a deletion may be unable to sign in. Without a
+session nothing of one is sent, and a `401` starts no refresh.
+
 ### New in AXIAM 1.9.0 (contract 1.76)
 
 ```rust,ignore

@@ -99,6 +99,8 @@ impl<'c> Privacy<'c> {
     }
 
     /// `GET /api/v1/auth/account/delete/cancel`
+    /// Needs no session: without one it is sent without a session credential
+    /// (§27.4 rule 1).
     pub async fn cancel_delete(&self, token: &str) -> Result<(), AxiamError> {
         let query: Vec<(&'static str, String)> = vec![("token", token.to_string())];
         let call = Call {
@@ -109,7 +111,7 @@ impl<'c> Privacy<'c> {
             query: &query,
         };
         self.client
-            .management_send_no_content(call, None::<&()>)
+            .management_send_public_no_content(call, None::<&()>)
             .await
     }
 

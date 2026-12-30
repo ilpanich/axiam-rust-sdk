@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::AxiamError;
 use crate::client::AxiamClient;
+use crate::cookies::CookieJar;
 use crate::management::error::local_refusal;
 use crate::rest::auth::{CsrfHeaderExt, TenantHeadersExt};
 use crate::retry::{Attempt, RetryRunner, ThreadRngJitter, TokioSleeper, parse_retry_after};
@@ -142,6 +143,17 @@ fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bo
         })
 }
 
+/// Deserialize a response body.
+fn parse<R: DeserializeOwned>(raw: &[u8]) -> Result<R, AxiamError> {
+    // An empty body where one was expected is a server contract violation,
+    // not a `None` — surfacing it as a parse failure names the actual
+    // problem instead of handing back a defaulted struct.
+    serde_json::from_slice(raw).map_err(|e| AxiamError::Network {
+        message: format!("failed to parse management response body: {e}"),
+        source: Some(Box::new(e)),
+    })
+}
+
 impl AxiamClient {
     /// Send a management request and deserialize its body.
     pub(crate) async fn management_send<B, R>(
@@ -153,14 +165,8 @@ impl AxiamClient {
         B: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let raw = self.management_raw(call, body, true).await?;
-        // An empty body where one was expected is a server contract violation,
-        // not a `None` — surfacing it as a parse failure names the actual
-        // problem instead of handing back a defaulted struct.
-        serde_json::from_slice(&raw).map_err(|e| AxiamError::Network {
-            message: format!("failed to parse management response body: {e}"),
-            source: Some(Box::new(e)),
-        })
+        let raw = self.management_raw(call, body, true, false).await?;
+        parse(&raw)
     }
 
     /// Send a management request that answers `204 No Content`.
@@ -176,7 +182,39 @@ impl AxiamClient {
     where
         B: Serialize + ?Sized,
     {
-        self.management_raw(call, body, true).await.map(|_| ())
+        self.management_raw(call, body, true, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::management_send`] for an operation that needs no session
+    /// (§27.4 rule 1, the registry's `authenticated: false`).
+    pub(crate) async fn management_send_public<B, R>(
+        &self,
+        call: Call<'_>,
+        body: Option<&B>,
+    ) -> Result<R, AxiamError>
+    where
+        B: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let raw = self.management_raw(call, body, true, true).await?;
+        parse(&raw)
+    }
+
+    /// [`Self::management_send_no_content`] for an operation that needs no
+    /// session.
+    pub(crate) async fn management_send_public_no_content<B>(
+        &self,
+        call: Call<'_>,
+        body: Option<&B>,
+    ) -> Result<(), AxiamError>
+    where
+        B: Serialize + ?Sized,
+    {
+        self.management_raw(call, body, true, true)
+            .await
+            .map(|_| ())
     }
 
     /// Send a management request whose body is data for the caller, and hand
@@ -193,7 +231,7 @@ impl AxiamClient {
     where
         B: Serialize + ?Sized,
     {
-        self.management_raw(call, body, false).await
+        self.management_raw(call, body, false, false).await
     }
 
     /// The shared body: precondition, retry envelope, and the one 401 refresh.
@@ -202,24 +240,36 @@ impl AxiamClient {
         call: Call<'_>,
         body: Option<&B>,
         retry: bool,
+        public: bool,
     ) -> Result<Vec<u8>, AxiamError>
     where
         B: Serialize + ?Sized,
     {
         // §18.1 rule 4: use-after-close is an error, never a silent reconnect.
         self.ensure_open()?;
-        self.ensure_not_logged_out()?;
-        // §9 rule 8: the request belongs to the session it is first sent
-        // under. Read before the token and the cookies are.
-        // Read before the token: a sign-in or logout from here on overtakes
-        // this call, its retries and its replay.
-        let epoch = self.session_epoch();
-        let Some(sent_with) = self.token_manager().cached_access_token() else {
-            return Err(AxiamError::auth(format!(
-                "{}: no active session — call login() before using the management API",
-                call.operation
-            )));
+        // An operation that needs no session goes without one when there is
+        // none; with one it goes as every other does.
+        let anonymous = public
+            && (self.ensure_not_logged_out().is_err()
+                || self.token_manager().cached_access_token().is_none());
+        let session = if anonymous {
+            None
+        } else {
+            self.ensure_not_logged_out()?;
+            // §9 rule 8: the request belongs to the session it is first sent
+            // under. Read before the token and the cookies are.
+            // Read before the token: a sign-in or logout from here on overtakes
+            // this call, its retries and its replay.
+            let epoch = self.session_epoch();
+            let Some(sent_with) = self.token_manager().cached_access_token() else {
+                return Err(AxiamError::auth(format!(
+                    "{}: no active session — call login() before using the management API",
+                    call.operation
+                )));
+            };
+            Some((epoch, sent_with))
         };
+        let epoch = session.as_ref().map(|(epoch, _)| *epoch);
 
         let url = self.management_url(&call.path, call.query)?;
         // CONTRACT.md §5.2 rule 4: a password or a single-use proof is sent
@@ -262,9 +312,13 @@ impl AxiamClient {
             Err(err @ AxiamError::Auth { .. }) if single_use || self.holds_bearer_credential() => {
                 Err(err)
             }
-            Err(AxiamError::Auth { .. }) => {
+            Err(err @ AxiamError::Auth { .. }) => {
+                // Without a session there is nothing to refresh.
+                let Some((epoch, sent_with)) = session else {
+                    return Err(err);
+                };
                 self.refresh_in(epoch, Some(sent_with)).await?;
-                self.management_attempt(call, url, body, epoch, 1)
+                self.management_attempt(call, url, body, Some(epoch), 1)
                     .await
                     .map_err(|a| a.err)
             }
@@ -281,7 +335,7 @@ impl AxiamClient {
         call: &Call<'_>,
         url: &url::Url,
         body: Option<&B>,
-        epoch: u64,
+        epoch: Option<u64>,
         attempt: u32,
     ) -> Result<Vec<u8>, Attempt>
     where
@@ -313,19 +367,29 @@ impl AxiamClient {
             .apply(self, url.clone())
             // §5 rule 2: on every outgoing request, without exception — and
             // §5.2 rule 1's `X-Axiam-Tenant` when this handle acts on a tenant.
-            .tenant_headers_of(self)
-            // §6.1 rule 6: a device token, when that is the credential held.
-            .session_credential_of(self)
-            // §3: the double-submit header rides every state-changing verb.
-            .maybe_csrf_header(self);
+            .tenant_headers_of(self);
+        if epoch.is_some() {
+            request = request
+                // §6.1 rule 6: a device token, when that is the credential held.
+                .session_credential_of(self)
+                // §3: the double-submit header rides every state-changing verb.
+                .maybe_csrf_header(self);
+        }
         if let Some(b) = body {
             request = request.json(b);
         }
 
         // The last step before the request leaves: its session, or nothing
         // (§9 rules 8 and 10).
-        let cookies = self.request_cookies(epoch).await.map_err(Attempt::bare)?;
-        let response = match AxiamClient::send_in(cookies, request).await {
+        let sent = match epoch {
+            Some(epoch) => {
+                let cookies = self.request_cookies(epoch).await.map_err(Attempt::bare)?;
+                AxiamClient::send_in(cookies, request).await
+            }
+            // No session cookie and no bearer; the answer's cookies are dropped.
+            None => self.send_bare(request, CookieJar::new()).await,
+        };
+        let response = match sent {
             Ok(r) => r,
             Err(e) => {
                 finish(None, Outcome::Failure);

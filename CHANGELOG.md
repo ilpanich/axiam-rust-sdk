@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `platform().health`, `platform().ready` and `privacy().cancel_delete` need no session (CONTRACT
+  §27.4 rule 1). They were refused with `AxiamError::Auth` before any request, so the owner of an
+  account marked for deletion, who cannot sign in, could not cancel it.
+
 - `privacy().cancel_delete` is never retried: it is a `GET` that spends its token, so a repeat
   reported a used token although the first request had worked.
 

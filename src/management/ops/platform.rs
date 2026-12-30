@@ -45,6 +45,8 @@ impl<'c> Platform<'c> {
     }
 
     /// `GET /health`
+    /// Needs no session: without one it is sent without a session credential
+    /// (§27.4 rule 1).
     pub async fn health(&self) -> Result<models::HealthResponse, AxiamError> {
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
@@ -55,11 +57,13 @@ impl<'c> Platform<'c> {
             query: &query,
         };
         self.client
-            .management_send::<_, models::HealthResponse>(call, None::<&()>)
+            .management_send_public::<_, models::HealthResponse>(call, None::<&()>)
             .await
     }
 
     /// `GET /ready`
+    /// Needs no session: without one it is sent without a session credential
+    /// (§27.4 rule 1).
     pub async fn ready(&self) -> Result<models::ReadyResponse, AxiamError> {
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
@@ -70,7 +74,7 @@ impl<'c> Platform<'c> {
             query: &query,
         };
         self.client
-            .management_send::<_, models::ReadyResponse>(call, None::<&()>)
+            .management_send_public::<_, models::ReadyResponse>(call, None::<&()>)
             .await
     }
 

@@ -1591,6 +1591,10 @@ def emit_operation(
             "surface is issued exactly once, including the ones that look "
             "idempotent.", "    "))
 
+    if not op["authenticated"]:
+        lines.extend(doc_lines(
+            "\nNeeds no session: without one it is sent without a session "
+            "credential (§27.4 rule 1).", "    "))
     if canonical in BYTES_NOTES:
         lines.append("    ///")
         lines.extend(doc_lines(BYTES_NOTES[canonical], "    "))
@@ -1622,6 +1626,15 @@ def emit_operation(
         )
         lines.append(f"        self.client.{hook[0]}({hook[1]});")
         lines.append(f"        Ok({public_ty}::from(wire))")
+    elif not op["authenticated"]:
+        if kind == "none":
+            lines.append(
+                f"        self.client.management_send_public_no_content(call, {body_expr}).await")
+        elif kind == "object" and wire_ty == public_ty:
+            lines.append(
+                f"        self.client.management_send_public::<_, {public_ty}>(call, {body_expr}).await")
+        else:
+            raise SystemExit(f"{canonical}: a public operation of this shape needs a send method")
     elif kind == "bytes":
         lines.append(f"        self.client.management_send_bytes(call, {body_expr}).await")
     elif kind == "none":
