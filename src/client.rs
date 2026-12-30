@@ -1638,6 +1638,8 @@ impl AxiamClient {
         if !jar.is_of(who.json::<MeWire>().await?.user.id) || !live() {
             return Ok(Response::session_over());
         }
+        // No header means no token (§3): the one just refused is not kept.
+        jar.forget_csrf();
         jar.store(&headers);
         let token = jar
             .csrf_token(again.url())

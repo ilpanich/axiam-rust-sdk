@@ -62,6 +62,7 @@ export async function startGateway({ upstream, pkgDir, port = 0 }) {
       ? { headers: {}, body: '', ...plan.respond }
       : await forward(upstream, req, Buffer.concat(chunks)).catch(() => ({ status: 502, headers: {}, body: '' }));
     if (plan?.replaceBody !== undefined) answer = { ...answer, body: plan.replaceBody };
+    if (plan?.dropHeader !== undefined) delete answer.headers[plan.dropHeader];
     if (plan) {
       plan.arrived();
       await plan.held;
@@ -79,7 +80,7 @@ export async function startGateway({ upstream, pkgDir, port = 0 }) {
     calls: (part) => log.filter((entry) => entry.call.includes(part)),
     /**
      * Act on the next request to `path`: `respond` answers in the server's place, `replaceBody`
-     * changes the body of its answer, `hold` keeps the answer back until `release()`. With
+     * changes the body of its answer, `dropHeader` takes a header off it, `hold` keeps the answer back until `release()`. With
      * `preflight`, the next preflight instead.
      */
     next(path, { hold = false, preflight = false, ...how } = {}) {

@@ -676,6 +676,22 @@ describe('two tabs', () => {
     assert.deepEqual(await session(), []);
   });
 
+  test('on another origin, an answer without the token header gives no token', async () => {
+    await hideCookies();
+    await connect('client', api.origin);
+    await signIn();
+    const tab = await openTab();
+    await inTab(tab, async () => {
+      await hideCookies();
+      await connect('client', api.origin);
+      await signIn();
+    });
+    api.next(ME, { dropHeader: 'x-csrf-token' });
+    // The call is then treated as after a `401`: it renews, and succeeds.
+    assert.deepEqual(await can(), { value: true });
+    assert.deepEqual(api.calls(CHECK).map((entry) => entry.status), [403, 200], 'the refused token is not sent again');
+  });
+
   test('on another origin, a request is not repeated for somebody else', async () => {
     await hideCookies();
     await connect('client', api.origin);

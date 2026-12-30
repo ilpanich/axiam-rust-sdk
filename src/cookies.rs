@@ -203,6 +203,11 @@ impl CookieJar {
         self.held().user.is_none_or(|held| held == user)
     }
 
+    /// Forget the CSRF token, and keep the user.
+    pub(crate) fn forget_csrf(&self) {
+        self.held().csrf = None;
+    }
+
     /// Keep the CSRF token of an answer that carries one.
     pub(crate) fn store(&self, headers: &reqwest::header::HeaderMap) {
         if let Some(token) = headers
