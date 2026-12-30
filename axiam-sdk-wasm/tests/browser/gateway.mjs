@@ -11,10 +11,11 @@ import { join, basename } from 'node:path';
 const TYPES = { '.js': 'text/javascript', '.wasm': 'application/wasm' };
 
 function forward(upstream, req, body) {
-  const target = new URL(req.url, upstream);
+  // The path alone comes from the request: whatever it says, it goes to the upstream.
+  const target = new URL(upstream);
   const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
   return new Promise((resolve, reject) => {
-    const out = send(target, { method: req.method, headers: { ...req.headers, host: target.host } }, async (res) => {
+    const out = send(target, { path: req.url, method: req.method, headers: { ...req.headers, host: target.host } }, async (res) => {
       const chunks = [];
       for await (const chunk of res) chunks.push(chunk);
       const headers = { ...res.headers };

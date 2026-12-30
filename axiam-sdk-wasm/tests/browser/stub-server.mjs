@@ -100,7 +100,7 @@ export async function startStub({ allowedOrigins, opaque }) {
   const refused = (status, error, message) => [status, { error, message }];
   const unauthorized = (message) => refused(401, 'authentication_failed', message);
 
-  const routes = {
+  const routes = new Map(Object.entries({
     'POST /api/v1/auth/login': (body) => {
       const named = body.org_slug === org.slug || body.org_id === org.id;
       const inTenant = body.tenant_slug === tenant.slug || body.tenant_id === tenant.id;
@@ -162,13 +162,14 @@ export async function startStub({ allowedOrigins, opaque }) {
     ],
     'POST /api/v1/authz/check': (body) => [200, { allowed: body.resource_id === resource }],
     'POST /api/v1/authz/check/batch': (body) => [200, { results: body.checks.map((c) => ({ allowed: c.resource_id === resource })) }],
-  };
+  }));
   const needsSession = (route) => /auth\/(logout|me)$|authz\//.test(route);
 
   function answer(req, body) {
     const path = req.url.split('?')[0];
     const route = `${req.method} ${path}`;
-    if (!routes[route]) return refused(404, 'not_found', 'not found');
+    const handler = routes.get(route);
+    if (typeof handler !== 'function') return refused(404, 'not_found', 'not found');
     const cookies = cookiesOf(req);
     const csrf = req.headers['x-csrf-token'];
     if (req.method !== 'GET' && !CSRF_EXEMPT.has(path) && (!csrf || csrf !== cookies.axiam_csrf)) {
@@ -176,7 +177,7 @@ export async function startStub({ allowedOrigins, opaque }) {
     }
     const held = access.get(cookies.axiam_access);
     if (needsSession(route) && !(held && held.expires > Date.now())) return unauthorized('invalid token');
-    return routes[route](body, { cookies, ...held });
+    return handler(body, { cookies, ...held });
   }
 
   function corsHeaders(origin) {

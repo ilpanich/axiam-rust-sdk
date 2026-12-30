@@ -883,7 +883,7 @@ test('no request takes the CSRF token, or the question who is signed in, to wher
   const foreign = createServer((req, res) => {
     received.push(req.method);
     res.writeHead(200, {
-      'Access-Control-Allow-Origin': req.headers.origin ?? '*',
+      'Access-Control-Allow-Origin': site.origin,
       'Access-Control-Allow-Headers': 'content-type, x-csrf-token, x-tenant-id',
       'Access-Control-Allow-Credentials': 'true',
       'Content-Type': 'application/json',
