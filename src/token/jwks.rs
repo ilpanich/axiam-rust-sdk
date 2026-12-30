@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use crate::AxiamError;
 #[cfg(any(feature = "rest", feature = "actix"))]
 use crate::client::OmitBrowserCredentials;
+#[cfg(any(feature = "rest", feature = "actix"))]
+use crate::error::jwt_fault;
 
 /// The AXIAM JWKS endpoint path — organization-wide, not tenant-scoped
 /// (RESEARCH.md D-11). This is the only correct path; do not substitute a
@@ -1145,7 +1147,10 @@ impl JwksVerifier {
         let header = decode_header(token).map_err(|e| {
             AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidAlg,
-                format!("malformed token: {e}"),
+                format!(
+                    "malformed token (only EdDSA is accepted): {}",
+                    jwt_fault(&e)
+                ),
             )
         })?;
 
@@ -1219,7 +1224,7 @@ impl JwksVerifier {
                 ),
                 _ => AxiamError::id_token_invalid(
                     IdTokenFailureReason::InvalidSignature,
-                    format!("claim decode failed: {e}"),
+                    format!("claim decode failed: {}", jwt_fault(&e)),
                 ),
             }
         })?;
@@ -1567,7 +1572,10 @@ impl JwksVerifier {
         rules: AccessTokenRules,
     ) -> Result<DecodingKey, AxiamError> {
         let header = decode_header(token).map_err(|e| AxiamError::Auth {
-            message: format!("invalid token header: {e}"),
+            message: format!(
+                "invalid token header (only EdDSA is accepted): {}",
+                jwt_fault(&e)
+            ),
             oauth: None,
             reason: None,
             set_reason: None,
@@ -1964,15 +1972,12 @@ async fn fetch_once(
         // Never stored or echoed: over 256 bytes or with a control character.
         .filter(|v| v.len() <= 256 && !v.bytes().any(|b| b.is_ascii_control()))
         .map(str::to_owned);
-    let document: serde_json::Value =
-        response
-            .json()
-            .await
-            .no_url()
-            .map_err(|e| AxiamError::Network {
-                message: format!("JWKS response parse failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+    let document: serde_json::Value = response
+        .json()
+        .await
+        .no_url()
+        // No source: a decoder's error chain quotes the answer.
+        .map_err(|e| AxiamError::network(format!("JWKS response parse failed: {e}")))?;
     // A JWKS document holds at least one JWK object with a string `kty`;
     // `{"keys":[]}`, `{"keys":[{}]}`, `[0]` and `[null]` are not one.
     let has_jwk = document
@@ -2063,7 +2068,7 @@ fn decode_claims(
             ErrorKind::InvalidAudience => {
                 "token audience does not match the expected audience".into()
             }
-            _ => format!("token claim validation failed: {e}"),
+            _ => format!("token claim validation failed: {}", jwt_fault(&e)),
         };
         AxiamError::Auth {
             message,

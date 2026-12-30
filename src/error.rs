@@ -886,6 +886,34 @@ impl AxiamError {
     }
 }
 
+/// What a `serde_json` error may say in an [`AxiamError`]: that the JSON was
+/// not what was expected, and where. Its own text quotes the value it stopped
+/// at, which can be a secret, or whatever the sender of a token put there.
+/// The name of a missing member is the SDK's own, and is kept.
+#[cfg(feature = "rest")]
+pub(crate) fn json_fault(e: &serde_json::Error) -> String {
+    let said = e.to_string();
+    if let Some(rest) = said.strip_prefix("missing field `")
+        && let Some((name, _)) = rest.split_once('`')
+    {
+        return format!("missing field `{name}`");
+    }
+    match e.line() {
+        // No position: the error came from a `Value`, not from text.
+        0 => "not the expected JSON".to_string(),
+        line => format!("not the expected JSON at line {line} column {}", e.column()),
+    }
+}
+
+/// [`json_fault`] for the errors of `jsonwebtoken`, which carry the same ones.
+#[cfg(feature = "rest")]
+pub(crate) fn jwt_fault(e: &jsonwebtoken::errors::Error) -> String {
+    match e.kind() {
+        jsonwebtoken::errors::ErrorKind::Json(json) => json_fault(json),
+        _ => e.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

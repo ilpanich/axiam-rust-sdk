@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- No error quotes the value a JSON decoder stopped at: in a management answer, a token's header or
+  claims, a logout token or a DPoP proof. It can be a secret, or whatever the sender wrote. The error
+  says what failed, with line and column where there are any.
+
 - `platform().health`, `platform().ready` and `privacy().cancel_delete` need no session (CONTRACT
   §27.4 rule 1). They were refused with `AxiamError::Auth` before any request, so the owner of an
   account marked for deletion, who cannot sign in, could not cancel it.

@@ -206,7 +206,7 @@ impl AxiamClient {
         let claims = LogoutTokenClaims::deserialize(payload).map_err(|e| {
             AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidSignature,
-                format!("claim decode failed: {e}"),
+                format!("claim decode failed: {}", crate::error::json_fault(&e)),
             )
         })?;
 

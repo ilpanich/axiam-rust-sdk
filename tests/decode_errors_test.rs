@@ -4,9 +4,17 @@
 #![cfg(feature = "rest")]
 
 mod management_support;
+mod oidc_support;
 
 use axiam_sdk::Sensitive;
+use axiam_sdk::management::PageRequest;
+use axiam_sdk::token::jwks::JwksVerifier;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use management_support::*;
+use oidc_support::{
+    LogoutTokenOptions, build_client, discovery_document, generate_signing_key, sign_logout_token,
+};
 use serde_json::json;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -137,4 +145,96 @@ fn every_request_takes_the_url_off_its_error() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn an_unreadable_management_answer_is_not_quoted() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    let value = format!("value-{}", Uuid::new_v4());
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [], "total": value, "offset": 0, "limit": 1,
+        })))
+        .mount(&server)
+        .await;
+
+    let error = client
+        .users()
+        .list(PageRequest::first(1))
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert!(!said(&error).contains(&value), "the answer is quoted");
+    assert!(said(&error).contains("line 1 column"), "no position");
+}
+
+/// A token's header and claims are whatever its sender wrote.
+#[tokio::test]
+async fn an_unreadable_token_is_not_quoted() {
+    let server = MockServer::start().await;
+    mount_jwks(&server).await;
+    let client = reqwest::Client::new();
+    let url = server.uri().parse().unwrap();
+    let verifier = JwksVerifier::new(client, &url).unwrap();
+
+    let value = format!("value-{}", Uuid::new_v4().simple());
+    let part = |v: serde_json::Value| URL_SAFE_NO_PAD.encode(v.to_string());
+    let mut tokens = vec![(
+        "the header",
+        format!("{}.{}.c2ln", part(json!({ "alg": value })), part(json!({}))),
+    )];
+    for claim in [
+        "sub",
+        "exp",
+        "iat",
+        "nbf",
+        "jti",
+        "tenant_id",
+        "org_id",
+        "aud",
+    ] {
+        let mut claims = json!({
+            "sub": "s", "tenant_id": TENANT_ID, "org_id": ORG_ID, "iss": "i",
+            "iat": 0, "exp": 9_999_999_999_u64, "jti": "j",
+        });
+        claims[claim] = json!({ "a": value });
+        tokens.push((claim, sign_claims(&claims)));
+        claims[claim] = json!(value);
+        tokens.push((claim, sign_claims(&claims)));
+    }
+
+    for (place, token) in tokens {
+        if let Err(error) = verifier.verify_signature_only_unchecked(&token).await {
+            assert!(!said(&error).contains(&value), "{place} is quoted");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_logout_token_is_not_quoted() {
+    let server = MockServer::start().await;
+    let key = generate_signing_key("logout-key");
+    Mock::given(method("GET"))
+        .and(path("/oauth2/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(oidc_support::jwks_body(&[&key])))
+        .mount(&server)
+        .await;
+    let configuration = serde_json::from_value(discovery_document(&server.uri())).unwrap();
+    let value = format!("value-{}", Uuid::new_v4().simple());
+    let token = sign_logout_token(
+        &key,
+        LogoutTokenOptions {
+            extra_claims: vec![("events".into(), json!(value))],
+            ..Default::default()
+        },
+    );
+
+    let error = build_client(&server.uri(), false)
+        .verify_logout_token(&token, &configuration)
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert!(!said(&error).contains(&value), "the token is quoted");
 }

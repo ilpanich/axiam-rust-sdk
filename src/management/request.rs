@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use crate::AxiamError;
 use crate::client::AxiamClient;
 use crate::cookies::CookieJar;
+use crate::error::json_fault;
 use crate::management::error::local_refusal;
 use crate::rest::auth::{CsrfHeaderExt, TenantHeadersExt};
 use crate::retry::{Attempt, RetryRunner, ThreadRngJitter, TokioSleeper, parse_retry_after};
@@ -148,9 +149,11 @@ fn parse<R: DeserializeOwned>(raw: &[u8]) -> Result<R, AxiamError> {
     // An empty body where one was expected is a server contract violation,
     // not a `None` — surfacing it as a parse failure names the actual
     // problem instead of handing back a defaulted struct.
-    serde_json::from_slice(raw).map_err(|e| AxiamError::Network {
-        message: format!("failed to parse management response body: {e}"),
-        source: Some(Box::new(e)),
+    serde_json::from_slice(raw).map_err(|e| {
+        AxiamError::network(format!(
+            "failed to parse management response body: {}",
+            json_fault(&e)
+        ))
     })
 }
 

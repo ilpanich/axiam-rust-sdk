@@ -378,10 +378,18 @@ pub fn verify_dpop_proof(
     let alg = expected_alg(jwk_value)?;
 
     // Check 3 (second half) — the signature verifies under that key.
-    let jwk: Jwk = serde_json::from_value(jwk_value.clone())
-        .map_err(|e| auth(format!("DPoP proof jwk is not a usable public key: {e}")))?;
-    let key = DecodingKey::from_jwk(&jwk)
-        .map_err(|e| auth(format!("DPoP proof jwk is not a usable public key: {e}")))?;
+    let jwk: Jwk = serde_json::from_value(jwk_value.clone()).map_err(|e| {
+        let fault = crate::error::json_fault(&e);
+        auth(format!(
+            "DPoP proof jwk is not a usable public key: {fault}"
+        ))
+    })?;
+    let key = DecodingKey::from_jwk(&jwk).map_err(|e| {
+        let fault = crate::error::jwt_fault(&e);
+        auth(format!(
+            "DPoP proof jwk is not a usable public key: {fault}"
+        ))
+    })?;
 
     let mut validation = Validation::new(alg);
     // A DPoP proof carries no `exp` and no `aud`; `iat` freshness is check 7
@@ -391,7 +399,12 @@ pub fn verify_dpop_proof(
     validation.validate_exp = false;
     validation.validate_aud = false;
     let claims = decode::<DpopClaims>(proof, &key, &validation)
-        .map_err(|e| auth(format!("DPoP proof signature or claims are invalid: {e}")))?
+        .map_err(|e| {
+            let fault = crate::error::jwt_fault(&e);
+            auth(format!(
+                "DPoP proof signature or claims are invalid: {fault}"
+            ))
+        })?
         .claims;
     // `exp` and `nbf` play no part in a proof, but a mistyped one is refused
     // rather than skipped.
