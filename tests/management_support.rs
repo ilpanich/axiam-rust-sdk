@@ -12,6 +12,7 @@ use axiam_sdk::client::AxiamClient;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
 use serde_json::json;
+use std::time::Duration;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -122,6 +123,27 @@ pub async fn logged_in_client(server: &MockServer) -> AxiamClient {
 /// (`organization_level`, `reachable_tenant_ids`; CONTRACT.md §5.2, §5.2.3).
 pub async fn logged_in_client_as(server: &MockServer, user: serde_json::Value) -> AxiamClient {
     login_into(server, user, anonymous_client(&server.uri())).await
+}
+
+/// [`logged_in_client`] with a short §6 request timeout, for the tests of a
+/// server that never answers.
+#[allow(dead_code)]
+pub async fn logged_in_client_with_timeout(server: &MockServer, timeout: Duration) -> AxiamClient {
+    let client = AxiamClient::builder()
+        .base_url(server.uri())
+        .expect("valid base_url")
+        .tenant_id(Uuid::parse_str(TENANT_ID).unwrap())
+        .org_id(Uuid::parse_str(ORG_ID).unwrap())
+        .retry_enabled(false)
+        .request_timeout(timeout)
+        .build()
+        .expect("client builds");
+    login_into(
+        server,
+        json!({ "id": Uuid::new_v4(), "username": "admin", "email": "admin@example.com" }),
+        client,
+    )
+    .await
 }
 
 /// [`logged_in_client`] with the §16 retry policy **on** — for the tests that

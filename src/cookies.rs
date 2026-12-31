@@ -15,23 +15,20 @@
 //!   in-process jar, and a `fetch` call would ignore it.
 //! * The browser attaches the cookies itself, from its own store, once the
 //!   request is made with `credentials: include`.
-//! * `axiam_access` and `axiam_refresh` are `HttpOnly`. Page script — including
-//!   wasm — cannot read them, by design. That is a *stronger* guarantee than
-//!   the native jar offers, not a gap: the native jar's docs already note that
-//!   `HttpOnly` means nothing to an in-process store.
+//! * `axiam_access` and `axiam_refresh` are `HttpOnly`. Page script, wasm
+//!   included, cannot read them, by design.
 //!
-//! So the browser build stores nothing and reads nothing. The one value the
-//! SDK genuinely needs back — the CSRF token, which is not secret and is
-//! deliberately readable (§3) — arrives on the `X-CSRF-Token` response header,
-//! which the server sends on every login and refresh for exactly this reason.
-//! `AxiamClient::capture_csrf` reads that header on **all** targets and falls
-//! back to the jar only where there is one.
+//! So the browser build knows a session by what the server says of it (the
+//! `user` of a sign-in, or `GET /api/v1/auth/me`) and holds a
+//! mark of its own where the native build holds the access token.
 //!
-//! The result is that no call site needs a `cfg`: they hold a [`CookieJar`] and
-//! ask it for what they need, and it answers `None` on a target where the
-//! answer cannot be known.
+//! The one value it needs back is the CSRF token, which is not secret (§3). The
+//! server sends it as the `X-CSRF-Token` response header of a sign-in, of a
+//! refresh and of `GET /api/v1/auth/me`; the jar keeps the last one, in memory. On the API's own origin the
+//! `axiam_csrf` cookie is readable and comes first: it survives a page reload,
+//! and another tab may have renewed the session. Across origins there is only
+//! the header.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use crate::sensitive::Sensitive;
@@ -39,8 +36,9 @@ use crate::sensitive::Sensitive;
 // The cookie names live in `token::manager` alongside the rest of the §3/§4
 // wire vocabulary; re-declaring them here would be a second place for them to
 // drift.
+use crate::token::manager::COOKIE_CSRF;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::token::manager::{COOKIE_ACCESS, COOKIE_CSRF, COOKIE_REFRESH};
+use crate::token::manager::{COOKIE_ACCESS, COOKIE_REFRESH};
 
 // ---------------------------------------------------------------------------
 // Native
@@ -152,42 +150,96 @@ impl CookieJar {
 // Browser
 // ---------------------------------------------------------------------------
 
-/// The cookie store of one session.
+/// The CSRF token that goes with the browser's cookies.
 ///
-/// On `wasm32` this holds nothing: the browser owns the cookie store, attaches
-/// cookies to outgoing requests itself, and refuses page script access to the
-/// `HttpOnly` ones. Every accessor therefore answers `None`, which callers
-/// already handle — a `None` access token means "not captured from a cookie",
-/// and the browser will still send it.
+/// The browser owns the cookie store and it has one, so a sign-in and the
+/// session before it share a jar here. A clone is the same jar.
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Default)]
-pub struct CookieJar;
+pub struct CookieJar {
+    held: Arc<std::sync::Mutex<Held>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct Held {
+    csrf: Option<String>,
+    /// Who signed in here, as far as this client knows.
+    user: Option<uuid::Uuid>,
+}
 
 #[cfg(target_arch = "wasm32")]
 impl CookieJar {
     pub(crate) fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Nothing to carry: the browser keeps the cookie.
     pub(crate) fn carry_binding(&self, _from: &CookieJar, _base_url: &url::Url) {}
 
-    /// Always `None`: `axiam_access` is `HttpOnly` and unreadable from page
-    /// script. The browser still attaches it to every same-origin request.
+    /// What stands for the access cookie; see [`session_mark`].
     pub(crate) fn access_token(&self, _base_url: &url::Url) -> Option<Sensitive<String>> {
-        None
+        Some(session_mark())
     }
 
-    /// Always `None`, for the same reason as [`Self::access_token`].
+    /// What stands for the refresh cookie: whether the browser holds one, only
+    /// the server can say.
     pub(crate) fn refresh_token(&self, _refresh_url: &url::Url) -> Option<Sensitive<String>> {
-        None
+        Some(session_mark())
     }
 
-    /// Always `None`. The CSRF token is recovered from the `X-CSRF-Token`
-    /// response header instead — see the module docs.
-    pub(crate) fn csrf_token(&self, _base_url: &url::Url) -> Option<String> {
-        None
+    /// Forget the CSRF token and the user.
+    pub(crate) fn clear(&self) {
+        *self.held() = Held::default();
     }
+
+    /// Note whose session the browser holds; `None` when that is not known.
+    pub(crate) fn set_user(&self, user: Option<uuid::Uuid>) {
+        self.held().user = user;
+    }
+
+    /// Whether a session of `user` can be the one this client signed in.
+    pub(crate) fn is_of(&self, user: uuid::Uuid) -> bool {
+        self.held().user.is_none_or(|held| held == user)
+    }
+
+    /// Forget the CSRF token, and keep the user.
+    pub(crate) fn forget_csrf(&self) {
+        self.held().csrf = None;
+    }
+
+    /// Keep the CSRF token of an answer that carries one.
+    pub(crate) fn store(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(token) = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok())
+        {
+            self.held().csrf = Some(token.to_owned());
+        }
+    }
+
+    /// The CSRF token to echo to `base_url`, if one is known.
+    pub(crate) fn csrf_token(&self, base_url: &url::Url) -> Option<String> {
+        crate::wire::page_cookie(base_url, COOKIE_CSRF).or_else(|| self.held().csrf.clone())
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// What stands for the access token where nobody can read it: a different value
+/// after every sign-in and every refresh, so that the §9 guard can tell a
+/// renewed session from a spent one. It is no credential and is never sent.
+#[cfg(target_arch = "wasm32")]
+fn session_mark() -> Sensitive<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    Sensitive::new(format!("browser session {number}"))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

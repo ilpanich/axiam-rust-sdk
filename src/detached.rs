@@ -11,7 +11,7 @@ pub(crate) async fn run_detached<T: Send + 'static>(
 ) -> Result<T, AxiamError> {
     tokio::spawn(task)
         .await
-        .unwrap_or_else(|e| Err(AxiamError::network(format!("refresh task failed: {e}"))))
+        .unwrap_or_else(|e| Err(AxiamError::network(format!("background task failed: {e}"))))
 }
 
 /// The browser form: the page's event loop runs the task, whose future is not
@@ -26,5 +26,5 @@ pub(crate) async fn run_detached<T: 'static>(
     });
     receive
         .await
-        .unwrap_or_else(|_| Err(AxiamError::network("refresh task failed")))
+        .unwrap_or_else(|_| Err(AxiamError::network("background task failed")))
 }

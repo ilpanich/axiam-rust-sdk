@@ -66,9 +66,40 @@ jobs:
           fi
           echo "OK: ${GITHUB_REF_NAME} (${GITHUB_SHA}) is on origin/main."
 
+  # The sessions of the package, in a browser. A job of its own, so that nothing
+  # it installs runs beside the publishing credential.
+  browser-tests:
+    name: Test sessions in a browser
+    needs: verify-tag-on-main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # stable (2026-03-27)
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa  # v0.4.0
+        with:
+          version: 'v0.15.0'
+      - name: Build and test
+        env:
+          RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
+        working-directory: axiam-sdk-wasm
+        run: |
+          wasm-pack build --target web --out-dir pkg-web --release
+          wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev -- --locked
+          cd tests/browser
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+          npm test
+
   publish:
     name: Publish to npm
-    needs: verify-tag-on-main
+    needs: [verify-tag-on-main, browser-tests]
     runs-on: ubuntu-latest
     # Must match the environment named in npm's trusted-publisher configuration
     # for this package. Omitting it, or naming a different one, fails the

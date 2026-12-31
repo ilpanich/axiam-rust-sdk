@@ -409,6 +409,7 @@ impl From<&models::DirectoryConfig> for models::SetDirectoryConfig {
             group_nesting_depth: Some(c.group_nesting_depth),
             jit_provisioning: Some(c.jit_provisioning),
             kind: c.kind.clone(),
+            link_deletion_grace_days: c.link_deletion_grace_days,
             start_tls: c.start_tls,
             sync_interval_secs: Some(c.sync_interval_secs),
             trust_anchors_pem: Some(c.trust_anchors_pem.clone()),

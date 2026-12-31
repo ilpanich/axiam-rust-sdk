@@ -83,12 +83,15 @@ mod retry;
 // The per-client cookie store, and the one place a browser build differs.
 #[cfg(feature = "rest")]
 pub mod cookies;
+// The transport of a session's requests: `reqwest`, or `fetch` in a browser.
 #[cfg(feature = "rest")]
 mod memo;
 /// CONTRACT.md §23 Secure Remote Password — the protocol half, with no I/O.
 /// Clock types that work on wasm32 as well as native — see the module docs for
 /// why `std::time` cannot be used directly.
 pub mod time;
+#[cfg(feature = "rest")]
+mod wire;
 
 /// The largest tolerance, leeway or replay window this SDK accepts: 365 days.
 /// A larger one (the AMQP and reactor `freshness_skew`, the webhook

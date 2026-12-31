@@ -1,0 +1,19 @@
+# The server half of OPAQUE for the stub in ../browser: a test tool, never published.
+[package]
+name = "axiam-opaque-test-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+axiam-opaque = { path = "../../../vendor/axiam-opaque" }
+wasm-bindgen = "0.2"
+# Entropy, for each getrandom generation below `axiam-opaque`.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false

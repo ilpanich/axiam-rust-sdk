@@ -16,7 +16,7 @@ use crate::Sensitive;
 use crate::client::AxiamClient;
 use crate::management::models;
 use crate::management::page::{Page, PageRequest, collect_pages};
-use crate::management::request::{Call, Verb};
+use crate::management::request::{Call, Verb, path_segment};
 use crate::management::scope::Scope;
 
 /// The `users` namespace handle.
@@ -180,6 +180,7 @@ impl<'c> Users<'c> {
         method_id: &str,
         current_password: Option<&Sensitive<String>>,
     ) -> Result<(), AxiamError> {
+        let method_id = path_segment("users.delete_mfa_method", "method_id", method_id)?;
         let body = current_password.map(|p| {
             serde_json::json!({"current_password": crate::management::error::expose_for_wire(p)})
         });

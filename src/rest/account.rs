@@ -8,6 +8,7 @@
 //! which meant every application hand-rolled a POST against a path this SDK
 //! also knew.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -276,6 +277,7 @@ impl AxiamClient {
             200 => Ok(response
                 .json::<MfaConfirmWire>()
                 .await
+                .no_url()
                 .map_err(deser_err)?
                 .mfa_enabled),
             status => Err(map_error_response(status, response).await),
@@ -330,7 +332,7 @@ impl AxiamClient {
             })?;
         match response.status().as_u16() {
             200 => {
-                let wire: LoginSuccessWire = response.json().await.map_err(deser_err)?;
+                let wire: LoginSuccessWire = response.json().await.no_url().map_err(deser_err)?;
                 absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
                 Ok(LoginResult::success(wire.session_id, wire.expires_in))
             }
@@ -485,6 +487,7 @@ impl AxiamClient {
             .header("X-Tenant-ID", self.tenant_header_value())
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("password_reset_context request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -494,6 +497,7 @@ impl AxiamClient {
             200 => response
                 .json::<PasswordResetContext>()
                 .await
+                .no_url()
                 .map_err(deser_err),
             status => Err(map_error_response(status, response).await),
         }
@@ -524,7 +528,7 @@ impl AxiamClient {
         &self,
         path: &str,
         body: &B,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.send_current(self.account_request(path, body))
             .await
             .map_err(|e| AxiamError::Network {
@@ -551,10 +555,10 @@ impl AxiamClient {
             .json(body)
     }
 
-    async fn mfa_enrollment(response: reqwest::Response) -> Result<MfaEnrollment, AxiamError> {
+    async fn mfa_enrollment(response: crate::wire::Response) -> Result<MfaEnrollment, AxiamError> {
         match response.status().as_u16() {
             200 => {
-                let wire: MfaEnrollWire = response.json().await.map_err(deser_err)?;
+                let wire: MfaEnrollWire = response.json().await.no_url().map_err(deser_err)?;
                 Ok(MfaEnrollment {
                     secret_base32: Sensitive::new(wire.secret_base32),
                     totp_uri: Sensitive::new(wire.totp_uri),
@@ -564,7 +568,7 @@ impl AxiamClient {
         }
     }
 
-    async fn expect_success(response: reqwest::Response) -> Result<(), AxiamError> {
+    async fn expect_success(response: crate::wire::Response) -> Result<(), AxiamError> {
         match response.status().as_u16() {
             200 | 202 | 204 => Ok(()),
             status => Err(map_error_response(status, response).await),

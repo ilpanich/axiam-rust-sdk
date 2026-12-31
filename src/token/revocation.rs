@@ -33,6 +33,7 @@
 //!   client-credentials token, an RPT or a token exchange, and hashing `jti`
 //!   instead would match nothing while looking like it worked.
 
+use crate::wire::NoUrl as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -242,11 +243,12 @@ impl RevocationFeed {
             .get(self.inner.feed_url.clone())
             .send()
             .await
+            .no_url()
             .ok()?;
         if !response.status().is_success() {
             return None;
         }
-        let document: FeedDocument = response.json().await.ok()?;
+        let document: FeedDocument = response.json().await.no_url().ok()?;
         if document.alg != SUPPORTED_ALG {
             return None;
         }

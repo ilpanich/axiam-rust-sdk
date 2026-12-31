@@ -11,9 +11,11 @@
 
 #![cfg(feature = "rest")]
 
+mod log_capture;
 mod management_support;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axiam_sdk::management::manifest::{
     Change, GroupSpec, ManagementManifest, ManagementPlan, Outcome, ResourceSpec, RoleBinding,
@@ -24,7 +26,7 @@ use uuid::Uuid;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use management_support::{TENANT_ID, logged_in_client};
+use management_support::{TENANT_ID, logged_in_client, logged_in_client_with_timeout};
 
 const NOW: &str = "2026-09-24T00:00:00Z";
 
@@ -61,6 +63,18 @@ struct State {
     not_found_body: Option<String>,
     /// Key assignments on (subject, role) alone, as a server older than AXIAM 1.8.0 did.
     pre_175: bool,
+    /// Refuse the next assign with a 400, whatever it names.
+    refuse_next_assign: bool,
+    /// Answer role writes of this method late. The write itself is applied at once.
+    answer_late: Option<&'static str>,
+    /// Carry out every unassign, and answer it as a proxy that lost the
+    /// server's answer would.
+    lose_unassign_answer: bool,
+    /// Never answer the assign that follows the one `refuse_next_assign` refused.
+    stall_restore: bool,
+    refused_one: bool,
+    /// Refuse every unassign with this status: nothing is removed.
+    refuse_every_unassign: Option<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -171,7 +185,13 @@ impl Respond for Tenant {
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let method = req.method.as_str();
         let mut s = self.state();
-        match (method, segments.as_slice()) {
+        let late = match s.answer_late {
+            Some(m) if m == method && segments.first() == Some(&"roles") => {
+                Duration::from_millis(500)
+            }
+            _ => Duration::ZERO,
+        };
+        let answer = match (method, segments.as_slice()) {
             ("GET", ["resources"]) => page(&s.resources),
             ("GET", ["resources", _, "scopes"]) => {
                 ResponseTemplate::new(200).set_body_json(json!([]))
@@ -235,6 +255,15 @@ impl Respond for Tenant {
                 let resource_id = body["resource_id"]
                     .as_str()
                     .map(|r| Uuid::parse_str(r).unwrap());
+                if s.stall_restore && s.refused_one {
+                    return ResponseTemplate::new(204).set_delay(Duration::from_secs(60));
+                }
+                if std::mem::take(&mut s.refuse_next_assign) {
+                    s.refused_one = true;
+                    return ResponseTemplate::new(400)
+                        .set_body_string("refused once")
+                        .set_delay(late);
+                }
                 if resource_id.is_some() && resource_id == s.refuse_assign_at {
                     return ResponseTemplate::new(400)
                         .set_body_string("resource refuses this assignment");
@@ -279,10 +308,16 @@ impl Respond for Tenant {
                     return ResponseTemplate::new(400).set_body_string("unassign refused");
                 }
                 let before = s.assignments.len();
-                s.assignments.retain(|a| {
-                    !(a.role == role && a.subject == subject && a.resource_id == resource)
-                });
-                if s.assignments.len() == before || s.unassign_already_gone {
+                if s.refuse_every_unassign.is_none() {
+                    s.assignments.retain(|a| {
+                        !(a.role == role && a.subject == subject && a.resource_id == resource)
+                    });
+                }
+                if let Some(status) = s.refuse_every_unassign {
+                    ResponseTemplate::new(status).set_body_string("unassign refused")
+                } else if s.lose_unassign_answer {
+                    ResponseTemplate::new(502).set_body_string("bad gateway")
+                } else if s.assignments.len() == before || s.unassign_already_gone {
                     ResponseTemplate::new(404).set_body_string(
                         s.not_found_body
                             .clone()
@@ -338,7 +373,8 @@ impl Respond for Tenant {
             }
             _ => ResponseTemplate::new(599)
                 .set_body_string(format!("fake: unhandled {method} {}", req.url.path())),
-        }
+        };
+        answer.set_delay(late)
     }
 }
 
@@ -710,6 +746,495 @@ async fn a_changed_inherit_updates_that_scope_only_and_restores_on_failure() {
             assert!(restore.is_err());
         }
         other => panic!("expected BindingUpdateFailed, got {other:?}"),
+    }
+}
+
+/// Contract 1.76: when the assign and the restore both fail, with different
+/// errors, the report carries each in its own place.
+#[tokio::test]
+async fn a_failed_restore_never_takes_the_place_of_the_assigns_error() {
+    let m = a_move().await;
+    {
+        let mut state = m.tenant.state();
+        state.refuse_next_assign = true;
+        state.refuse_assign_at = Some(m.old_site);
+    }
+    let report = m.client.manifest().apply(&flipped()).await.unwrap();
+    let Outcome::BindingUpdateFailed { error, restore } = &report.steps.last().unwrap().1 else {
+        panic!("{:?}", report.steps);
+    };
+    let restore = restore.as_ref().expect_err("the restore failed");
+    assert!(error.contains("refused once"), "{error}");
+    assert!(!error.contains("resource refuses"), "{error}");
+    assert!(restore.contains("resource refuses"), "{restore}");
+    assert!(!restore.contains("refused once"), "{restore}");
+}
+
+/// A server that never answers the restore holds the caller no longer than the
+/// request deadline.
+#[tokio::test]
+async fn a_restore_that_is_never_answered_ends_at_the_request_deadline() {
+    let server = MockServer::start().await;
+    let client = logged_in_client_with_timeout(&server, Duration::from_millis(500)).await;
+    let tenant = Tenant::default();
+    Mock::given(any())
+        .respond_with(tenant.clone())
+        .with_priority(u8::MAX)
+        .mount(&server)
+        .await;
+    let site = tenant.seed_resource("site-1", json!({}));
+    let role = tenant.seed_role("Concierge", false);
+    let user = tenant.seed_user("ann");
+    tenant.seed_assignment(Assignment {
+        kind: "users",
+        role,
+        subject: user,
+        resource_id: Some(site),
+        inherit: false,
+        tenant_scope: None,
+    });
+    {
+        let mut state = tenant.state();
+        state.refuse_next_assign = true;
+        state.stall_restore = true;
+    }
+
+    let manifest = flipped();
+    let report = tokio::time::timeout(Duration::from_secs(20), client.manifest().apply(&manifest))
+        .await
+        .expect("released by the request deadline")
+        .unwrap();
+
+    assert!(
+        matches!(
+            &report.steps.last().unwrap().1,
+            Outcome::BindingUpdateFailed {
+                restore: Err(_),
+                ..
+            }
+        ),
+        "{:?}",
+        report.steps
+    );
+}
+
+// ---- §27.6.1: a caller that stops waiting during a rebind ------------------
+
+/// Applies `flipped()`, drops the apply once the server has received a write of
+/// `method`, and returns what the subject holds once the writes have settled.
+async fn dropped_during(method: &'static str, refuse: bool) -> Vec<bool> {
+    let m = a_move().await;
+    {
+        let mut s = m.tenant.state();
+        s.assignments[0].inherit = false;
+        s.refuse_next_assign = refuse;
+        s.answer_late = Some(method);
+    }
+    let at = mark(&m.server).await;
+    let client = m.client.clone();
+    let apply = tokio::spawn(async move { client.manifest().apply(&flipped()).await });
+    while writes_since(&m.server, at)
+        .await
+        .iter()
+        .all(|r| r.method.as_str() != method)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    m.tenant
+        .state()
+        .assignments
+        .iter()
+        .map(|a| a.inherit)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rebind_dropped_after_the_removal_still_assigns() {
+    assert_eq!(dropped_during("DELETE", false).await, vec![true]);
+}
+
+#[tokio::test]
+async fn a_rebind_dropped_before_a_refused_assign_still_restores() {
+    assert_eq!(dropped_during("POST", true).await, vec![false]);
+}
+
+/// Each subject kind, cancelled while the unassign and while the assign is
+/// held: the subject ends with one binding, on the same resource and
+/// `tenant_scope`, with the new `inherit`.
+#[tokio::test]
+async fn a_dropped_rebind_finishes_for_every_subject_kind() {
+    for kind in ["users", "groups", "service-accounts"] {
+        for held in ["DELETE", "POST"] {
+            let (client, tenant, server, site, scope) = a_binding_of(kind).await;
+            tenant.state().answer_late = Some(held);
+            drop_apply_once_sent(&client, &server, binding_manifest(kind), held).await;
+            let state = tenant.state();
+            assert_eq!(state.assignments.len(), 1, "{kind} {held}");
+            let held_now = &state.assignments[0];
+            assert!(held_now.inherit, "{kind} {held}");
+            assert_eq!(held_now.resource_id, Some(site), "{kind} {held}");
+            assert_eq!(held_now.tenant_scope, Some(vec![scope]), "{kind} {held}");
+        }
+    }
+}
+
+/// Cancelled while the unassign is held, and its answer never comes: the
+/// server may have carried it out, so the previous binding is assigned again.
+#[tokio::test]
+async fn a_dropped_rebind_restores_when_the_unassign_is_never_answered() {
+    for kind in ["users", "groups", "service-accounts"] {
+        let (client, tenant, server, site, scope) = a_binding_of(kind).await;
+        {
+            let mut state = tenant.state();
+            state.answer_late = Some("DELETE");
+            state.lose_unassign_answer = true;
+        }
+        drop_apply_once_sent(&client, &server, binding_manifest(kind), "DELETE").await;
+        let state = tenant.state();
+        assert_eq!(state.assignments.len(), 1, "{kind}: the role is held");
+        assert!(!state.assignments[0].inherit, "{kind}: as before");
+        assert_eq!(state.assignments[0].resource_id, Some(site));
+        assert_eq!(state.assignments[0].tenant_scope, Some(vec![scope]));
+    }
+}
+
+/// Without a cancellation the same lost answer is a failed step, with no
+/// restore (§27.6.1, "a removal whose answer never came").
+#[tokio::test]
+async fn a_lost_unassign_answer_without_a_cancellation_restores_nothing() {
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    tenant.state().lose_unassign_answer = true;
+    let at = mark(&server).await;
+    let report = client
+        .manifest()
+        .apply(&binding_manifest("users"))
+        .await
+        .unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(writes_since(&server, at).await.len(), 1);
+}
+
+type Binding = (
+    axiam_sdk::client::AxiamClient,
+    Tenant,
+    MockServer,
+    Uuid,
+    Uuid,
+);
+
+/// One subject of `kind` holding the role on one site, `inherit: false`.
+async fn a_binding_of(kind: &'static str) -> Binding {
+    let (server, tenant, client) = tenant_server().await;
+    let site = tenant.seed_resource("site-1", json!({}));
+    let role = tenant.seed_role("Concierge", false);
+    let scope = Uuid::new_v4();
+    let subject = match kind {
+        "users" => tenant.seed_user("ann"),
+        "service-accounts" => tenant.seed_service_account("gate"),
+        _ => {
+            let id = Uuid::new_v4();
+            tenant.state().groups.push(json!({
+                "id": id, "tenant_id": TENANT_ID, "name": "Staff", "description": "Staff",
+                "metadata": {}, "created_at": NOW, "updated_at": NOW,
+            }));
+            id
+        }
+    };
+    tenant.seed_assignment(Assignment {
+        kind,
+        role,
+        subject,
+        resource_id: Some(site),
+        inherit: false,
+        tenant_scope: Some(vec![scope]),
+    });
+    (client, tenant, server, site, scope)
+}
+
+/// The manifest that flips `inherit` on [`a_binding_of`]'s assignment.
+fn binding_manifest(kind: &str) -> ManagementManifest {
+    let manifest = ManagementManifest::new()
+        .with_resource(ResourceSpec::new("s1", "site-1", "site"))
+        .with_role(RoleSpec::new("concierge", "Concierge", "Concierge"));
+    let binding = [RoleBinding::at("concierge", "s1")];
+    match kind {
+        "users" => {
+            manifest.with_user(UserSpec::new("ann", "ann", "ann@example.com").with_roles(binding))
+        }
+        "groups" => {
+            manifest.with_group(GroupSpec::new("staff", "Staff", "Staff").with_roles(binding))
+        }
+        _ => manifest
+            .with_service_account(ServiceAccountSpec::new("gate", "gate").with_roles(binding)),
+    }
+}
+
+/// Apply `manifest`, drop the apply once the server has received a write of
+/// `method`, and wait for what is left to settle.
+async fn drop_apply_once_sent(
+    client: &axiam_sdk::client::AxiamClient,
+    server: &MockServer,
+    manifest: ManagementManifest,
+    method: &str,
+) {
+    let at = mark(server).await;
+    let client = client.clone();
+    let apply = tokio::spawn(async move { client.manifest().apply(&manifest).await });
+    while writes_since(server, at)
+        .await
+        .iter()
+        .all(|r| r.method.as_str() != method)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// A refusal says that nothing was removed, so there is nothing to restore,
+/// cancelled or not: a restore could grant again what somebody else has just
+/// taken away.
+#[tokio::test]
+async fn a_dropped_rebind_restores_nothing_after_a_refused_unassign() {
+    for status in [400, 403, 409, 429] {
+        log_capture::start();
+        let (client, tenant, server, _, _) = a_binding_of("users").await;
+        {
+            let mut state = tenant.state();
+            state.answer_late = Some("DELETE");
+            state.refuse_every_unassign = Some(status);
+        }
+        let at = mark(&server).await;
+        drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+        assert_eq!(writes_since(&server, at).await.len(), 1, "{status}");
+        assert_eq!(log_capture::events(), Vec::<String>::new(), "{status}");
+    }
+}
+
+/// `close()` after a dropped `apply` ends the pair too: what is left of it is
+/// refused locally, and since nobody receives the result, one error says so.
+#[tokio::test]
+async fn a_rebind_ended_by_close_is_logged_once() {
+    log_capture::start();
+    let (client, tenant, server, site, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let (role, user) = {
+        let state = tenant.state();
+        (state.assignments[0].role, state.assignments[0].subject)
+    };
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    client.close().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        1,
+        "nothing after close"
+    );
+    assert!(tenant.state().assignments.is_empty());
+    let events = log_capture::events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.starts_with("ERROR axiam_sdk::manifest "), "{event}");
+    for id in [role, user, site] {
+        assert!(event.contains(&id.to_string()), "{event}");
+    }
+}
+
+/// An unassign whose outcome stays unknown, and a restore answered `409`: the
+/// binding was there at that moment, which does not say that it stays.
+#[tokio::test]
+async fn a_conflict_to_a_restore_of_an_unknown_removal_is_logged() {
+    log_capture::start();
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    {
+        let mut state = tenant.state();
+        state.answer_late = Some("DELETE");
+        state.refuse_every_unassign = Some(502);
+    }
+    let at = mark(&server).await;
+    drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        2,
+        "the restore was tried"
+    );
+    let events = log_capture::events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].starts_with("ERROR axiam_sdk::manifest "));
+}
+
+/// The cancellation does not abort a sent unassign: nothing else is sent until
+/// it is answered, and then the assign follows.
+#[tokio::test]
+async fn nothing_is_sent_while_the_unassign_of_a_dropped_rebind_is_unanswered() {
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    // The fake holds the answer for 500 ms.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        1,
+        "only the unassign"
+    );
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let methods: Vec<String> = writes_since(&server, at)
+        .await
+        .iter()
+        .map(|r| r.method.to_string())
+        .collect();
+    assert_eq!(methods, ["DELETE", "POST"]);
+}
+
+/// Applying again at once, on a clone of the client, waits for the pair that is
+/// still running. Reading the gap would plan a `Create` without the binding's
+/// `tenant_scope`, and so widen the role.
+#[tokio::test]
+async fn applying_again_waits_for_the_pair_and_keeps_tenant_scope() {
+    log_capture::start();
+    let (client, tenant, server, site, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+
+    let again = client.clone();
+    let report = again
+        .manifest()
+        .apply(&binding_manifest("users"))
+        .await
+        .unwrap();
+    assert!(report.is_complete(), "{:?}", report.failure());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    {
+        let state = tenant.state();
+        assert_eq!(state.assignments.len(), 1);
+        assert_eq!(state.assignments[0].tenant_scope, Some(vec![scope]));
+        assert_eq!(state.assignments[0].resource_id, Some(site));
+        assert!(state.assignments[0].inherit);
+    }
+    assert_eq!(
+        writes_since(&server, at).await.len(),
+        2,
+        "the pair, no more"
+    );
+    assert_eq!(log_capture::events(), Vec::<String>::new());
+}
+
+/// A pair that `close()` ended holds nobody up.
+#[tokio::test]
+async fn a_pair_ended_by_close_does_not_block_the_next_plan() {
+    let (client, tenant, server, _, _) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    client.close().await;
+
+    let plan = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.manifest().plan(&binding_manifest("users")),
+    )
+    .await
+    .expect("the pair has ended");
+    assert!(plan.is_err(), "the client is closed");
+}
+
+/// Two runs on one client wait for each other: the second plans from what the
+/// first left, so it writes nothing.
+#[tokio::test]
+async fn two_applies_at_once_run_one_after_the_other() {
+    let (client, tenant, server, _, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let (first, second) = (binding_manifest("users"), binding_manifest("users"));
+    let (one, two) = (client.manifest(), client.manifest());
+    let both = async { tokio::join!(one.apply(&first), two.apply(&second)) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("neither waits for the other for ever");
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(writes_since(&server, at).await.len(), 2, "one pair");
+    assert_eq!(
+        tenant.state().assignments[0].tenant_scope,
+        Some(vec![scope])
+    );
+}
+
+/// The wait for a run that the caller no longer waits for can be given up, and
+/// a later `plan` sees what that run left.
+#[tokio::test]
+async fn the_wait_for_an_abandoned_apply_can_be_cancelled() {
+    let (client, tenant, server, _, scope) = a_binding_of("users").await;
+    tenant.state().answer_late = Some("DELETE");
+    let at = mark(&server).await;
+    let caller = client.clone();
+    let apply =
+        tokio::spawn(async move { caller.manifest().apply(&binding_manifest("users")).await });
+    while writes_since(&server, at).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let manifest = binding_manifest("users");
+    tokio::time::timeout(Duration::from_millis(50), client.manifest().plan(&manifest))
+        .await
+        .expect_err("the plan waits for the run under way");
+    let plan = client.manifest().plan(&manifest).await.unwrap();
+    assert!(plan.is_converged(), "{plan:?}");
+    apply.await.unwrap().unwrap();
+    assert_eq!(
+        tenant.state().assignments[0].tenant_scope,
+        Some(vec![scope])
+    );
+}
+
+/// A pair that ends with the binding in place says nothing.
+#[tokio::test]
+async fn a_dropped_rebind_that_ends_with_the_binding_logs_nothing() {
+    for lost in [false, true] {
+        log_capture::start();
+        let (client, tenant, server, _, _) = a_binding_of("users").await;
+        {
+            let mut state = tenant.state();
+            state.answer_late = Some("DELETE");
+            state.lose_unassign_answer = lost;
+        }
+        drop_apply_once_sent(&client, &server, binding_manifest("users"), "DELETE").await;
+        assert_eq!(tenant.state().assignments.len(), 1);
+        assert_eq!(log_capture::events(), Vec::<String>::new(), "lost: {lost}");
     }
 }
 

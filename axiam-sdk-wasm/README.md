@@ -2,20 +2,6 @@
 
 The AXIAM Rust SDK, compiled to WebAssembly and published to npm.
 
-> **Known issue: sign-in and session renewal do not work in a browser in this version.**
-> The SDK looks for the session cookie, and browsers hide it from page code. For browser
-> applications, use the TypeScript SDK
-> ([`axiam-sdk`](https://www.npmjs.com/package/axiam-sdk)) until this is fixed
-> ([#180](https://github.com/ilpanich/axiam-rust-sdk/issues/180)).
->
-> - `login`, `loginOpaque` and `verifyMfa` reject even when the server accepted the sign-in; the
->   browser then holds the session cookies. `login` and `loginOpaque` still return the
->   `mfaRequired` result.
-> - `refresh` rejects without sending a request.
-> - `logout` rejects without sending a request, so **the session is not ended**.
-> - `checkAccess`, `can` and `batchCheck` send no `X-CSRF-Token` header, which the AXIAM server
->   requires on a request authenticated by cookie.
-
 ```bash
 npm install axiam-sdk-wasm
 ```
@@ -91,8 +77,9 @@ for most web applications it does.
 
 The whole exported surface, which is the REST surface a browser can use:
 
-- `new AxiamWasmClient(baseUrl, orgSlug, tenantSlug)`, and `close()`
-- `login`, `loginOpaque`, `verifyMfa`, `refresh`, `logout`
+- `new AxiamWasmClient(baseUrl, orgSlug, tenantSlug)`,
+  `AxiamWasmClient.withIds(baseUrl, orgId, tenantId)`, and `close()`
+- `login`, `loginOpaque`, `verifyMfa`, `restoreSession`, `refresh`, `logout`
 - `checkAccess`, `can`, `batchCheck` (with the client-side decision memo)
 - `opaqueEnrollment`, `opaqueAvailable`
 - `sdkVersion()`, module-level
@@ -112,7 +99,7 @@ it describes.
 | mTLS (`with_client_cert`) | The browser picks the client certificate, not page script |
 | Custom CA roots (`with_custom_ca`) | The browser owns the trust store |
 | TLS 1.3 minimum (CONTRACT.md §6.3) | `fetch` exposes no protocol-version knob: the floor is **enforced by the platform** (the browser's own TLS policy), not by this module (§6.3 rule 4) |
-| Request timeouts, redirect policy | `fetch` exposes neither |
+| A configurable request timeout | `fetch` has none; a request of a session is given up after 30 seconds |
 
 The two capabilities a caller could plausibly *ask* for and silently not get —
 mTLS and custom CA — return a typed error rather than being ignored, so a
@@ -125,11 +112,80 @@ Tokens arrive as `HttpOnly` cookies and the browser stores them. That is
 **stronger** than the native SDK's in-process jar, where `HttpOnly` means
 nothing: page script, including this module, genuinely cannot read them.
 
-The consequence is a CORS requirement. Either serve your application
-same-origin with the AXIAM API, or configure the API to send
-`Access-Control-Allow-Credentials` for your origin. A cross-origin request
-without credentials carries no session and every call 401s — which looks like a
-broken login and is actually a CORS configuration.
+So the client learns who signed in from the server's answer. After a page reload
+the cookies are still there and the client is new; ask for the session:
+
+```js
+const user = await client.restoreSession();   // { userId, username, email, tenantId, orgId }
+if (!user) showSignInForm();
+```
+
+An access token lives 15 minutes, and a `401` renews it with one refresh however
+many calls met it. The refresh names the organization and the tenant by UUID. A
+client built from slugs learns them from a sign-in or from `restoreSession()`; to
+renew an expired session **after a reload** as well, keep the two ids and build the client from them:
+
+```js
+const client = AxiamWasmClient.withIds("https://axiam.example", orgId, tenantId);
+```
+
+When the session is over, every call rejects with an authentication error, also
+where the server answers `403` because the CSRF cookie went with the session.
+
+`logout()` always reaches the server, also when a sign-in was rejected here but
+accepted there. If it rejects, the server may still hold the session: do not tell
+the person that they are signed out, and let them try again.
+
+### Several tabs
+
+The browser has one set of session cookies for all tabs and all clients:
+
+- **Somebody else signs in, in another tab.** From then on the calls of this tab
+  are made, and answered, for that person (on another origin than the API's they are
+  refused). The page is not told. Call
+  `restoreSession()` when the tab gets the focus back, and compare `userId`:
+
+  ```js
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState !== "visible") return;
+    const user = await client.restoreSession();
+    if (user?.userId !== shown.userId) location.reload();
+  });
+  ```
+
+- **Two tabs renew the session at the same moment.** A refresh token works once,
+  so one of them is refused, and its `can`, `checkAccess` or `refresh` rejects
+  with an authentication error although the session is alive. Before you show the
+  sign-in form, call `restoreSession()`: it asks who is signed in once more.
+
+Clients of one page take turns with sign-in, refresh and logout, but use one client
+per page all the same: a sign-in on one is not seen by the other.
+
+### Another origin
+
+The page may be on the API's own origin, or on another origin **of the same site**
+(`app.example.com` with `iam.example.com`) that is on the server's CORS list. The
+server must then
+
+- answer with `Access-Control-Allow-Credentials: true` and that exact origin,
+- expose the `X-CSRF-Token` and `Retry-After` response headers, and
+- allow the request headers `Content-Type`, `X-CSRF-Token` and `X-Tenant-ID`.
+
+Where one of these is missing, the browser withholds the answer or does not send
+the request at all, and the package reports a failed request. On another *site*
+there is no session, because the cookies are `SameSite=Strict`.
+
+The page cannot read the API's CSRF cookie there, so the package takes the value
+from the answer to a sign-in, a refresh or `restoreSession()`. One limit remains:
+after a reload, a session whose access token has expired cannot be renewed, and
+`restoreSession()` gives `undefined` for it. The person signs in again. On the
+API's own origin, for example behind a reverse proxy, there is no such limit.
+
+That person only **looks** signed out. The session is still alive on the server,
+its refresh cookie is still in the browser, and this page cannot end it: it has no
+CSRF token to sign out with. On a shared computer this matters. Where you show the
+sign-in form on another origin, also offer a link to the sign-out on AXIAM's own
+origin (AXIAM's web interface, or the sign-out page you run there).
 
 ## OPAQUE in a browser: the honest limit
 
@@ -159,6 +215,11 @@ wasm-pack build --target nodejs --out-dir pkg-node   --release
 
 # Always run this against what you built:
 node scripts/wasm-smoke.mjs pkg-node
+
+# Sessions, in Chromium, against a stub server or a real one
+# (AXIAM_BROWSER_TEST_URL; see the head of the test file):
+wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev
+cd tests/browser && npm ci --ignore-scripts && npx playwright install chromium && npm test
 ```
 
 The `web` target is the one that exports a default `init()`, because nothing

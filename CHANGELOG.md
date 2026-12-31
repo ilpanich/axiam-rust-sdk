@@ -9,9 +9,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Re-vendored `openapi.json` and `management-registry.json`. The spec gains the browser-only
-  `POST /oauth2/authorize/logout`, AXIAM's own sign-out confirmation, which no SDK operation calls.
-  The SDK's API and `CONTRACT.md` (1.75) are unchanged.
+- **Contract 1.76** (AXIAM 1.9.0): re-vendored `CONTRACT.md`, `openapi.json`,
+  `management-registry.json` and `proto/`, and regenerated the management surface (216 operations in
+  30 namespaces). The spec also gains the browser-only `POST /oauth2/authorize/logout`, AXIAM's own
+  sign-out confirmation, which no SDK operation calls.
+- New optional model members: `ServiceAccountResponse::tokens_valid_after`,
+  `AccountLockReport::address_history` (empty when absent, and left out of `Debug`),
+  `DirectoryConfig::link_deletion_grace_days` (also on the two request types, and carried by
+  `SetDirectoryConfig::from(&config)` so that a replace keeps it), and `algorithm` on the three
+  passkey models, `WebauthnCredential` included.
+  **Upgrade note:** code that builds one of these types with a struct literal and no
+  `..Default::default()` needs the new field.
+- A `service_accounts().rotate_secret()` of the account this client is signed in as drops the kept
+  service-account token, which ended with the old secret; the next call needs a new sign-in.
+
+### Fixed
+
+- No error quotes the value a JSON decoder stopped at: in a management answer, a token's header or
+  claims, a logout token or a DPoP proof. It can be a secret, or whatever the sender wrote. The error
+  says what failed, with line and column where there are any.
+
+- `platform().health`, `platform().ready` and `privacy().cancel_delete` need no session (CONTRACT
+  §27.4 rule 1). They were refused with `AxiamError::Auth` before any request, so the owner of an
+  account marked for deletion, who cannot sign in, could not cancel it.
+
+- `privacy().cancel_delete` is never retried: it is a `GET` that spends its token, so a repeat
+  reported a used token although the first request had worked.
+
+- A `GET` redirected to another port of the server's host was followed, with `X-Tenant-ID`,
+  `X-CSRF-Token` and, as the `Referer`, the URL (which for `download_export` holds the token). A
+  redirect is now followed only within the origin of the base URL, or from `http` to `https` on the
+  default ports of the same host. Any other `3xx` is an `AxiamError::Network` that shows neither the
+  `Location` nor the body.
+  **Upgrade note:** a deployment that answers a read, discovery included, with a redirect to another
+  host or port must be configured with that address as its base URL.
+- A broker URL without a host (`amqps:///vhost`) is refused. It was read as `localhost`, with the
+  `guest` user.
+- A discarded AMQP message's exchange and routing key, which its publisher chose, are escaped in the
+  log.
+- An answer that cannot be read no longer leaves the decoder's error as the source of the
+  `AxiamError`: it quotes the value it stopped at, which can be a secret.
+- No error of a request holds the request URL: it carried the reset token of
+  `password_reset_context` in its query, and the export token of `download_export` in its path.
+- An AMQP URL that cannot be parsed is refused with a fixed text. The parser's message was repeated,
+  and it quotes parts of the URL.
+
+- `privacy().download_export` and `tenants().export_audit` return the export (`Vec<u8>`), exactly as
+  received (CONTRACT §27.8, "Raw bodies"). They returned `()` and threw it away, which lost a
+  personal export for good (the link works once) and allowed a tenant to be deleted without its
+  audit trail having been kept. `download_export` is never retried, and its `401` now starts the
+  one refresh and replay of any other call.
+  **Upgrade note:** code that binds the result to `()`, for example by returning it from a
+  `Result<(), _>` function, no longer compiles.
+
+- Text put into a management path (an email template `kind`, a data-export token, a consent
+  `client_id`, an MFA `method_id`) is percent-encoded. It was inserted as it
+  was, so a value holding `/`, `?` or `#` could reach another route. `""`, `"."` and `".."` are
+  refused before any request.
+- **AMQP consumer**: a signed body that names another tenant than the consumer's own is discarded
+  (CONTRACT §8 rule 4, contract 1.76). Every holder of a subkey can sign, so the signature alone did
+  not show that a body was meant for this tenant, and the handler ran.
+  **Upgrade note:** `ConsumerTarget::tenant_id` must be the consumer's tenant UUID. `consume` and
+  `consume_with_tls` now refuse any other text (a slug, a label) before dialling, and a UUID that is
+  not the tenant the queue's messages name discards every one of them as `malformed`. The reactor
+  (§22) is not affected.
+- **Actix guard**: the body of a `401` no longer says why a token was refused (an expired token, a
+  wrong audience, a missing claim, a JWKS that could not be fetched, with the transport's error
+  text). Every refused token now answers `{"error":"authentication_failed","message":"authentication
+  failed"}`; a request with no credential or a non-Bearer scheme keeps its message, and the status,
+  the `error` code and the `WWW-Authenticate` challenge are unchanged. **Upgrade note:** an
+  application that read the reason from the body reads it from `AxiamExtractorError::error` instead.
+  The reason is also logged (`tracing` target `axiam_sdk::middleware`: `debug` for a refused token,
+  `warn` when the keys cannot be fetched).
+- **Actix guard**: the `500` of a misconfigured guard no longer puts the detail in the body; it is
+  logged at `error`.
+- `AccountLockReport`'s `Debug` leaves out `old_email`, `new_email` and `current_email` too.
+- **Browser build**: after a CSRF refusal, an answer of `GET /api/v1/auth/me` without
+  `X-CSRF-Token` is no token; the refused one is not sent again.
+- A manifest rebind (CONTRACT §27.6.1) whose `apply` future is dropped between the unassign and the
+  assign (a `select!` or a timeout) no longer leaves the subject without the role. The rebind, its
+  restore included, now runs to its end in a task of its own, within the client's request timeouts.
+  When the future is dropped and the outcome of the unassign stays unknown (no answer, a `5xx`), the
+  previous binding is assigned again; after a refusal nothing is assigned. `close()`, `logout()` and
+  a new sign-in still end the pair: wait for `apply` before them. Where nobody receives the result and
+  the binding is not known to be in place, one `error` is logged (`tracing` target
+  `axiam_sdk::manifest`). `tracing` is therefore a dependency of the `rest` feature now. `plan` and
+  `apply` of the same client (its clones included) now run one at a time, a rebind under way from a
+  dropped run included, so applying again right away does not plan the missing binding as a new one
+  without its `tenant_scope`, which widened the role. Another client or process is not waited for. After a rebind
+  whose assign and restore both failed, look at `plan` before applying again.
+- **Browser build (`axiam-sdk-wasm`)**: sign-in, renewal and logout work (#180). They looked for the
+  session cookies, which are `HttpOnly`, so `login`, `loginOpaque` and `verifyMfa` rejected although
+  the server had signed the person in, and `refresh` and `logout` sent nothing. The client now takes
+  who signed in from the server's answer, sends `X-CSRF-Token` on every request that changes
+  something, the authorization checks included, and makes its requests with credentials. A logout is
+  always sent. A `403` for an outdated or missing CSRF token is no permission denial: the client asks
+  who is signed in, repeats the request once with the current token, or reports `AxiamError::Auth`
+  when the session is over. The page may be on another origin of the same site that is on the server's CORS list.
+  Native builds are unchanged.
+- **Browser build**: a request that changes something does not follow a redirect, a request of a
+  session is given up after 30 seconds, and a retry after a `503` or `429` no longer panics.
+- The browser example fell back to a password login only for an error text that no longer exists.
+
+### Added
+
+- `TemplateKind::as_str()`, for the `kind` the template operations take.
+- The `email_templates` management namespace (eight operations) and
+  `privacy().get_oidc_consent_client()`. They need AXIAM 1.9.0 or later.
+- **Browser build**: `restoreSession()` takes up the session after a page reload, and
+  `AxiamWasmClient.withIds(baseUrl, orgId, tenantId)` builds a client that can renew an expired one
+  then (`AxiamClient::restore_session` and `SessionUser` in the crate, `wasm32` only). The result of
+  a sign-in has `mfaSetupRequired` when the tenant demands a second factor the account does not have.
+
+### Documentation
+
+- README and examples: AXIAM (1.9.0) asks the person before it signs them out without a valid `id_token_hint` for the current session.
 
 ## [1.8.0] - 2026-12-28
 

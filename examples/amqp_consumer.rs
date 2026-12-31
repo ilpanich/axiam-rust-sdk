@@ -27,7 +27,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The consumer's own tenant (whose subkey the signing key is) and the ONE
     // type this queue carries: a body with the other type's layout is refused
-    // as `malformed` (CONTRACT.md §8 step 2c).
+    // as `malformed` (CONTRACT.md §8 step 2c). So is a body that names another
+    // tenant than this one, and a tenant that is not a UUID is refused before
+    // the broker is dialled.
     let tenant_id = std::env::var("AXIAM_TENANT_ID")
         .unwrap_or_else(|_| "00000000-0000-0000-0000-000000000000".into());
 

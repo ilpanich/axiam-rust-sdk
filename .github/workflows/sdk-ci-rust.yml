@@ -121,6 +121,20 @@ jobs:
         working-directory: axiam-sdk-wasm
         run: node scripts/wasm-smoke.mjs pkg-node
 
+      # Sessions depend on what a browser does with `HttpOnly` cookies, which no
+      # test outside one can show. `tests/opaque-server` is the server half of
+      # OPAQUE for the stub these tests run against.
+      - name: Test sessions in a browser
+        env:
+          RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
+        working-directory: axiam-sdk-wasm
+        run: |
+          wasm-pack build tests/opaque-server --target nodejs --out-dir pkg --dev -- --locked
+          cd tests/browser
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+          npm test
+
       - name: Report payload size
         working-directory: axiam-sdk-wasm
         run: |

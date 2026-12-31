@@ -321,6 +321,23 @@ fn credential_body() -> ResponseTemplate {
     }))
 }
 
+/// §27.18 (d) (contract 1.76): `algorithm` is optional and an open set.
+#[test]
+fn a_credential_algorithm_is_optional_and_any_string_decodes() {
+    for algorithm in [None, Some("EdDSA"), Some("a-later-algorithm")] {
+        let mut body = json!({
+            "id": Uuid::new_v4(), "credential_id": "c", "name": "k",
+            "credential_type": "passkey", "created_at": "2026-12-30T00:00:00Z",
+        });
+        if let Some(a) = algorithm {
+            body["algorithm"] = json!(a);
+        }
+        let credential: axiam_sdk::rest::WebauthnCredential =
+            serde_json::from_value(body).expect("decodes");
+        assert_eq!(credential.algorithm.as_deref(), algorithm);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // §24.0 — options and responses pass through untouched
 // ---------------------------------------------------------------------------

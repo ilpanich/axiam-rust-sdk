@@ -69,6 +69,14 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
+This SDK conforms to **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
+`email_templates` namespace (eight operations) and `privacy().get_oidc_consent_client()`, optional
+new model members (`tokens_valid_after`, `address_history`, `link_deletion_grace_days`, and
+`algorithm` on the three passkey models), discovery members that can be absent, verification against
+a JWKS with several keys, a role rebind that survives a dropped `apply`, the event consumer's tenant
+check, and in the browser build a page on another origin than the API. **The nine new operations
+need AXIAM 1.9.0 or later.** Everything else works against an older server too.
+
 This SDK conforms to **contract 1.75** (§34.19), which adds to 1.74 the rules the changelog lists: only
 a `204` is a logout, the webhook header rules, `client_ip` on a token exchange,
 `oauth2_clients().revoke_registration_token`, and provider step-up, link offers and managed links.
@@ -83,7 +91,7 @@ including the four public "Sign in with X" entry points, on the same host object
 The MUST-level §16 (retry policy) and §18 (deterministic shutdown) are implemented and so
 are not named — a MUST is not something an SDK opts into.
 
-§27 is implemented **in full**, both halves: the 207-operation imperative surface *and*
+§27 is implemented **in full**, both halves: the 216-operation imperative surface *and*
 the §27.6 declarative manifest with its §27.7 `manifest!` form. The contract asks an SDK
 that ships only one half to say which; this one ships both. (The manifest has no kind for
 the four namespaces contract 1.54–1.57 added, by the contract's design; `network` from contract
@@ -323,10 +331,13 @@ operations (`mfa_enroll`, `resend_own_verification`, `webauthn_register_start`,
 `list_my_provider_links`) included, refreshes once and is sent again.
 
 A request that carries your current password or a single-use proof (a TOTP code, a WebAuthn
-`state_token`, a provider-link or federation `state`, a reset, verification, setup, export or
+`state_token`, a provider-link or federation `state`, a reset, verification, setup or
 cancellation token) is sent once: its `401` is returned and starts no refresh. A redirect is
-followed only for a `GET`, and only within the origin of the base URL; in a browser, redirects are
-the browser's.
+followed only for a `GET`, and only within the origin of the base URL (scheme, host and port), or
+from `http` to `https` on the default ports of the same host; any other `3xx` is a
+`NetworkError` without the `Location`. A browser owns its redirects: there the SDK sees the target
+of one only afterwards, an answer from another origin is then an error, and no request that carries a
+CSRF token is redirected.
 
 With the credential of `authenticate_device`, `logout()` discards it, sends nothing and succeeds:
 that token names no session. An application that holds a refresh token from CIBA or the device
@@ -341,7 +352,8 @@ logout is still sent once with the access token held. Only a `204` of the logout
 other answer, and a refused refresh of its own, is returned as the error. **After a failed
 `logout()` do not tell the person that they are signed out**: say that the sign-out could not be
 confirmed. In a browser the `httpOnly` cookies belong to the
-browser; only the server's answer expires them.
+browser; only the server's answer expires them. The browser build therefore sends the logout even
+when the client knows of no session.
 
 ### Telemetry hooks (§19)
 
@@ -527,7 +539,7 @@ dependencies for the transports/integrations it actually uses:
 | `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS/EdDSA verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
 | `grpc` | on | `AuthzGrpcClient` gRPC transport: `check_access`/`batch_check`; `UserInfoGrpcClient` gRPC `get_user_info` (OIDC identity read, CONTRACT §1.1); `TokenGrpcClient` gRPC `validate_token`/`introspect_token` (CONTRACT §1.1.1, reading `cnf` per §10.3) — all over a shared lazily-connected `tonic::Channel`, with the shared single-flight refresh guard driven on `UNAUTHENTICATED` |
 | `amqp` | on | `consume(amqp_url, queue, signing_key, target, skew, handler)` closure-handler AMQP consumer with mandatory pre-handler HMAC-SHA256 verification (CONTRACT.md §8), `AuthzRequester` — signed AMQP authorization requests with verified, bound answers (CONTRACT.md §8), and `reactor_serve(config, handler)` — the CONTRACT.md §22 reactor runtime (hook events, signed in **both** directions) |
-| `observability` | off | Enables `tracing` instrumentation crate-wide beyond the mandatory AMQP security-event logging (which is always emitted regardless of this flag) |
+| `observability` | off | Enables `tracing` instrumentation crate-wide beyond what is always emitted regardless of this flag: the AMQP security events, the error of a role rebind nobody waits for (§27.6.1) and the Actix guard's refusals |
 | — | — | `webhook::verify_webhook` (CONTRACT.md §13) has no feature of its own: it is compiled whenever `rest` **or** `amqp` is on, since both already vendor its `hmac`/`sha2`/`hex`/`subtle` inputs. With the default feature set it is always available |
 | `actix` | off | The `AxiamUser` Actix-Web `FromRequest` extractor (CONTRACT.md §10 route guard). Implies `rest` (shares the same `JwksVerifier`) |
 | `macros` | off | The `#[require_access]` / `#[require_auth]` / `#[require_role]` declarative authorization attribute macros (CONTRACT.md §11), plus the programmatic `middleware::RequireAccess` guard. Implies `actix` |
@@ -783,7 +795,10 @@ signature (CONTRACT.md §8) is verified over the received bytes before the handl
 re-serialized): the body must end in `,"hmac_signature":"<64 hex>"}` and carry exactly the members
 of the one type the consumer is configured with (`EventType::AuthzRequest` or
 `EventType::AuditEvent`), in order; the other type's layout, signed under the same tenant subkey,
-is refused as `malformed` before the HMAC. Run two consumers for two queues. There is no unsigned
+is refused as `malformed` before the HMAC. Run two consumers for two queues. A verified body whose
+`tenant_id` is not the consumer's own (compared as UUIDs) is discarded as `malformed` before the
+replay gates, so its nonce is not recorded; a `tenant_id` in `ConsumerTarget` that is not a UUID is
+refused before the broker is dialled. There is no unsigned
 or lenient mode; every failure is nacked without requeue and the handler never runs. Each discard
 logs exactly one `warn` event on target `axiam_sdk::security` with `timestamp`, `exchange`,
 `routing_key`, `tenant_id` (the consumer's own, never read from the body) and `reason`
@@ -1123,6 +1138,10 @@ the standardized `{ "error", "message" }` JSON body: 401 `authentication_failed`
 (unauthenticated), 403 `authorization_denied` (denied), 400 `invalid_request`
 (unresolvable resource id), and 503 `authz_unavailable` (transport failure —
 **fail closed**, never allow on error). No decision is cached.
+The `401` of a refused token says `authentication failed` and nothing about why; the application
+reads the reason from `AxiamExtractorError::error`, or from the log: `tracing` target
+`axiam_sdk::middleware`, at `debug` for a refused token and at `warn` when the keys cannot be
+fetched. A misconfigured guard answers `500` with a fixed text and logs the detail at `error`.
 
 For handlers that don't fit the attribute shape, the same logic is available
 programmatically via `middleware::RequireAccess`:
@@ -1269,6 +1288,10 @@ if let Some(sid) = verified.sid {
     end_session(&sid); // that session ONLY
 }
 ```
+
+Without a valid `id_token_hint` for the browser's current session, AXIAM (1.9.0) asks
+the person "Do you want to sign out?". They may stay signed in, so your
+`post_logout_redirect_uri` is not certain to be called.
 
 The verifier is where the security weight sits — the input arrives unsolicited and
 instructs you to terminate a session. It checks the signature, `iss`, `aud`, that
@@ -2221,7 +2244,7 @@ why the ~870 lines of group arithmetic the SRP implementation needed are gone.
 Everything above assumes a populated tenant. `login` signs a user in, `check_access` asks
 about a resource, `verify_webhook` checks a delivery signature — and none of them can
 create the user, declare the resource or register the webhook. `client.management` is the
-part that can: **207 operations across 29 namespaces**, generated from
+part that can: **216 operations across 30 namespaces**, generated from
 `management-registry.json`, which is the whole server API minus what other contract
 sections own and minus organization creation and deletion (§27.0 keeps those out of reach
 of a client library on purpose).
@@ -2236,8 +2259,8 @@ let role  = client.roles().get(role_id).await?;
 client.roles().assign_to_user(role_id, &AssignRoleToUserRequest { user_id, resource_id: None }).await?;
 ```
 
-Operations hang off **namespace handles** rather than the client. Twenty namespaces have a
-`list` and fourteen a `get`, so flattening them would need a disambiguating prefix invented
+Operations hang off **namespace handles** rather than the client. Nineteen namespaces have a
+`list` and nineteen a `get`, so flattening them would need a disambiguating prefix invented
 once per operation — and would bury the eight §1 methods most callers want under five times
 as many they do not. Acquiring a handle performs no I/O.
 
@@ -2246,6 +2269,39 @@ forwarding (§3), the cookie jar (§4), the `X-Tenant-ID` header (§5), the TLS 
 single-flight refresh (§9), the retry policy (§16) and telemetry (§19). None of it is
 reimplemented, and none of it can be forgotten per-operation.
 
+Every operation needs a session except three, which also work on a client that never signed in or
+has signed out: `platform().health()`, `platform().ready()` and `privacy().cancel_delete(token)`.
+**`cancel_delete` needs no session**: whoever cancels a deletion may be unable to sign in. Without a
+session nothing of one is sent, and a `401` starts no refresh.
+
+### New in AXIAM 1.9.0 (contract 1.76)
+
+```rust,ignore
+use axiam_sdk::management::models::SetEmailTemplateRequest;
+
+// The transactional mail templates, per organization and per tenant. `kind` is an
+// open set; `template.kind.as_str()` gives the text of a listed one ("activation", "password_reset", ...); `set_*` replaces all three texts.
+let templates = client.email_templates().list_tenant(tenant_id).await?;
+client.email_templates().set_tenant(tenant_id, "password_reset", &SetEmailTemplateRequest {
+    subject, html_body, text_body,
+}).await?;
+client.email_templates().delete_tenant(tenant_id, "password_reset").await?; // back to inherited
+
+// What a consent screen may show about a client, for the signed-in person.
+let info = client.privacy().get_oidc_consent_client(client_id, None).await?;
+```
+
+An older server answers these `404`. Text passed into a path (`kind`, a token, a `client_id`) is
+percent-encoded, and `""`, `"."` and `".."` are refused before a request is sent.
+
+The new model members are optional and absent from an older server. `algorithm` is an open set of
+strings. `AccountLockReport::address_history` is personal data: it is empty when absent and left out
+of `Debug`. `DirectoryConfig::link_deletion_grace_days` is carried by the read-modify-write
+conversion, so a replace does not reset it to the default.
+
+`service_accounts().rotate_secret()` on the account this client itself is signed in as (the §6.1
+device token) drops that token: it ended with the old secret. Sign in again.
+
 ### Five things that bite
 
 **Reads retry; writes never do.** Not even the idempotent-looking ones.
@@ -2253,12 +2309,14 @@ reimplemented, and none of it can be forgotten per-operation.
 .rotate_secret()` twice invalidates the secret the first call returned and you already
 stored.
 
-**Seventeen `PUT`s patch, four replace.** A sparse update sends only the fields you set —
+**Seventeen `PUT`s patch, thirteen replace.** A sparse update sends only the fields you set —
 an unset field is *absent* from the wire body, not `null`, so it is left unchanged.
-But `settings().set_org()`, `email_config().set_org()`, `webauthn_policy().set()` and
-`ca_certificates().set_mtls_trust_anchor()` **replace**: what you omit is not preserved.
-Their request types have required fields, so a half-filled one does not compile — which is
-the point, since sending a subset of `SetOrgSettings` resets the other eighteen.
+But `settings().set_org()`, `email_config().set_org()`, `webauthn_policy().set()`,
+`ca_certificates().set_mtls_trust_anchor()`, `email_templates().set_org()` / `set_tenant()`,
+`directory().set()`, `saml().update_service_provider()`, `ssf().update_stream()`,
+`scim_targets().update()` and `network().replace_segment()` / `replace_profile()` /
+`replace_policy()` **replace**: what you omit is not preserved. Read, convert, change, write.
+Sending a subset of `SetOrgSettings` resets the other eighteen.
 
 **Seven calls return a secret exactly once.** Creating a service account or an OAuth2
 client, minting a SCIM token, generating a certificate, a CA, a signing CA or a PGP key.
@@ -2331,7 +2389,7 @@ the whole `list` — taking down every record on the page over one field of one 
 
 ### Declarative manifests (§27.6, §27.7)
 
-Calling 207 operations one at a time is rarely what an application wants. What it does at
+Calling 216 operations one at a time is rarely what an application wants. What it does at
 start-up, in a migration, or in a test fixture is assert a shape:
 
 ```rust
@@ -2518,12 +2576,54 @@ A binding `Update`'s own re-assignment can itself fail (its unassign already suc
 `apply` re-assigns the previous binding and reports **both** outcomes as data, not only a
 message: `Outcome::BindingUpdateFailed { error, restore: Result<(), String> }` — `restore: Ok`
 means the subject holds the role exactly as before, `restore: Err(reason)` means it holds
-none and says why. `plan()` reports the binding change itself as `Change::Update`, not only
+none and says why. After an `Update` whose assign and restore both failed, run `plan` and look
+before you run `apply` again: the missing binding is then planned as a new one, without the
+`tenant_scope` the old one had, and that widens the role. `plan()` reports the binding change itself as `Change::Update`, not only
 `apply()`.
 
 Only a change of `inherit` alone, on the same scope, unassigns before it assigns. **If the
 process ends between the two calls, the subject holds neither binding until the next `apply`.**
 If the role has a `deny` grant, losing it for that time widens the subject's access.
+
+Dropping the `apply` future (a timeout, a `select!`) once the unassign has been sent does not stop
+the pair: it runs on in a task of its own, within the client's request timeouts, and restores the
+previous binding if the unassign had not been answered when the future was dropped. It cannot
+outlive the process or the async runtime.
+
+`plan` and `apply` of the same client, its clones and handles included, run one at a time, in the
+browser build as well. A dropped `apply` whose pair is still under way keeps the next one waiting
+until the pair has ended, so applying again right away keeps the binding's `tenant_scope`. The wait
+is bounded by the request timeouts of the run waited for, and you can cancel it by dropping the
+waiting future. Cancel an `apply` rather than leave it: a future that is kept but no longer polled
+(a `select!` on `&mut` it whose other branch calls `plan`) holds the others off until it is dropped.
+Another `AxiamClient` or process is not waited for.
+
+**`close()`, `logout()` and a new sign-in end the pair too**: what is left of it is refused locally,
+and the subject can be left without the role. An application that wants to close or sign out waits
+for `apply` first: after a timeout or a Ctrl-C, keep awaiting the task that runs it instead of
+dropping its future. Where nobody receives the result and the binding is not known to be in place,
+one `error` is logged (`tracing` target `axiam_sdk::manifest`) with the role, the subject and the
+resource; run `plan` and look before the next `apply`.
+
+### The two exports
+
+`privacy().download_export` and `tenants().export_audit` return the body as received, as bytes.
+Both hold personal data.
+
+```rust,ignore
+// The link works once: store the bytes, and request a new export if the answer was lost.
+let export: Vec<u8> = client.privacy().download_export(&token).await?;
+std::fs::write("export.json", &export)?;
+
+// Held in memory as a whole. Store it before deleting the tenant, which this export allows.
+let trail: Vec<u8> = client.tenants().export_audit(tenant_id).await?;
+std::fs::write("audit.ndjson", &trail)?;
+```
+
+`download_export` is never retried. The request timeout (30 seconds by default) covers the whole
+transfer, so a large export can need a longer one: `request_timeout` on the builder (the browser
+build has a fixed 30 seconds). For a trail too large for memory, send the request yourself and
+stream the answer.
 
 ### Examples
 
@@ -2755,6 +2855,10 @@ The browser build is REST + OPAQUE only: gRPC and AMQP need sockets, and mTLS an
 custom CA roots belong to the browser rather than to page script (both return a
 typed error rather than being silently ignored). See that package's README for
 the full list and for the CORS requirement that comes with `HttpOnly` cookies.
+
+It never sees a token: the browser keeps the cookies, and who signed in is what
+the server answers. `AxiamClient::restore_session` (this build only) takes up the
+session the browser holds after a page reload.
 
 It is also the one build of this SDK that can run a **WebAuthn ceremony**
 (§24.6b): `navigator.credentials` is reachable there through `web-sys`, where the

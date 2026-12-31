@@ -8,6 +8,7 @@
 //! refusals unchanged, because every one of them is the server telling the
 //! caller their assumption about their own privileges was wrong (§15).
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -284,6 +285,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("token exchange request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -297,11 +299,9 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: TokenExchangeResponseWire =
-            response.json().await.map_err(|e| AxiamError::Network {
-                message: format!("failed to parse token exchange response: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let wire: TokenExchangeResponseWire = response.json().await.no_url().map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse token exchange response", e)
+        })?;
 
         Ok(ExchangedToken {
             access_token: Sensitive::new(wire.access_token),

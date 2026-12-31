@@ -61,6 +61,7 @@ fn set_body(bind_secret: Option<String>) -> models::SetDirectoryConfig {
         group_member_attribute: None,
         group_nesting_depth: None,
         jit_provisioning: None,
+        link_deletion_grace_days: None,
         kind: models::DirectoryKind::ActiveDirectory,
         start_tls: false,
         sync_interval_secs: None,
@@ -207,6 +208,47 @@ async fn update_sends_exactly_the_members_it_was_given() {
     assert_eq!(sent[2], json!({"group_filter": null}));
 }
 
+/// §30.8 (contract 1.76): a zero is sent, and is not "unset".
+#[tokio::test]
+async fn update_sends_a_zero_grace_period() {
+    let server = MockServer::start().await;
+    let client = logged_in_client(&server).await;
+    let bodies = capture(
+        &server,
+        "PATCH",
+        "",
+        ResponseTemplate::new(200).set_body_json(config_body()),
+    )
+    .await;
+    client
+        .directory()
+        .update(&models::UpdateDirectoryConfig {
+            link_deletion_grace_days: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("update");
+    assert_eq!(
+        bodies.lock().unwrap()[0],
+        json!({"link_deletion_grace_days": 0})
+    );
+}
+
+/// The member is absent from a server older than contract 1.76, and a
+/// read-modify-write carries a value a newer one sent.
+#[test]
+fn the_grace_period_is_optional_and_survives_a_read_modify_write() {
+    let old: models::DirectoryConfig = serde_json::from_value(config_body()).unwrap();
+    assert!(old.link_deletion_grace_days.is_none());
+    let mut body = config_body();
+    body["link_deletion_grace_days"] = json!(0);
+    let new: models::DirectoryConfig = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        models::SetDirectoryConfig::from(&new).link_deletion_grace_days,
+        Some(0)
+    );
+}
+
 // ── 4. Replacement ──────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -242,6 +284,7 @@ async fn set_sends_every_required_member_and_decodes_201_and_200() {
             sent.get("bind_secret").is_none(),
             "absent keeps the stored secret"
         );
+        assert!(sent.get("link_deletion_grace_days").is_none());
         server.reset().await;
         management_support::mount_jwks(&server).await;
     }

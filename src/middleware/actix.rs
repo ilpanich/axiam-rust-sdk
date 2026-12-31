@@ -36,6 +36,11 @@
 //! 4. Map `AuthError` -> HTTP 401 and `AuthzError` -> HTTP 403 with a
 //!    standardized JSON error body (§10 closing requirement), via
 //!    [`AxiamExtractorError`]'s `actix_web::ResponseError` impl.
+//!    A `401` for a refused credential says `authentication failed` and no more;
+//!    the reason is in [`AxiamExtractorError::error`], for the application, and
+//!    in the log (`tracing` target `axiam_sdk::middleware`: `debug` for a
+//!    refused token, `warn` when the keys cannot be fetched). The `500` of a
+//!    misconfigured guard is as terse, with the detail in the log at `error`.
 //!
 //! The verified result is never cached beyond the token's own `exp` — the
 //! [`crate::token::JwksVerifier`] re-checks `exp` on every call, so no
@@ -199,7 +204,14 @@ pub struct AxiamExtractorError {
     challenge: Option<Box<str>>,
     /// The application, not the caller, is at fault: answer `500`.
     misconfigured: bool,
+    /// What the `401` body may say. Only the guard's own refusals of a request
+    /// that carries no usable credential set it; see [`GENERIC_401_MESSAGE`].
+    public: Option<&'static str>,
 }
+
+/// The message of every other `401` body. An unauthenticated caller is not told
+/// why a credential was refused: each distinction is something to probe with.
+const GENERIC_401_MESSAGE: &str = "authentication failed";
 
 impl From<AxiamError> for AxiamExtractorError {
     fn from(err: AxiamError) -> Self {
@@ -207,6 +219,7 @@ impl From<AxiamError> for AxiamExtractorError {
             error: err,
             challenge: None,
             misconfigured: false,
+            public: None,
         }
     }
 }
@@ -239,10 +252,15 @@ impl actix_web::ResponseError for AxiamExtractorError {
 
     fn error_response(&self) -> HttpResponse {
         let (error, message) = match &self.error {
-            error if self.misconfigured => ("internal_error", error.to_string()),
-            AxiamError::Auth { message, .. } => ("authentication_failed", message.clone()),
+            error if self.misconfigured => {
+                tracing::error!(target: "axiam_sdk::middleware", error = %error, "the guard is misconfigured");
+                ("internal_error", "the server is misconfigured".to_string())
+            }
             AxiamError::Authz { message, .. } => ("authorization_denied", message.clone()),
-            AxiamError::Network { message, .. } => ("authentication_failed", message.clone()),
+            AxiamError::Auth { .. } | AxiamError::Network { .. } => (
+                "authentication_failed",
+                self.public.unwrap_or(GENERIC_401_MESSAGE).to_string(),
+            ),
         };
         let mut builder = HttpResponse::build(self.status_code());
         if let Some(challenge) = &self.challenge {
@@ -260,7 +278,8 @@ impl actix_web::ResponseError for AxiamExtractorError {
 }
 
 impl AxiamExtractorError {
-    /// The wrapped [`AxiamError`] this failure carries.
+    /// The wrapped [`AxiamError`] this failure carries, with the reason. A `401`
+    /// body does not repeat that reason, so do not echo it to the caller either.
     pub fn error(&self) -> &AxiamError {
         &self.error
     }
@@ -277,15 +296,24 @@ impl AxiamExtractorError {
             },
             challenge: challenge.map(String::into_boxed_str),
             misconfigured: false,
+            public: None,
+        }
+    }
+
+    /// A refusal that says only what the caller's own request shows.
+    fn about_the_request(message: &'static str, challenge: Option<String>) -> Self {
+        Self {
+            public: Some(message),
+            ..Self::auth(message, challenge)
         }
     }
 
     fn missing_credentials(challenge: Option<String>) -> Self {
-        Self::auth("missing authentication credentials", challenge)
+        Self::about_the_request("missing authentication credentials", challenge)
     }
 
     fn invalid_scheme(challenge: Option<String>) -> Self {
-        Self::auth("invalid Authorization scheme, expected Bearer", challenge)
+        Self::about_the_request("invalid Authorization scheme, expected Bearer", challenge)
     }
 
     fn misconfigured() -> Self {
@@ -300,6 +328,7 @@ impl AxiamExtractorError {
     }
 
     fn invalid_claim(name: &str, challenge: Option<String>) -> Self {
+        tracing::debug!(target: "axiam_sdk::middleware", claim = name, "token refused: invalid claim");
         Self::auth(format!("invalid {name} claim"), challenge)
     }
 
@@ -324,7 +353,28 @@ impl AxiamExtractorError {
             },
             challenge: None,
             misconfigured: false,
+            public: None,
         }
+    }
+}
+
+/// Say in the log why a credential was refused, which the `401` body does not.
+///
+/// A refusal's message may go on, after a `:`, with a decoding error that
+/// quotes the token, so only what stands before it is written. Keys that cannot
+/// be fetched are the operator's to mend: that message is the transport's.
+fn log_refusal(error: &AxiamError) {
+    match error {
+        AxiamError::Network { message, .. } => tracing::warn!(
+            target: "axiam_sdk::middleware",
+            reason = %message,
+            "tokens cannot be verified"
+        ),
+        AxiamError::Auth { message, .. } | AxiamError::Authz { message, .. } => tracing::debug!(
+            target: "axiam_sdk::middleware",
+            reason = message.split(':').next().unwrap_or_default(),
+            "token refused"
+        ),
     }
 }
 
@@ -493,10 +543,12 @@ impl actix_web::FromRequest for AxiamUser {
                     },
                 )
                 .await
+                .inspect_err(log_refusal)
                 .map_err(|e| AxiamExtractorError {
                     error: e,
                     challenge: invalid_token_challenge.clone().map(String::into_boxed_str),
                     misconfigured: false,
+                    public: None,
                 })?;
 
             // §10.3: build and inject the authenticated identity.

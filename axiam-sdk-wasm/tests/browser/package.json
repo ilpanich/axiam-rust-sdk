@@ -1,0 +1,11 @@
+{
+  "name": "axiam-sdk-wasm-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=180000 session.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

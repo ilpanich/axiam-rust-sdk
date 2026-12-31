@@ -18,6 +18,7 @@
 //! honoured (§32.9).
 
 use crate::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::wire::NoUrl as _;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -496,6 +497,7 @@ impl SsfReceiver {
             .omit_browser_credentials()
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::network(format!("SSF configuration fetch failed: {e}")))?;
         if !response.status().is_success() {
             return Err(AxiamError::from_http_status(
@@ -506,6 +508,7 @@ impl SsfReceiver {
         let doc: Value = response
             .json()
             .await
+            .no_url()
             .map_err(|e| AxiamError::network(format!("SSF configuration parse failed: {e}")))?;
         if doc.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
             return Err(AxiamError::network(
@@ -770,6 +773,7 @@ impl SsfReceiver {
                     .omit_browser_credentials()
                     .send()
                     .await
+                    .no_url()
                     .map_err(|e| {
                         Attempt::bare(AxiamError::network(format!("ssf.poll request failed: {e}")))
                     })?;
@@ -780,7 +784,7 @@ impl SsfReceiver {
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let text = response.text().await.unwrap_or_default();
+                    let text = response.text().await.no_url().unwrap_or_default();
                     let err = crate::management::error::from_management_status(
                         "ssf.poll",
                         status.as_u16(),
@@ -792,7 +796,7 @@ impl SsfReceiver {
                     }
                     return Err(Attempt { err, retry_after });
                 }
-                Ok(response.json::<Value>().await.map_err(|e| {
+                Ok(response.json::<Value>().await.no_url().map_err(|e| {
                     AxiamError::network(format!("ssf.poll: failed to parse the response: {e}"))
                 }))
             })

@@ -1,0 +1,4 @@
+/target/
+/pkg/
+# The tests of a release run on the versions reviewed here.
+!Cargo.lock

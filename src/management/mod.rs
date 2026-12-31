@@ -3,10 +3,11 @@
 //! Every other part of this SDK assumes a populated tenant. [`login`] signs a
 //! user in; [`check_access`] asks about a resource; [`webhook`] verifies a
 //! delivery signature. None of them can create the user, declare the resource
-//! or register the webhook. This module is the part that can: **206 operations
-//! across 29 namespaces** (contract 1.62 added `network`), which is the whole server API minus what other
-//! contract sections already own and minus organization creation and deletion,
-//! which §27.0 keeps deliberately out of reach of a client library.
+//! or register the webhook. This module is the part that can: **216 operations
+//! across 30 namespaces** (contract 1.76 added `email_templates`), which is the
+//! whole server API minus what other contract sections already own and minus
+//! organization creation and deletion, which §27.0 keeps deliberately out of
+//! reach of a client library.
 //!
 //! [`login`]: crate::client::AxiamClient::login
 //! [`check_access`]: crate::client::AxiamClient::check_access
@@ -28,9 +29,9 @@
 //! # }
 //! ```
 //!
-//! §27.2 makes that normative rather than stylistic: twenty namespaces have a
-//! `list` and fourteen a `get`, so a flat surface would need a disambiguating
-//! prefix invented once per operation — and 147 more methods on `AxiamClient`
+//! §27.2 makes that normative rather than stylistic: nineteen namespaces have a
+//! `list` and nineteen a `get`, so a flat surface would need a disambiguating
+//! prefix invented once per operation — and some 200 more methods on `AxiamClient`
 //! would bury the eight most callers actually want.
 //!
 //! Acquiring a handle performs no I/O. It borrows the client, so it cannot

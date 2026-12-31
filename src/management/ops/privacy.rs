@@ -12,7 +12,7 @@
 use crate::AxiamError;
 use crate::client::AxiamClient;
 use crate::management::models;
-use crate::management::request::{Call, Verb};
+use crate::management::request::{Call, Verb, path_segment};
 use crate::management::scope::Scope;
 
 /// The `privacy` namespace handle.
@@ -62,7 +62,14 @@ impl<'c> Privacy<'c> {
     }
 
     /// `GET /api/v1/account/export/{token}`
-    pub async fn download_export(&self, token: &str) -> Result<(), AxiamError> {
+    ///
+    /// Returns the export (JSON) exactly as received. **It is personal data.**
+    /// The download link works once: store the bytes, and request a new export if
+    /// the answer was lost. For that reason this call is never retried. The
+    /// client's request timeout (30 seconds unless set) covers the whole
+    /// transfer: a large export can need a longer one.
+    pub async fn download_export(&self, token: &str) -> Result<Vec<u8>, AxiamError> {
+        let token = path_segment("privacy.download_export", "token", token)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "privacy.download_export",
@@ -71,9 +78,7 @@ impl<'c> Privacy<'c> {
             path: format!("/api/v1/account/export/{token}"),
             query: &query,
         };
-        self.client
-            .management_send_no_content(call, None::<&()>)
-            .await
+        self.client.management_send_bytes(call, None::<&()>).await
     }
 
     /// `POST /api/v1/account/delete`
@@ -94,6 +99,8 @@ impl<'c> Privacy<'c> {
     }
 
     /// `GET /api/v1/auth/account/delete/cancel`
+    /// Needs no session: without one it is sent without a session credential
+    /// (§27.4 rule 1).
     pub async fn cancel_delete(&self, token: &str) -> Result<(), AxiamError> {
         let query: Vec<(&'static str, String)> = vec![("token", token.to_string())];
         let call = Call {
@@ -104,7 +111,7 @@ impl<'c> Privacy<'c> {
             query: &query,
         };
         self.client
-            .management_send_no_content(call, None::<&()>)
+            .management_send_public_no_content(call, None::<&()>)
             .await
     }
 
@@ -120,6 +127,28 @@ impl<'c> Privacy<'c> {
         };
         self.client
             .management_send::<_, Vec<models::ConsentView>>(call, None::<&()>)
+            .await
+    }
+
+    /// `GET /api/v1/account/consents/oidc-client`
+    pub async fn get_oidc_consent_client(
+        &self,
+        client_id: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<models::ConsentClientInfo, AxiamError> {
+        let mut query: Vec<(&'static str, String)> = vec![("client_id", client_id.to_string())];
+        if let Some(v) = redirect_uri {
+            query.push(("redirect_uri", v.to_string()));
+        }
+        let call = Call {
+            operation: "privacy.get_oidc_consent_client",
+            verb: Verb::Get,
+            path_template: "/api/v1/account/consents/oidc-client",
+            path: "/api/v1/account/consents/oidc-client".to_string(),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::ConsentClientInfo>(call, None::<&()>)
             .await
     }
 
@@ -147,6 +176,7 @@ impl<'c> Privacy<'c> {
     /// Not retried on failure (§27.4 rule 8): every write on this surface is
     /// issued exactly once, including the ones that look idempotent.
     pub async fn withdraw_scope_consent(&self, client_id: &str) -> Result<(), AxiamError> {
+        let client_id = path_segment("privacy.withdraw_scope_consent", "client_id", client_id)?;
         let query: Vec<(&'static str, String)> = Vec::new();
         let call = Call {
             operation: "privacy.withdraw_scope_consent",

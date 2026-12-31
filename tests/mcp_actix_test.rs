@@ -21,6 +21,8 @@
 
 #![cfg(feature = "actix")]
 
+mod log_capture;
+
 use actix_web::dev::Payload;
 use actix_web::{App, FromRequest, HttpRequest, ResponseError, test, web};
 use axiam_sdk::client::AxiamClient;
@@ -223,6 +225,102 @@ async fn a_request_with_an_expired_token_answers_vector_2_and_says_nothing_else_
     // is an oracle.
     assert!(!challenge.contains("error_description"));
     assert!(!challenge.to_lowercase().contains("expired"));
+}
+
+/// The body tells an unauthenticated caller no more than the challenge does:
+/// every refused token reads alike, a JWKS that cannot be fetched included.
+/// The application still reads the reason from [`AxiamExtractorError::error`].
+#[tokio::test]
+async fn a_refused_token_is_answered_with_one_generic_body() {
+    let server = MockServer::start().await;
+    mount_jwks(&server).await;
+    let without_keys = MockServer::start().await;
+
+    let cases = [
+        (
+            "expired",
+            &server,
+            issue_token(Some(EXPECTED_AUDIENCE), true),
+        ),
+        (
+            "wrong audience",
+            &server,
+            issue_token(Some("urn:other"), false),
+        ),
+        ("not a token", &server, Uuid::new_v4().to_string()),
+        (
+            "keys unavailable",
+            &without_keys,
+            issue_token(Some(EXPECTED_AUDIENCE), false),
+        ),
+    ];
+    for (what, keys, token) in cases {
+        let req = test::TestRequest::default()
+            .app_data(web::Data::new(plain_verifier(keys)))
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request();
+        let err = extract(&req).await.expect_err(what);
+
+        assert_eq!(err.error_response().status(), 401, "{what}");
+        let body = actix_web::body::to_bytes(err.error_response().into_body())
+            .await
+            .expect("readable body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(
+            body,
+            json!({"error": "authentication_failed", "message": "authentication failed"}),
+            "{what}"
+        );
+        assert_ne!(
+            err.error().to_string(),
+            "authentication error: authentication failed",
+            "{what}: the reason is kept for the application"
+        );
+    }
+}
+
+/// The log says why: at `debug` for a refused token, at `warn` when the keys
+/// could not be fetched. Neither line holds the token.
+#[tokio::test]
+async fn why_a_token_was_refused_is_in_the_log() {
+    let server = MockServer::start().await;
+    mount_jwks(&server).await;
+    let without_keys = MockServer::start().await;
+
+    let cases = [
+        (
+            &server,
+            issue_token(Some(EXPECTED_AUDIENCE), true),
+            "DEBUG ",
+            "token expired",
+        ),
+        (
+            &without_keys,
+            issue_token(Some(EXPECTED_AUDIENCE), false),
+            "WARN ",
+            "JWKS",
+        ),
+    ];
+    for (keys, token, level, reason) in cases {
+        let req = test::TestRequest::default()
+            .app_data(web::Data::new(plain_verifier(keys)))
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request();
+        log_capture::start();
+        extract(&req).await.expect_err(reason);
+        let events: Vec<String> = log_capture::events()
+            .into_iter()
+            .filter(|e| e.contains(" axiam_sdk::middleware "))
+            .collect();
+        assert_eq!(events.len(), 1, "{reason}: {events:?}");
+        assert!(events[0].starts_with(level), "{}", events[0]);
+        assert!(events[0].contains(reason), "{}", events[0]);
+        // Never print the token, even on failure.
+        assert!(
+            token.split('.').all(|part| !events[0].contains(part)),
+            "{reason}: the log holds part of the token"
+        );
+    }
 }
 
 #[tokio::test]

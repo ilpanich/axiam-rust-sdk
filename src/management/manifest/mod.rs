@@ -112,11 +112,13 @@ pub use spec::{
 };
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
 use crate::AxiamError;
 use crate::client::AxiamClient;
+use crate::management::error::is_definite_refusal;
 use crate::management::models;
 use crate::management::page::PageRequest;
 use plan::{Resolved, topological_order, validate};
@@ -146,6 +148,9 @@ impl AxiamClient {
         Manifest { client: self }
     }
 }
+
+/// The client's run gate, held (§27.6.1, "Two runs on one client").
+type RunGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 /// The current state a plan is computed against.
 struct Snapshot {
@@ -217,11 +222,15 @@ impl Subject {
 
 impl<'c> Manifest<'c> {
     /// What reconciling `manifest` would do. **Issues no writes.**
+    ///
+    /// It first waits for a `plan` or `apply` of the same client that is under
+    /// way (see [`apply`](Self::apply)).
     pub async fn plan(&self, manifest: &ManagementManifest) -> Result<ManagementPlan, AxiamError> {
         validate(manifest)?;
         // Every request belongs to the session this started in (§9 rule 10).
         let client = self.client.pinned();
         let this = Manifest { client: &client };
+        let _run = this.client.run_gate().lock_owned().await;
         let snapshot = this.read(manifest).await?;
         let (plan, _, _) = this.compute(manifest, &snapshot)?;
         Ok(plan)
@@ -231,14 +240,41 @@ impl<'c> Manifest<'c> {
     ///
     /// Re-running after fixing the cause is the recovery path, and is safe:
     /// applying twice converges (§27.6 rule 6).
+    ///
+    /// Dropping the returned future stops the run, with one exception: a role
+    /// binding `Update` (unassign, then assign, then on failure restore) that
+    /// has started still runs to its end, in a task of its own, so that the
+    /// subject is not left without the role. Nobody receives its result; `plan`
+    /// again to see it. It cannot outlive the process or the async runtime.
+    ///
+    /// **Two runs on one client wait for each other.** `plan` and `apply` of
+    /// this client, and of every clone and handle of it, run one at a time. A
+    /// dropped `apply` whose pair is still under way keeps the others waiting
+    /// until the pair has ended, so the next run does not plan the missing
+    /// binding as a `Create` without its `tenant_scope`. The wait is bounded by
+    /// the request deadlines of the run it waits for, and dropping the waiting
+    /// future gives it up. That bound needs the run to be polled: an `apply`
+    /// future that is kept but no longer polled holds the others off until it
+    /// is dropped, so drop it rather than leave it. Another client or process
+    /// is not waited for.
+    ///
+    /// **`close()`, `logout()` and a new sign-in end that pair too**: what is
+    /// left of it is refused locally, and the subject can be left without the
+    /// role. An application that wants to close or sign out waits for `apply`
+    /// first, for example by running it in a task that it awaits instead of
+    /// dropping the future. Where nobody receives the result and the binding is
+    /// not known to be in place, one `error` is logged (`tracing` target
+    /// `axiam_sdk::manifest`) naming the role, the subject and the resource.
     pub async fn apply(&self, manifest: &ManagementManifest) -> Result<ApplyReport, AxiamError> {
         validate(manifest)?;
         // Every request belongs to the session this started in (§9 rule 10).
         let client = self.client.pinned();
         let this = Manifest { client: &client };
+        // Held for the whole run, and by a pair under way after that.
+        let run = Arc::new(this.client.run_gate().lock_owned().await);
         let snapshot = this.read(manifest).await?;
         let (plan, mut resolved, steps) = this.compute(manifest, &snapshot)?;
-        this.execute(plan, steps, &mut resolved).await
+        this.execute(plan, steps, &mut resolved, &run).await
     }
 
     // -----------------------------------------------------------------
@@ -1203,6 +1239,7 @@ impl<'c> Manifest<'c> {
         plan: ManagementPlan,
         steps: Vec<Step>,
         resolved: &mut Resolved,
+        run: &RunGuard,
     ) -> Result<ApplyReport, AxiamError> {
         let mut out: Vec<(PlannedAction, Outcome)> = Vec::with_capacity(plan.actions.len());
         let mut stopped = false;
@@ -1221,7 +1258,7 @@ impl<'c> Manifest<'c> {
                 _ => Outcome::Updated,
             };
             let several = matches!(step, Step::AssignRole { several: true, .. });
-            match self.run(step, resolved).await {
+            match self.run(step, resolved, run).await {
                 Ok(Done::Plain) => out.push((action, done)),
                 // §27.5 rule 5: the body, secret and all, on this action's
                 // outcome — never summarised as a bare "created".
@@ -1282,7 +1319,12 @@ impl<'c> Manifest<'c> {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn run(&self, step: Step, resolved: &mut Resolved) -> Result<Done, StepError> {
+    async fn run(
+        &self,
+        step: Step,
+        resolved: &mut Resolved,
+        gate: &RunGuard,
+    ) -> Result<Done, StepError> {
         let c = self.client;
         match step {
             Step::Noop => {}
@@ -1543,47 +1585,22 @@ impl<'c> Manifest<'c> {
                     &subject,
                     subject_kind.noun(),
                 )?;
-                let resource_id = previous.resource_id;
-
-                // There is no update endpoint: unassign, then assign. A failed
-                // unassign changes nothing and is an ordinary failure.
-                let removed = self
-                    .unassign_for_plan(subject_kind, role_id, subject_id, previous.resource_id)
-                    .await?;
-                if let Err(error) = self
-                    .assign(
-                        subject_kind,
-                        role_id,
-                        subject_id,
-                        resource_id,
-                        inherit,
-                        // Carried across unchanged: the manifest is silent on
-                        // it, and dropping it would widen the subject's reach.
-                        previous.tenant_scope.clone(),
-                    )
-                    .await
-                {
-                    // Nothing was removed by this run: nothing to restore.
-                    if !removed {
-                        return Err(StepError::NothingHeld(error));
-                    }
-                    // §27.6.1 item 2: the subject now holds no such role. Put
-                    // the previous binding back, and report both results.
-                    let restore = self
-                        .assign(
-                            subject_kind,
-                            role_id,
-                            subject_id,
-                            previous.resource_id,
-                            previous.inherit,
-                            previous.tenant_scope,
-                        )
-                        .await;
-                    return Err(StepError::Rebind(Box::new(RebindFailure {
-                        error,
-                        restore,
-                    })));
-                }
+                // The task keeps the run's gate until it ends, however it
+                // ends: no other run of this client sees the gap.
+                let gate = Arc::clone(gate);
+                // A task of its own: dropping `apply` after the unassign must
+                // not leave the subject without the role.
+                let client = self.client.clone();
+                // Closed once `apply` is dropped, which the task reads.
+                let (caller, _waiting) = tokio::sync::oneshot::channel::<()>();
+                crate::detached::run_detached(async move {
+                    let _gate = gate;
+                    let this = Manifest { client: &client };
+                    Ok(this
+                        .rebind(subject_kind, role_id, subject_id, inherit, previous, caller)
+                        .await)
+                })
+                .await??;
             }
             Step::CreateServiceAccount {
                 key,
@@ -1619,6 +1636,106 @@ impl<'c> Manifest<'c> {
             Step::Network(step) => return self.run_network(step, resolved).await,
         }
         Ok(Done::Plain)
+    }
+
+    /// §27.6.1 item 2, the `Update` of a binding: unassign, assign, and on a
+    /// failed assign restore what was there. Run through `run_detached`.
+    async fn rebind(
+        &self,
+        subject_kind: Subject,
+        role_id: Uuid,
+        subject_id: Uuid,
+        inherit: bool,
+        previous: Held,
+        caller: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<(), StepError> {
+        let resource_id = previous.resource_id;
+
+        // There is no update endpoint: unassign, then assign. A failed
+        // unassign changes nothing and is an ordinary failure.
+        let removed = match self
+            .unassign_for_plan(subject_kind, role_id, subject_id, resource_id)
+            .await
+        {
+            Ok(removed) => removed,
+            Err(error) => {
+                // A caller that stopped waiting cannot look and run `apply`
+                // again. Where the server may have carried the unassign out,
+                // the previous binding is assigned again (§27.6.1). The removal
+                // may still follow, so a `409` to this assign does not show that
+                // the binding stays. After a refusal there is
+                // nothing to restore, and a restore could grant again what
+                // somebody else has just taken away.
+                if caller.is_closed() && self.outcome_unknown(&error) {
+                    let restore = self
+                        .assign(
+                            subject_kind,
+                            role_id,
+                            subject_id,
+                            previous.resource_id,
+                            previous.inherit,
+                            previous.tenant_scope,
+                        )
+                        .await;
+                    if restore.is_err() {
+                        report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+                    }
+                }
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self
+            .assign(
+                subject_kind,
+                role_id,
+                subject_id,
+                resource_id,
+                inherit,
+                // Carried across unchanged: the manifest is silent on
+                // it, and dropping it would widen the subject's reach.
+                previous.tenant_scope.clone(),
+            )
+            .await
+        {
+            // Nothing was removed by this run: nothing to restore.
+            if !removed {
+                if caller.is_closed() {
+                    report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+                }
+                return Err(StepError::NothingHeld(error));
+            }
+            // The subject now holds no such role. Put the previous
+            // binding back, and report both results.
+            let restore = self
+                .assign(
+                    subject_kind,
+                    role_id,
+                    subject_id,
+                    previous.resource_id,
+                    previous.inherit,
+                    previous.tenant_scope,
+                )
+                .await;
+            if caller.is_closed() && !holds_binding(&restore) {
+                report_lost_binding(subject_kind, role_id, subject_id, resource_id);
+            }
+            return Err(StepError::Rebind(Box::new(RebindFailure {
+                error,
+                restore,
+            })));
+        }
+        Ok(())
+    }
+
+    /// Whether the server may have carried out a write that failed with `error`.
+    fn outcome_unknown(&self, error: &AxiamError) -> bool {
+        // In a browser the answer to a request of a session that has ended is
+        // discarded and read as a `401`, so it says nothing about the write.
+        #[cfg(target_arch = "wasm32")]
+        if self.client.cookies_of(self.client.session_epoch()).is_err() {
+            return true;
+        }
+        !is_definite_refusal(error)
     }
 
     /// `roles.assign_to_*`, for whichever kind of subject.
@@ -1751,6 +1868,29 @@ enum StepError {
     /// previous binding did. Boxed: two errors side by side would make every
     /// step's `Result` carry them inline (clippy `result_large_err`).
     Rebind(Box<RebindFailure>),
+}
+
+/// Whether the answer to an assign says that the subject holds the binding: it
+/// was made, or the server already had it.
+fn holds_binding(assigned: &Result<(), AxiamError>) -> bool {
+    assigned
+        .as_ref()
+        .map_or_else(AxiamError::is_conflict, |()| true)
+}
+
+/// §27.6.1 (contract 1.76): nobody receives the result of the pair any more, and
+/// it ended without the binding in place, or without knowing. Names what was
+/// bound and nothing else (§7).
+fn report_lost_binding(kind: Subject, role_id: Uuid, subject_id: Uuid, resource_id: Option<Uuid>) {
+    tracing::error!(
+        target: "axiam_sdk::manifest",
+        role_id = %role_id,
+        subject_kind = ?kind,
+        subject_id = %subject_id,
+        resource_id = %resource_id.map_or_else(|| "none".to_owned(), |id| id.to_string()),
+        "apply was dropped and its role rebind ended without the binding in place, or without \
+         knowing: run plan, and look before the next apply"
+    );
 }
 
 /// The two results a failed binding `Update` reports (§27.6.1 item 2).

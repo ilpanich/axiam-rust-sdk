@@ -24,6 +24,7 @@
 //! * Nothing here is retried, on any status, and a `409` is never turned into an
 //!   unlink and re-link.
 
+use crate::wire::NoUrl as _;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -289,7 +290,7 @@ impl AxiamClient {
                 None,
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `POST /api/v1/users/me/federation-links/start` (CONTRACT.md §38) — begin
@@ -324,7 +325,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `POST /api/v1/users/me/federation-links/complete` (CONTRACT.md §38) —
@@ -352,7 +353,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `DELETE /api/v1/users/me/federation-links/{link_id}` (CONTRACT.md §38) —
@@ -403,7 +404,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `POST /api/v1/users/me/federation-links/step-up/complete` (contract
@@ -427,7 +428,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        let wire: StepUpWire = response.json().await.map_err(deser_err)?;
+        let wire: StepUpWire = response.json().await.no_url().map_err(deser_err)?;
         Ok(ProviderLinkStepUp {
             step_up_token: Sensitive::new(wire.step_up_token),
             expires_in_secs: wire.expires_in_secs,
@@ -458,7 +459,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// [`Self::unlink_provider`] with a [`LinkProof`] in place of the password
@@ -492,7 +493,7 @@ impl AxiamClient {
         let response = self
             .offer_send("federation_links.describe_offer", OFFER_PATH, offer)
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `POST /api/v1/auth/federation/link-offer/decline` (contract 1.75) — drop
@@ -532,7 +533,7 @@ impl AxiamClient {
                 Some(&body),
             )
             .await?;
-        response.json().await.map_err(deser_err)
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// One of the two offer routes: public, so a client that is not signed in
@@ -542,7 +543,7 @@ impl AxiamClient {
         operation: &'static str,
         path: &str,
         offer: &Sensitive<String>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.ensure_open()?;
         let body = OfferBody {
             offer: offer.expose(),
@@ -565,7 +566,7 @@ impl AxiamClient {
         if (200..300).contains(&status) {
             return Ok(response);
         }
-        let text = response.text().await.unwrap_or_default();
+        let text = response.text().await.no_url().unwrap_or_default();
         Err(from_management_status(operation, status, text))
     }
 
@@ -578,7 +579,7 @@ impl AxiamClient {
         method: Method,
         path: String,
         body: Option<&B>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.ensure_not_logged_out()?;
         // Only the list is a read; it is refreshed and replayed like one.
         let read = method == Method::GET;
@@ -608,7 +609,7 @@ impl AxiamClient {
         if (200..300).contains(&status) {
             return Ok(response);
         }
-        let text = response.text().await.unwrap_or_default();
+        let text = response.text().await.no_url().unwrap_or_default();
         Err(from_management_status(operation, status, text))
     }
 }

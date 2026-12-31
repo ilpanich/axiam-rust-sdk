@@ -227,6 +227,15 @@ pub(crate) fn redact_userinfo(url: &str) -> String {
 /// a hypothetical `amqpsomething://`.
 pub fn ensure_amqps(amqp_url: &str) -> Result<(), AxiamError> {
     if amqp_url.trim().to_ascii_lowercase().starts_with("amqps://") {
+        // As the parser does, which drops tabs and line breaks first.
+        let url = amqp_url.trim().replace(['\t', '\n', '\r'], "");
+        let after = &url["amqps://".len()..];
+        let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() || host.starts_with(':') {
+            // The parser would read `localhost`, and sign in there as `guest`.
+            return Err(AxiamError::network("invalid AMQP url: it names no host"));
+        }
         return Ok(());
     }
     Err(AxiamError::network(
@@ -265,7 +274,9 @@ pub async fn connect_amqps_with_diagnostics(
     tls.validate()?;
     let uri: AMQPUri = amqp_url
         .parse()
-        .map_err(|e| AxiamError::network(format!("invalid AMQP url: {e}")))?;
+        // The parser's message quotes what it could not read, and the URL holds
+        // the broker password.
+        .map_err(|_| AxiamError::network("invalid AMQP url: it could not be parsed"))?;
     let diagnostics = KexDiagnostics::default();
     let connector = Arc::new(RustlsConnector::from(tls.rustls_config(&diagnostics)?));
 
@@ -318,6 +329,53 @@ pub async fn connect_amqps_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// lapin reads a URL without a host as `localhost`, and signs in there as
+    /// `guest`.
+    #[test]
+    fn a_url_without_a_host_is_refused() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        for url in [
+            "amqps://".to_string(),
+            "amqps:///v".to_string(),
+            "amqps://:5671/v".to_string(),
+            "amqps://\t\n/v".to_string(),
+            format!("amqps://u:{secret}@/v"),
+            format!("amqps://u:{secret}@:5671/v"),
+            format!("amqps://?heartbeat={secret}"),
+        ] {
+            let said = ensure_amqps(&url).expect_err("no host").to_string();
+            assert!(said.contains("names no host"), "another refusal");
+            assert!(!said.contains(&secret), "the URL is quoted");
+        }
+        for url in [
+            "amqps://broker.test/v",
+            "amqps://[::1]:5671",
+            "amqps://u:p@h",
+        ] {
+            ensure_amqps(url).expect("a host is named");
+        }
+    }
+
+    /// The parser's message quotes what it could not read, and a URL holds the
+    /// broker password.
+    #[tokio::test]
+    async fn an_unreadable_url_is_not_quoted() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        for url in [
+            format!("amqps://u:p@broker.test:5671?auth_mechanism={secret}"),
+            format!("amqps://u:p@broker.test:5671?heartbeat={secret}"),
+            format!("amqps://u:{secret}@broker.test:port"),
+        ] {
+            let error = connect_amqps(&url, &AmqpTlsConfig::default())
+                .await
+                .map(drop)
+                .expect_err("not a URL lapin reads");
+            let said = format!("{error} {error:?}");
+            assert!(said.contains("invalid AMQP url"), "another refusal");
+            assert!(!said.contains(&secret), "the URL is quoted");
+        }
+    }
 
     #[test]
     fn amqps_is_accepted_case_insensitively() {

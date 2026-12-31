@@ -176,6 +176,7 @@ impl<'c> ServiceAccounts<'c> {
         };
         let wire: models::RotateSecretResponseWire =
             self.client.management_send(call, None::<&()>).await?;
+        self.client.drop_token_of(sa_id);
         Ok(models::RotateSecretResponse::from(wire))
     }
 

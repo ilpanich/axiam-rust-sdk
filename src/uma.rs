@@ -33,6 +33,7 @@
 //! silently offering one as a PAT — a ticket is bound to the `client_id` that
 //! minted it, and a user token names no client to bind to.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -427,6 +428,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| AxiamError::Network {
                 message: format!("uma ticket exchange request failed: {e}"),
                 source: Some(Box::new(e)),
@@ -439,10 +441,11 @@ impl AxiamClient {
             return Err(oauth2_error_or_fallback(response).await);
         }
 
-        let wire: RptResponseWire = response.json().await.map_err(|e| AxiamError::Network {
-            message: format!("failed to parse RPT response: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+        let wire: RptResponseWire = response
+            .json()
+            .await
+            .no_url()
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse RPT response", e))?;
 
         Ok(RequestingPartyToken {
             access_token: Sensitive::new(wire.access_token),
@@ -458,7 +461,7 @@ impl AxiamClient {
         path: &str,
         pat: &Sensitive<String>,
         body: Option<&B>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)
@@ -504,10 +507,11 @@ impl AxiamClient {
         if !response.status().is_success() {
             return Err(oauth2_error_or_fallback(response).await);
         }
-        response.json().await.map_err(|e| AxiamError::Network {
-            message: format!("failed to parse UMA response: {e}"),
-            source: Some(Box::new(e)),
-        })
+        response
+            .json()
+            .await
+            .no_url()
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse UMA response", e))
     }
 }
 

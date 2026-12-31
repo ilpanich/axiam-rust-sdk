@@ -29,6 +29,7 @@
 //! held as [`serde_json::Value`] precisely so there is nothing to normalize
 //! through.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -105,6 +106,12 @@ pub struct WebauthnCredential {
     pub name: String,
     /// `"passkey"` or `"security_key"`, as the server classified it.
     pub credential_type: String,
+    /// The signature algorithm by name (`ES256`, `EdDSA`, `RS256`, …; an open
+    /// set, so any other string is possible). `None` while it is not recorded,
+    /// and from a server older than contract 1.76 (§27.18 (d)). Read-only: no
+    /// policy depends on it.
+    #[serde(default)]
+    pub algorithm: Option<String>,
     /// RFC 3339 timestamp of enrolment.
     pub created_at: String,
     /// RFC 3339 timestamp of the last successful assertion, if there has been
@@ -336,6 +343,7 @@ impl AxiamClient {
             200 | 201 => http_response
                 .json::<WebauthnCredential>()
                 .await
+                .no_url()
                 .map_err(deser_err),
             status => Err(map_error_response(status, http_response).await),
         }
@@ -442,7 +450,7 @@ impl AxiamClient {
             .await?;
         match response.status().as_u16() {
             200 => {
-                let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
+                let wire: ChallengeWire = response.json().await.no_url().map_err(deser_err)?;
                 Ok(WebauthnChallenge {
                     challenge: wire.challenge,
                     state_token: Sensitive::new(wire.state_token),
@@ -499,7 +507,8 @@ impl AxiamClient {
 
         match http_response.status().as_u16() {
             200 => {
-                let wire: SetupLoginSuccessWire = http_response.json().await.map_err(deser_err)?;
+                let wire: SetupLoginSuccessWire =
+                    http_response.json().await.no_url().map_err(deser_err)?;
                 // Same triple, same call as `mfa_setup_confirm` and every
                 // other login completion (§24.3 rule 2).
                 absorb_session_cookies(self, sign_in, wire.user.as_ref()).await?;
@@ -523,10 +532,12 @@ impl AxiamClient {
         Self::read_challenge(response).await
     }
 
-    async fn read_challenge(response: reqwest::Response) -> Result<WebauthnChallenge, AxiamError> {
+    async fn read_challenge(
+        response: crate::wire::Response,
+    ) -> Result<WebauthnChallenge, AxiamError> {
         match response.status().as_u16() {
             200 => {
-                let wire: ChallengeWire = response.json().await.map_err(deser_err)?;
+                let wire: ChallengeWire = response.json().await.no_url().map_err(deser_err)?;
                 Ok(WebauthnChallenge {
                     challenge: wire.challenge,
                     state_token: Sensitive::new(wire.state_token),
@@ -563,7 +574,7 @@ impl AxiamClient {
 
         match http_response.status().as_u16() {
             200 => {
-                let wire: LoginWire = http_response.json().await.map_err(deser_err)?;
+                let wire: LoginWire = http_response.json().await.no_url().map_err(deser_err)?;
                 // The server sets the same axiam_access/axiam_refresh/axiam_csrf
                 // triple here as it does on a password login, so adoption is
                 // the same call.
@@ -590,7 +601,7 @@ impl AxiamClient {
         &self,
         path: &str,
         body: &B,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         self.send_current(self.webauthn_request(path, body))
             .await
             .map_err(|e| AxiamError::Network {
@@ -640,7 +651,7 @@ impl AxiamClient {
         path: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let request = self
             .http()
             .post(self.url(path))

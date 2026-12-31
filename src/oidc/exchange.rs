@@ -6,6 +6,7 @@
 //! **query** parameter on `/oauth2/*` (note 2) — never in the form body —
 //! alongside the unconditional §5 `X-Tenant-ID` header.
 
+use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -347,7 +348,10 @@ pub struct SsoCompleteResult {
 /// `OAuth2ErrorResponse`-shaped body becomes [`AxiamError::oauth_protocol_error`]
 /// (CONTRACT.md §12.3 rule 3); anything else falls back to the generic
 /// [`AxiamError::from_http_status`] mapping.
-pub(crate) async fn oauth2_error_or_fallback(response: reqwest::Response) -> AxiamError {
+pub(crate) async fn oauth2_error_or_fallback(
+    response: impl Into<crate::wire::Response>,
+) -> AxiamError {
+    let response = response.into();
     let status = response.status().as_u16();
     // CONTRACT.md §12.1 rule 3: a `3xx` answer to an `/oauth2/*` POST is a
     // `NetworkError`, whatever its body says. The status is checked *before*
@@ -369,6 +373,7 @@ pub(crate) async fn oauth2_error_or_fallback(response: reqwest::Response) -> Axi
     let text = response
         .text()
         .await
+        .no_url()
         .unwrap_or_else(|_| "no response body".to_string());
     if let Ok(body) = serde_json::from_str::<OAuth2ErrorResponseWire>(&text)
         && !body.error.is_empty()
@@ -387,7 +392,10 @@ pub(crate) async fn oauth2_error_or_fallback(response: reqwest::Response) -> Axi
     AxiamError::from_http_status(status, text)
 }
 
-pub(crate) fn network_err(context: &str, e: reqwest::Error) -> AxiamError {
+pub(crate) fn network_err(
+    context: &str,
+    e: impl std::error::Error + Send + Sync + 'static,
+) -> AxiamError {
     AxiamError::Network {
         message: format!("{context}: {e}"),
         source: Some(Box::new(e)),
@@ -660,6 +668,7 @@ impl AxiamClient {
             .form(form)
             .send()
             .await
+            .no_url()
             .map_err(|e| network_err("token request failed", e))?;
 
         if !response.status().is_success() {
@@ -668,7 +677,8 @@ impl AxiamClient {
         response
             .json::<TokenResponseWire>()
             .await
-            .map_err(|e| network_err("failed to parse token response", e))
+            .no_url()
+            .map_err(|e| crate::rest::auth::decode_err("failed to parse token response", e))
     }
 
     /// Convert a `TokenResponse` into an [`OidcTokenSet`], validating any
@@ -762,6 +772,7 @@ impl AxiamClient {
             .form(&form)
             .send()
             .await
+            .no_url()
             .map_err(|e| network_err(&format!("{op} request failed"), e))?;
 
         if !response.status().is_success() {
@@ -783,7 +794,7 @@ impl AxiamClient {
         op: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let url = self
             .base_url()
             .join(path)
@@ -799,7 +810,7 @@ impl AxiamClient {
         op: &str,
         body: &B,
         sign_in: Option<&SignIn>,
-    ) -> Result<reqwest::Response, AxiamError> {
+    ) -> Result<crate::wire::Response, AxiamError> {
         let request = self
             .http()
             .post(url)
@@ -817,6 +828,7 @@ impl AxiamClient {
             let message = response
                 .text()
                 .await
+                .no_url()
                 .unwrap_or_else(|_| "no response body".to_string());
             return Err(AxiamError::from_http_status(status, message));
         }
@@ -1049,10 +1061,10 @@ impl AxiamClient {
             )
             .await?;
 
-        let wire: IntrospectionResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse introspect response", e))?;
+        let wire: IntrospectionResponseWire =
+            response.json().await.no_url().map_err(|e| {
+                crate::rest::auth::decode_err("failed to parse introspect response", e)
+            })?;
 
         Ok(IntrospectionResult {
             active: wire.active,
@@ -1154,10 +1166,10 @@ impl AxiamClient {
             .post_federation_json(SSO_START_PATH, "sso_start", &body, None)
             .await?;
 
-        let wire: OidcStartResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse sso_start response", e))?;
+        let wire: OidcStartResponseWire =
+            response.json().await.no_url().map_err(|e| {
+                crate::rest::auth::decode_err("failed to parse sso_start response", e)
+            })?;
 
         Ok(SsoStartResult {
             authorize_url: wire.authorize_url,
@@ -1204,10 +1216,9 @@ impl AxiamClient {
             .post_federation_json(SSO_CALLBACK_PATH, "sso_complete", &body, Some(&sign_in))
             .await?;
 
-        let wire: SsoLoginSuccessResponseWire = response
-            .json()
-            .await
-            .map_err(|e| network_err("failed to parse sso_complete response", e))?;
+        let wire: SsoLoginSuccessResponseWire = response.json().await.no_url().map_err(|e| {
+            crate::rest::auth::decode_err("failed to parse sso_complete response", e)
+        })?;
 
         // Addendum judgment call 16 / §4 + §3: mark the session authenticated
         // by running the *same* post-login sync login()/verify_mfa() run —
