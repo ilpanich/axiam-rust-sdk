@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-31
+
 ### Changed
 
 - **Contract 1.76** (AXIAM 1.9.0): re-vendored `CONTRACT.md`, `openapi.json`,
@@ -22,6 +24,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `..Default::default()` needs the new field.
 - A `service_accounts().rotate_secret()` of the account this client is signed in as drops the kept
   service-account token, which ended with the old secret; the next call needs a new sign-in.
+
+- Draw the new consumer test keys at run time
+
+- Keep the browser test servers to their own targets and routes
+
+- Do not print the logout URL, it holds the ID token
+
+- Say that AXIAM asks before it signs a person out
+
+- Correct the rebind, replace and namespace statements
+
+- re-vendor CONTRACT.md (cancelled rebind, close and sign-out)
+
+- Describe contract 1.76 in the README, CHANGELOG and examples
+
+- Cover the rest of the browser tests contract 1.76 requires
+
+- re-vendor contract 1.76 and regenerate the management surface
+
+- Put the doc of assign back on assign
+
+- Say that an apparent sign-out leaves the session alive
+
+- re-vendor openapi.json and management-registry.json
+
+- Bump taiki-e/install-action from 2.91.4 to 2.91.9
 
 ### Fixed
 
@@ -111,6 +139,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session is given up after 30 seconds, and a retry after a `503` or `429` no longer panics.
 - The browser example fell back to a password login only for an error text that no longer exists.
 
+- Do not quote the value a JSON decoder stopped at
+
+- Send the three public operations without a session
+
+- No URL in request errors, cancel_delete sent once
+
+- Contract rules for redirects, broker hosts and decode errors
+
+- Follow a redirect only within the origin
+
+- Keep the export token and the broker password out of errors
+
+- Return the bodies of the two exports
+
+- Run one plan or apply of a client at a time
+
+- A 409 to a blind restore does not show the binding stays
+
+- Hide the lock report's addresses in Debug and add TemplateKind::as_str
+
+- Read an absent X-CSRF-Token as no token
+
+- Log why a token was refused and keep the 500 body terse
+
+- Log a rebind nobody receives, restore only an unknown removal
+
+- Keep the wasm crate compiling natively
+
+- Do not tell an unauthenticated caller why a token was refused
+
+- Discard a body that names another tenant (contract 1.76)
+
+- Finish a role rebind when apply is dropped
+
+- Tell an ended session and a stale CSRF token from a denial
+
+- Make browser sessions work without a readable token
+
 ### Added
 
 - `TemplateKind::as_str()`, for the `kind` the template operations take.
@@ -120,6 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AxiamWasmClient.withIds(baseUrl, orgId, tenantId)` builds a client that can renew an expired one
   then (`AxiamClient::restore_session` and `SessionUser` in the crate, `wasm32` only). The result of
   a sign-in has `mfaSetupRequired` when the tenant demands a second factor the account does not have.
+
+- Apply the client-side clauses of contract 1.76
 
 ### Documentation
 
