@@ -685,6 +685,12 @@ def wire_directions(reg: dict[str, Any]) -> dict[str, set[str]]:
     return out
 
 
+# Secrets of a schema that only appears *inside* a request body, which the registry does not
+# name: it lists top-level fields only. CONTRACT.md §5.2 rule 4: the proofs of a `factor_proof`
+# are secrets. The parent's wire twin holds this one's.
+NESTED_SECRETS = {"FactorProof": {"state_token", "totp_code"}}
+
+
 def sensitive_map(reg: dict[str, Any]) -> dict[str, set[str]]:
     """schema name -> the fields §27.5 requires wrapped."""
     out: dict[str, set[str]] = {}
@@ -698,6 +704,8 @@ def sensitive_map(reg: dict[str, Any]) -> dict[str, set[str]]:
                 out.setdefault(op["response"]["schema"].lstrip("[]"), set()).update(
                     op["sensitive_response_fields"]
                 )
+    for name, fields in NESTED_SECRETS.items():
+        out.setdefault(name, set()).update(fields)
     return out
 
 
@@ -816,6 +824,8 @@ def emit_models(reg: dict[str, Any], types: Types) -> str:
     names = closure(reg, types)
     secrets = sensitive_map(reg)
     directions = wire_directions(reg)
+    for name in NESTED_SECRETS:
+        directions.setdefault(name, set()).add("request")
     projections = projection_map(reg)
     out: list[str] = [BANNER, """
 //! Request and response types for the CONTRACT §27 management surface.
@@ -1236,6 +1246,9 @@ def emit_sensitive_struct(
     out.append(f"pub(crate) struct {wire} {{")
     for ident, rename, ty, is_secret, _ in fields:
         wty = ty.replace("Sensitive<String>", "String") if is_secret else ty
+        nested = ty.removeprefix("Option<").removesuffix(">")
+        if nested in NESTED_SECRETS:
+            wty = wty.replace(nested, f"{nested}Wire")
         if rename:
             out.append(f'    #[serde(rename = "{rename}")]')
         if wty.startswith("Option<"):
@@ -1267,7 +1280,10 @@ def emit_sensitive_struct(
         out.append(f"    fn from(v: &{rname}) -> Self {{")
         out.append("        Self {")
         for ident, _, ty, is_secret, _ in fields:
-            if not is_secret:
+            nested = ty.removeprefix("Option<").removesuffix(">")
+            if nested in NESTED_SECRETS:
+                out.append(f"            {ident}: v.{ident}.as_ref().map({nested}Wire::from),")
+            elif not is_secret:
                 # `.clone()` on a `Copy` field is what `clone_on_copy` fires on.
                 accessor = f"v.{ident}" if types.is_copy(ty) else f"v.{ident}.clone()"
                 out.append(f"            {ident}: {accessor},")

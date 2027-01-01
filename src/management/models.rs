@@ -2477,18 +2477,54 @@ pub struct EncryptedExport {
 /// `None` is left unchanged, and is omitted from the wire request entirely
 /// rather than sent as `null` (§27.4 rule 5). Construct it with
 /// `..Default::default()`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// This type carries secret material (§27.5), so the field is
+/// \[`Sensitive`\](crate::Sensitive) and the type derives neither `Serialize`
+/// nor `Deserialize`. Read the secret with `.expose()`, deliberately, at the
+/// point you need it.
+#[derive(Debug, Clone, Default)]
 pub struct FactorProof {
     /// The authenticator's answer to that challenge.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<serde_json::Value>,
     /// The `state_token` of `POST /api/v1/auth/webauthn/step-up/start`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_token: Option<String>,
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub state_token: Option<Sensitive<String>>,
     /// A code of the account's authenticator app. Each works once, so the one
     /// used to sign in does not.
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub totp_code: Option<Sensitive<String>>,
+}
+
+/// Wire twin of [`FactorProof`] -- plain strings, private, never logged.
+///
+/// Not `Debug`: it holds the plaintext the public type wraps (§7 rule 1).
+#[derive(Clone, Serialize, Default, Deserialize)]
+pub(crate) struct FactorProofWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totp_code: Option<String>,
+    pub(crate) response: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) totp_code: Option<String>,
+}
+
+impl From<&FactorProof> for FactorProofWire {
+    fn from(v: &FactorProof) -> Self {
+        Self {
+            response: v.response.clone(),
+            state_token: v
+                .state_token
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+            totp_code: v
+                .totp_code
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+        }
+    }
 }
 
 /// What the server does when an interceptor does not produce a usable reply —
@@ -4056,7 +4092,7 @@ pub(crate) struct OidcAuthorizeRequestWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) current_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) factor_proof: Option<FactorProof>,
+    pub(crate) factor_proof: Option<FactorProofWire>,
     pub(crate) nonce: String,
     pub(crate) redirect_uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4071,7 +4107,7 @@ impl From<&OidcAuthorizeRequest> for OidcAuthorizeRequestWire {
                 .current_password
                 .as_ref()
                 .map(crate::management::error::expose_for_wire),
-            factor_proof: v.factor_proof.clone(),
+            factor_proof: v.factor_proof.as_ref().map(FactorProofWire::from),
             nonce: v.nonce.clone(),
             redirect_uri: v.redirect_uri.clone(),
             state: v.state.clone(),
@@ -8332,6 +8368,10 @@ mod wire_twin_tests {
             (
                 "CreateWebhookRequestWire",
                 crate::sensitive::implements_debug!(super::CreateWebhookRequestWire),
+            ),
+            (
+                "FactorProofWire",
+                crate::sensitive::implements_debug!(super::FactorProofWire),
             ),
             (
                 "GeneratedCaCertificateWire",

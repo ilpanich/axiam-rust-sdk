@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing was sent. Effect and scopes are now compared; a difference is an `Update`, applied as
   revoke then grant, and `Outcome::GrantUpdateFailed` says when the role holds neither. A tenant
   with existing drift sees writes on its next `apply`.
+- `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run
   `cargo clippy` (build scripts of a pull request).
