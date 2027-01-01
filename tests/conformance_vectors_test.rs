@@ -347,3 +347,51 @@ mod manifest_grants {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// reactor_events (§22.2, §22.3): the verifier. The loop, the tenant and the nonce
+// are `src/amqp/reactor/runtime.rs`, `conformance_reactor_events`.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "amqp")]
+mod reactor_events {
+    use super::*;
+    use axiam_sdk::amqp::reactor::verify_event_bytes;
+    use base64::Engine;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reactor_events_vectors() {
+        let shared = group("reactor_events");
+        let key = hex(text(shared, "subkey_hex"));
+        let now = chrono::DateTime::from_timestamp(shared["now"].as_i64().unwrap(), 0).unwrap();
+        for case in cases("reactor_events") {
+            let name = text(case, "name");
+            let mut body = Vec::new();
+            for part in case["body_parts"].as_array().unwrap() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(text(part, "b64"))
+                    .unwrap();
+                for _ in 0..part["repeat"].as_u64().unwrap() {
+                    body.extend_from_slice(&bytes);
+                }
+            }
+            let verified = verify_event_bytes(&body, &key, now, chrono::Duration::seconds(300));
+            match (text(case, "expect"), case["refused_at"].as_str()) {
+                ("handle", _) => assert!(verified.is_ok(), "{name}: {verified:?}"),
+                // The runtime's checks: the message itself is sound.
+                ("refuse", Some("tenant" | "nonce")) => {
+                    assert!(verified.is_ok(), "{name}: {verified:?}");
+                }
+                ("refuse", _) => assert!(verified.is_err(), "{name} was accepted"),
+                (other, _) => panic!("{name}: unknown expect {other}"),
+            }
+        }
+    }
+}

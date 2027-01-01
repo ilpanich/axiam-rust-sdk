@@ -977,6 +977,20 @@ own panic reaches the runtime unchanged so nothing is published.
 See [`examples/reactor/`](examples/reactor/) for a complete three-hook reactor with
 graceful shutdown and a telemetry hook.
 
+#### What a delivery goes through (contract 1.77)
+
+A body of more than 1 MiB, or nested more than 128 levels deep, is refused before anything of it is
+parsed. The MAC is then checked over **the received bytes** (the body with the signature's value
+replaced by `null`), and the body is decoded once: one object, no top-level name twice, `payload` an
+object. Then `key_version`, the tenant, freshness and the nonce. A refusal at any step publishes
+nothing, calls no handler, settles the delivery without requeue and logs one warning. A handler that
+panics or outlives `timeout_ms` publishes nothing either, and the runtime goes on. An application with
+its own transport calls `amqp::reactor::verify_event_bytes`; `verify_event` (a decoded `Value`)
+serializes the event again and is not for received messages.
+
+On `grant.pre_assign` read `payload.grantee_kind` and **deny a value you do not know**, as the
+example's handler does.
+
 #### The five hookable events, and their allow-lists
 
 | Event | Mutable | Complete allow-list | Default failure policy |

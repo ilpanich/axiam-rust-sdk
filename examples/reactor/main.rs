@@ -197,22 +197,23 @@ async fn screen_login(event: ReactorEvent) -> ReactorDecision {
     ReactorDecision::allow()
 }
 
-/// `grant.pre_assign` is veto-only: it can refuse a role assignment, and it
-/// cannot rewrite one.
+/// `grant.pre_assign` is veto-only: it can refuse a change to who holds what,
+/// and it cannot rewrite one. `grantee_kind` says which change is asked about,
+/// and a kind this reactor does not know is refused (CONTRACT.md §22.5): an
+/// approval of a change it did not understand is no approval.
 #[reactor_handler("grant.pre_assign")]
 async fn four_eyes(event: ReactorEvent) -> ReactorDecision {
-    let actor = event.payload.get("actor_id").and_then(|v| v.as_str());
-    let subject = event.payload.get("subject_id").and_then(|v| v.as_str());
-    let role = event
-        .payload
-        .get("role")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-
-    if role == "admin" && actor.is_some() && actor == subject {
-        return ReactorDecision::deny("admin cannot be self-granted; needs a second approver");
+    let text = |key: &str| event.payload.get(key).and_then(|v| v.as_str());
+    match text("grantee_kind") {
+        Some("user") if text("actor_id").is_some() && text("actor_id") == text("user_id") => {
+            ReactorDecision::deny("a role cannot be self-granted; needs a second approver")
+        }
+        Some(
+            "user" | "service_account" | "group" | "role" | "group_members" | "role_scope"
+            | "deny_removal" | "permission_action" | "resource_parent" | "scope_name",
+        ) => ReactorDecision::allow(),
+        _ => ReactorDecision::deny("unknown grantee_kind"),
     }
-    ReactorDecision::allow()
 }
 
 fn cost_center_for(sub: &str) -> String {

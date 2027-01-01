@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing was sent. Effect and scopes are now compared; a difference is an `Update`, applied as
   revoke then grant, and `Outcome::GrantUpdateFailed` says when the role holds neither. A tenant
   with existing drift sees writes on its next `apply`.
+- **Reactor (§22.2, §22.3, §22.10).** The MAC was checked over the event serialized again, so a
+  genuine event with a number or an escape that `serde_json` writes differently was refused; it is now
+  checked over the received bytes. Events above 1 MiB or 128 levels are refused before parsing, a
+  top-level name twice is refused, and a handler that panics before it returns its future no longer
+  ends the consumer. New: `amqp::reactor::verify_event_bytes`. The sample `grant.pre_assign` handler
+  denies a `grantee_kind` it does not know.
 - `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run

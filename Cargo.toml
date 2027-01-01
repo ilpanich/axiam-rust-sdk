@@ -225,7 +225,10 @@ serde = { version = "1", features = ["derive"] }
 # event payload in the order it arrived. Neither verifies over a `Value`'s
 # re-serialization of an AuthzRequest or AuditEventMessage. The one place that
 # needs sorted keys, an audit event's `metadata`, sorts them explicitly.
-serde_json = { version = "1", features = ["preserve_order"] }
+# `unbounded_depth` (contract 1.77, CONTRACT.md §22.3): a reactor event may nest 128 levels, and
+# serde_json's own limit stops one short. Only the decoder that has already bounded the depth
+# switches the limit off; everything else keeps it.
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 url = "2"
 tracing = { version = "0.1", optional = true }
@@ -234,6 +237,8 @@ tracing = { version = "0.1", optional = true }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+# The conformance vectors carry raw bytes; also for `--features amqp`, which alone has no base64.
+base64 = "0.23"
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
 tokio-test = "0.4"
