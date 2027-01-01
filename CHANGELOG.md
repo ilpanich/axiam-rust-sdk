@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Contract 1.77** (AXIAM 1.10.0): re-vendored `CONTRACT.md`, `openapi.json`,
+  `management-registry.json`, `proto/` and the test vectors (now with
+  `testdata/conformance-vectors.json`), and regenerated the management surface (218 operations,
+  with `audit.verify` and `audit.verify_system`). Response members that a server older than 1.10.0
+  omits decode as absent (`Option`).
+- **Breaking.** Because the server now has defaults for them, `CreateCertificateRequest::key_algorithm`
+  and `validity_days`, `SignCertificateCsrRequest::validity_days` and `CreatePgpKeyRequest::algorithm`
+  are `Option`. Leaving one out works only against a server that implements contract 1.77. A struct
+  literal of a generated model can also need a new member (`factor_proof`, `callback_config_id`, `iss`,
+  `idp_entity_id`, `extra_acs_urls`).
+
 ### Security
 
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.

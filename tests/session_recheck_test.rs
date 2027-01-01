@@ -153,6 +153,7 @@ async fn resetting_mfa_with_a_password_is_sent_once() {
 async fn a_federation_authorize_with_a_password_is_sent_once() {
     sent_once("/oidc/authorize", async |c| {
         let body = OidcAuthorizeRequest {
+            factor_proof: None,
             config_id: Uuid::new_v4(),
             current_password: Some(password()),
             nonce: Uuid::new_v4().to_string(),
@@ -168,6 +169,8 @@ async fn a_federation_authorize_with_a_password_is_sent_once() {
 async fn a_federation_callback_with_its_state_is_sent_once() {
     sent_once("/oidc/callback", async |c| {
         let body = OidcCallbackRequest {
+            callback_config_id: None,
+            iss: None,
             code: "c".into(),
             config_id: Uuid::new_v4(),
             nonce: Uuid::new_v4().to_string(),

@@ -53,6 +53,7 @@ impl UserInfoService for StubUserInfoService {
             return Err(Status::unauthenticated("token expired"));
         }
         Ok(Response::new(WireGetUserInfoResponse {
+            email_verified: None,
             sub: self.sub.clone(),
             tenant_id: self.tenant_id.clone(),
             org_id: self.org_id.clone(),
@@ -285,6 +286,7 @@ async fn grpc_get_user_info_unavailable_maps_to_network_error() {
 #[test]
 fn generated_userinfo_message_and_model_derives() {
     let resp = WireGetUserInfoResponse {
+        email_verified: None,
         sub: "s".to_string(),
         tenant_id: "t".to_string(),
         org_id: "o".to_string(),

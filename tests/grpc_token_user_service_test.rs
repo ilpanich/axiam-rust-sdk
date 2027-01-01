@@ -220,6 +220,7 @@ impl UserService for StubUserService {
             return Err(Status::not_found("user not found"));
         }
         Ok(Response::new(UserResponse {
+            email_verified: None,
             id: req.user_id,
             tenant_id: req.tenant_id,
             username: "alice".into(),

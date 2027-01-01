@@ -195,6 +195,8 @@ fn pem() -> String {
 
 fn saml_config() -> models::CreateFederationConfigRequest {
     models::CreateFederationConfigRequest {
+        extra_acs_urls: None,
+        idp_entity_id: None,
         allow_sha1_signatures: None,
         allow_tenant_inheritance: None,
         allowed_algorithms: None,
@@ -243,6 +245,8 @@ async fn the_two_new_federation_members_are_sent_only_when_set() {
     client
         .federation()
         .create_config(&models::CreateFederationConfigRequest {
+            extra_acs_urls: None,
+            idp_entity_id: None,
             allow_sha1_signatures: Some(true),
             idp_metadata_signing_cert_pem: Some(cert.clone()),
             ..saml_config()

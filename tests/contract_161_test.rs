@@ -61,12 +61,12 @@ fn generate(user_id: Option<&str>) -> models::CreateCertificateRequest {
     models::CreateCertificateRequest {
         cert_type: models::CertificateType::User,
         issuer_ca_id: example_id(),
-        key_algorithm: models::KeyAlgorithm::Ed25519,
+        key_algorithm: Some(models::KeyAlgorithm::Ed25519),
         metadata: None,
         subject: "ada".into(),
         subject_alt_names: None,
         user_id: user_id.map(str::to_string),
-        validity_days: 90,
+        validity_days: Some(90),
     }
 }
 
@@ -78,7 +78,7 @@ fn sign(user_id: Option<&str>) -> models::SignCertificateCsrRequest {
         metadata: None,
         subject_alt_names: None,
         user_id: user_id.map(str::to_string),
-        validity_days: 90,
+        validity_days: Some(90),
     }
 }
 
