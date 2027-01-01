@@ -21,6 +21,10 @@ name: SonarQube
 # Pull requests from forks get no OIDC token from GitHub, so the job is skipped
 # for them; same-repository PRs are analysed and decorated.
 
+# This job holds `id-token: write`, so it runs no code of the checkout. The Rust
+# analyzer would run `cargo clippy` (build scripts and proc macros of the pull
+# request) unless told not to; sdk-ci-rust.yml's clippy job is the gate for those findings.
+
 on:
   workflow_call:
 
@@ -77,5 +81,6 @@ jobs:
           args: >
             -Dsonar.organization=${{ steps.auth.outputs.organization }}
             -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
+            -Dsonar.rust.clippy.enabled=false
             -Dsonar.rust.lcov.reportPaths=lcov.info
             ${{ steps.target.outputs.args }}
