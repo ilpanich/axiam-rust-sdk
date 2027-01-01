@@ -168,6 +168,14 @@ pub enum Outcome {
         /// Whether the previous assignment was restored.
         restore: Result<(), String>,
     },
+    /// A grant's `Update` failed after the old grant had been revoked
+    /// (§27.6.1 item 5): the role now holds **neither** the old nor the new
+    /// grant. Where the old one was a deny, access is wider than before. Run
+    /// `apply` again: it plans a `Create`.
+    GrantUpdateFailed {
+        /// Why the new grant was refused.
+        error: String,
+    },
     /// The step was never attempted, because an earlier one failed.
     NotAttempted,
 }
@@ -233,7 +241,8 @@ impl ApplyReport {
             .find_map(|(action, outcome)| match outcome {
                 Outcome::Failed(message) => Some((action, message.as_str())),
                 Outcome::Conflict { message, .. } => Some((action, message.as_str())),
-                Outcome::BindingUpdateFailed { error, .. } => Some((action, error.as_str())),
+                Outcome::BindingUpdateFailed { error, .. }
+                | Outcome::GrantUpdateFailed { error } => Some((action, error.as_str())),
                 _ => None,
             })
     }

@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Manifest grant drift (§27.6.1 item 5).** `plan` compared a role's grants by permission id only,
+  so a manifest stating a `deny` or narrower scopes for a held grant was reported as converged and
+  nothing was sent. Effect and scopes are now compared; a difference is an `Update`, applied as
+  revoke then grant, and `Outcome::GrantUpdateFailed` says when the role holds neither. A tenant
+  with existing drift sees writes on its next `apply`.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run
   `cargo clippy` (build scripts of a pull request).

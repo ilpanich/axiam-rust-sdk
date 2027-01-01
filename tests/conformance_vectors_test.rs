@@ -1,0 +1,349 @@
+//! CONTRACT.md §34.21 (contract 1.77): every case of every group of
+//! `testdata/conformance-vectors.json` that binds this SDK, through its public entry points.
+//! The file is vendored unchanged; its keys are test keys and nothing of it is shipped.
+//! An unknown group or `expect` value fails the test.
+
+#![cfg(feature = "rest")]
+#![allow(clippy::too_many_lines)]
+
+mod management_support;
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use management_support::logged_in_client;
+
+/// Read at run time, so that no test key or token is compiled into an artifact.
+static VECTORS: LazyLock<Value> = LazyLock::new(|| {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/conformance-vectors.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read the vectors"))
+        .expect("the vectors are JSON")
+});
+
+fn group(name: &str) -> &'static Value {
+    &VECTORS["groups"][name]
+}
+
+fn cases(name: &str) -> &'static [Value] {
+    group(name)["cases"].as_array().expect("cases")
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("no string {key} in {value}"))
+}
+
+#[test]
+fn every_group_is_known() {
+    // `reactor_events` runs here and, whole, in `src/amqp/reactor/runtime.rs`, which is where
+    // the consumer loop is.
+    const KNOWN: [&str; 13] = [
+        "jws",
+        "dpop_algorithms",
+        "url_policy",
+        "authz_limits",
+        "manifest_grants",
+        "reactor_events",
+        "management_ids",
+        "second_factor",
+        "introspection",
+        "possession",
+        "revocation_feed",
+        "guard_input",
+        "mailed_links",
+    ];
+    assert_eq!(VECTORS["contract"], json!("1.77"));
+    for name in VECTORS["groups"].as_object().expect("groups").keys() {
+        assert!(KNOWN.contains(&name.as_str()), "unknown group {name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// manifest_grants (§27.6.1 item 5)
+// ---------------------------------------------------------------------------
+
+mod manifest_grants {
+    use super::*;
+    use axiam_sdk::management::manifest::{
+        Change, GrantSpec, ManagementManifest, Outcome, PermissionSpec, ResourceSpec, RoleSpec,
+        ScopeSpec, Target,
+    };
+    use axiam_sdk::management::models::PermissionEffect;
+    use management_support::{EXAMPLE_ID, TENANT_ID};
+
+    const NOW: &str = "2026-08-26T00:00:00Z";
+
+    fn page(items: Vec<Value>) -> ResponseTemplate {
+        let total = items.len();
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"items": items, "total": total, "offset": 0, "limit": 200}))
+    }
+
+    async fn get(server: &MockServer, route: String, answer: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
+
+    async fn run(case: &Value, drop_apply: bool) {
+        let shared = group("manifest_grants");
+        let (role_id, permission_id) = (text(shared, "role_id"), text(shared, "permission_id"));
+        let scope_ids = &shared["scopes"];
+        let name = text(case, "name");
+        let server = MockServer::start().await;
+        let client = logged_in_client(&server).await;
+
+        let permission = json!({
+            "id": permission_id, "tenant_id": TENANT_ID, "action": "document:read",
+            "description": "Read", "created_at": NOW, "updated_at": NOW,
+        });
+        let resource = json!({
+            "id": EXAMPLE_ID, "tenant_id": TENANT_ID, "name": "documents",
+            "resource_type": "collection", "parent_id": null, "metadata": {},
+            "created_at": NOW, "updated_at": NOW,
+        });
+        let scopes: Vec<Value> = ["read", "write"]
+            .iter()
+            .map(|s| {
+                json!({"id": scope_ids[s], "tenant_id": TENANT_ID, "resource_id": EXAMPLE_ID,
+                       "name": s, "description": s, "created_at": NOW, "updated_at": NOW})
+            })
+            .collect();
+        let role = json!({
+            "id": role_id, "tenant_id": TENANT_ID, "name": "Editor", "description": "Edits",
+            "is_global": false, "created_at": NOW, "updated_at": NOW,
+        });
+        let held: Vec<Value> = match &case["held"] {
+            Value::Null => Vec::new(),
+            held => vec![
+                json!({"effect": held["effect"], "scope_ids": held["scope_ids"],
+                                "scopes": [], "permission": permission}),
+            ],
+        };
+        get(&server, "/api/v1/resources".into(), page(vec![resource])).await;
+        get(
+            &server,
+            format!("/api/v1/resources/{EXAMPLE_ID}/scopes"),
+            ResponseTemplate::new(200).set_body_json(scopes),
+        )
+        .await;
+        get(
+            &server,
+            "/api/v1/permissions".into(),
+            page(vec![permission.clone()]),
+        )
+        .await;
+        get(&server, "/api/v1/roles".into(), page(vec![role])).await;
+        get(&server, "/api/v1/groups".into(), page(vec![])).await;
+        get(&server, "/api/v1/users".into(), page(vec![])).await;
+        let grants = format!("/api/v1/roles/{role_id}/permissions");
+        get(
+            &server,
+            grants.clone(),
+            ResponseTemplate::new(200).set_body_json(held),
+        )
+        .await;
+        for list in ["users", "groups"] {
+            get(
+                &server,
+                format!("/api/v1/roles/{role_id}/{list}"),
+                ResponseTemplate::new(200).set_body_json(json!([])),
+            )
+            .await;
+        }
+        for request in case["requests"].as_array().unwrap() {
+            let status = request["answer"].as_u64().unwrap() as u16;
+            let error = match status {
+                404 => "not_found",
+                _ => "authorization_denied",
+            };
+            let answer = match status {
+                204 => ResponseTemplate::new(204),
+                _ => ResponseTemplate::new(status)
+                    .set_body_json(json!({"error": error, "message": "refused"})),
+            };
+            let answer = if drop_apply && request["method"] == json!("DELETE") {
+                answer.set_delay(Duration::from_millis(300))
+            } else {
+                answer
+            };
+            Mock::given(method(text(request, "method")))
+                .and(path(text(request, "path")))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+
+        let stated = &case["stated"];
+        let mut grant = GrantSpec::allow("read");
+        grant.effect = stated["effect"].as_str().map(|effect| match effect {
+            "allow" => PermissionEffect::Allow,
+            "deny" => PermissionEffect::Deny,
+            other => panic!("{name}: unknown effect {other}"),
+        });
+        if let Some(scopes) = stated["scopes"].as_array() {
+            grant = grant.scoped_to(scopes.iter().map(|s| s.as_str().unwrap()));
+        }
+        let manifest = ManagementManifest::new()
+            .with_resource(
+                ResourceSpec::new("docs", "documents", "collection")
+                    .with_scope(ScopeSpec::new("read", "read", "read"))
+                    .with_scope(ScopeSpec::new("write", "write", "write")),
+            )
+            .with_permission(PermissionSpec::new("read", "document:read", "Read"))
+            .with_role(RoleSpec::new("editor", "Editor", "Edits").granting(grant));
+
+        let plan = client.manifest().plan(&manifest).await.expect("plan");
+        let planned = plan
+            .actions
+            .iter()
+            .find(|a| a.target == Target::RoleGrant)
+            .expect("a grant action");
+        let expected = match text(case, "plan") {
+            "NoChange" => Change::NoChange,
+            "Update" => Change::Update,
+            "Create" => Change::Create,
+            other => panic!("{name}: unknown plan {other}"),
+        };
+        assert_eq!(planned.change, expected, "{name}: {}", planned.summary);
+
+        if drop_apply {
+            let running = client.clone();
+            let apply = tokio::spawn(async move { running.manifest().apply(&manifest).await });
+            while !writes(&server, &grants)
+                .await
+                .iter()
+                .any(|w| w.0.starts_with("DELETE"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            apply.abort();
+            assert!(apply.await.unwrap_err().is_cancelled());
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let sent = writes(&server, &grants).await;
+            assert!(
+                sent.iter().any(|w| w.0.starts_with("POST")),
+                "{name}: {sent:?}"
+            );
+            return;
+        }
+
+        let report = client.manifest().apply(&manifest).await.expect("apply");
+        let outcome = report
+            .steps
+            .iter()
+            .find(|(a, _)| a.target == Target::RoleGrant)
+            .map(|(_, o)| o)
+            .expect("a grant outcome");
+
+        let sent = writes(&server, &grants).await;
+        let wanted = case["requests"].as_array().unwrap();
+        assert_eq!(sent.len(), wanted.len(), "{name}: {sent:?}");
+        for ((line, body), request) in sent.iter().zip(wanted) {
+            let expected_line = format!("{} {}", text(request, "method"), text(request, "path"));
+            assert_eq!(line, &expected_line, "{name}");
+            if let Some(expected) = request.get("body") {
+                assert_eq!(normalized(body), normalized(expected), "{name}");
+            }
+        }
+        match text(case, "role_holds") {
+            "held" => assert!(
+                matches!(outcome, Outcome::Unchanged | Outcome::Failed(_)),
+                "{name}: {outcome:?}"
+            ),
+            "stated" => assert!(
+                matches!(outcome, Outcome::Updated | Outcome::Created),
+                "{name}: {outcome:?}"
+            ),
+            "neither" => assert!(
+                matches!(outcome, Outcome::GrantUpdateFailed { .. }),
+                "{name}: {outcome:?}"
+            ),
+            other => panic!("{name}: unknown role_holds {other}"),
+        }
+
+        // §27.9: with the server holding what was sent, a second plan is all NoChange.
+        if matches!(text(case, "role_holds"), "stated") {
+            let (_, body) = sent.last().expect("a grant was sent");
+            Mock::given(method("GET"))
+                .and(path(grants))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                    "effect": body["effect"].as_str().unwrap_or("allow"),
+                    "scope_ids": body["scope_ids"].as_array().cloned().unwrap_or_default(),
+                    "scopes": [], "permission": permission,
+                }])))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let again = client.manifest().plan(&manifest).await.expect("plan");
+            let grant = again.actions.iter().find(|a| a.target == Target::RoleGrant);
+            assert_eq!(grant.map(|a| a.change), Some(Change::NoChange), "{name}");
+        }
+    }
+
+    /// The writes made on the role's grants, as `VERB path` and the JSON body.
+    async fn writes(server: &MockServer, grants: &str) -> Vec<(String, Value)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().starts_with(grants) && r.method.as_str() != "GET")
+            .map(|r| {
+                (
+                    format!("{} {}", r.method.as_str(), r.url.path()),
+                    serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+                )
+            })
+            .collect()
+    }
+
+    /// §27.6.1: once the revoke has been sent, a dropped `apply` still grants.
+    #[tokio::test]
+    async fn a_dropped_apply_still_grants_after_its_revoke() {
+        let case = cases("manifest_grants")
+            .iter()
+            .find(|c| c["name"] == json!("allow_to_deny"))
+            .unwrap();
+        run(case, true).await;
+    }
+
+    /// `scope_ids` as a set, omitted is empty, an omitted effect is allow (the group's note).
+    fn normalized(body: &Value) -> (String, String, Vec<String>) {
+        let mut scopes: Vec<String> = body["scope_ids"]
+            .as_array()
+            .map(|a| a.iter().map(|s| s.as_str().unwrap().to_owned()).collect())
+            .unwrap_or_default();
+        scopes.sort();
+        (
+            body["permission_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            body["effect"].as_str().unwrap_or("allow").to_owned(),
+            scopes,
+        )
+    }
+
+    #[tokio::test]
+    async fn manifest_grants_vectors() {
+        for case in cases("manifest_grants") {
+            // `GrantSpec::scopes` is a `Vec`: an empty list is "not stated" (§27.6.1 item 5).
+            match case["needs"].as_str() {
+                None | Some("scopes") => run(case, false).await,
+                Some("an empty list that differs from none") => {}
+                Some(other) => panic!("unknown needs {other}"),
+            }
+        }
+    }
+}

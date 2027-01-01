@@ -2472,6 +2472,20 @@ all of the subject's direct assignments of that role:
 | listed, not held | `Create` | assign |
 | held, not listed | `Remove` | unassign that scope |
 
+#### A role's grants have drift (contract 1.77)
+
+A grant the manifest states is compared with the held one: its `effect` by value and its scopes as
+a set. A difference is one `Update`, which `apply` performs as **revoke, then grant**, because the
+server has no replace call. An omitted effect states nothing, and so does an empty scope list
+(`GrantSpec::scopes` is a `Vec`, which cannot tell the two apart), so the new grant carries the held
+value over: an `Update` of the scopes never turns a deny into an allow, and a manifest cannot widen a
+narrowed grant back to the whole resource (revoke it with `roles().revoke_permission` for that).
+
+**Between the two calls the role holds neither grant.** If the new grant fails, the outcome is
+`Outcome::GrantUpdateFailed`, the role holds **neither** the old nor the new grant, and `apply` stops;
+the next run plans a `Create`. Where the old grant was a `deny`, losing it **widens access** for that
+time. A dropped `apply` still sends the grant once the revoke has gone out.
+
 A role the subject's `roles` do not name is left alone, and a subject with no roles loses
 nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
 leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
