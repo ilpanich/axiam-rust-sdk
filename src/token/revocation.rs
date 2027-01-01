@@ -20,8 +20,9 @@
 //!
 //! * **Default off.** Nothing polls unless a caller attaches one.
 //! * **Never on the request path.** [`RevocationFeed::is_revoked`] answers from
-//!   the cached set and, at most, starts a refresh whose result the *next*
-//!   caller sees. A verify never waits on a network fetch.
+//!   the held set and, at most, starts one background fetch whose result the
+//!   *next* caller sees. Only until the first attempt has ended does a caller
+//!   wait, on that same fetch and no longer than its timeout.
 //! * **Never fail closed.** An unreachable feed, a non-`200`, a body that does
 //!   not parse, an `alg` this build does not know — every one of them behaves
 //!   exactly as no feed at all. Not as an empty list: an empty list asserts
@@ -35,12 +36,12 @@
 
 use crate::wire::NoUrl as _;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::watch;
 
 use crate::error::AxiamError;
 use crate::time::{Duration, Instant};
@@ -74,12 +75,27 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// worse than a guard that admits all of them and says the feed is unusable.
 pub const MAX_ENTRIES: usize = 100_000;
 
-/// The feed document, as published.
+/// The fetch's own bound, over connect, headers and body (§10.4 rule 2).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a document without a `ttl` is held.
+const DEFAULT_TTL_SECS: u64 = 900;
+
+/// The longest a `Retry-After` or `Cache-Control: max-age` postpones the next
+/// poll, so that a header cannot switch the feed off.
+const MAX_POSTPONE: Duration = Duration::from_secs(900);
+
+/// Failures in a row before they are reported once (§10.4 rule 2).
+const REPORT_AFTER: u32 = 3;
+
+/// The feed document, as published. A document without `revoked` is unusable:
+/// an empty list asserts that nothing has been revoked (§10.4 rule 3).
 #[derive(Debug, serde::Deserialize)]
 struct FeedDocument {
     alg: String,
-    #[serde(default)]
     revoked: Vec<String>,
+    #[serde(default)]
+    ttl: Option<u64>,
 }
 
 /// What the poller currently believes, and when it last learned it.
@@ -89,8 +105,23 @@ struct FeedState {
     /// an empty set, and is why this is an `Option` rather than a bare
     /// `HashSet`.
     entries: Option<HashSet<String>>,
-    last_success: Option<Instant>,
-    last_attempt: Option<Instant>,
+    /// When `entries` age out: the document's `ttl` after the last good fetch.
+    expires_at: Option<Instant>,
+    /// Sent as `If-None-Match`, with the `ttl` a `304` renews.
+    etag: Option<(String, Duration)>,
+    next_attempt: Option<Instant>,
+    /// An attempt has ended, whatever its outcome.
+    attempted: bool,
+    failures: u32,
+    /// The fetch under way: `true` once it has ended.
+    inflight: Option<watch::Receiver<bool>>,
+}
+
+impl FeedState {
+    fn held(&self) -> Option<&HashSet<String>> {
+        let fresh = self.expires_at.is_none_or(|at| Instant::now() < at);
+        self.entries.as_ref().filter(|_| fresh)
+    }
 }
 
 /// A poller for one deployment's revocation feed.
@@ -102,15 +133,12 @@ pub struct RevocationFeed {
     inner: Arc<FeedInner>,
 }
 
+#[derive(Clone)]
 struct FeedInner {
     http_client: reqwest::Client,
     feed_url: url::Url,
     poll_interval: Duration,
-    state: RwLock<FeedState>,
-    /// Serializes refreshers, so a burst of guards that all notice the cache
-    /// is stale produces one fetch rather than one each — the same shape as
-    /// `JwksVerifier`'s fetch lock, and for the same reason.
-    fetch_lock: tokio::sync::Mutex<()>,
+    state: Arc<Mutex<FeedState>>,
 }
 
 impl std::fmt::Debug for RevocationFeed {
@@ -123,7 +151,10 @@ impl std::fmt::Debug for RevocationFeed {
 }
 
 impl RevocationFeed {
-    /// Poll `{base_url}/oauth2/revocations` on the default interval.
+    /// Poll `{base_url}/oauth2/revocations` on the default interval, with
+    /// `http_client`. A client of your own has to carry your custom CA, the
+    /// TLS 1.3 floor and no redirects beyond the origin; [`Self::for_client`]
+    /// takes the SDK's.
     ///
     /// # Errors
     ///
@@ -142,33 +173,24 @@ impl RevocationFeed {
                 http_client,
                 feed_url,
                 poll_interval: DEFAULT_POLL_INTERVAL,
-                state: RwLock::new(FeedState::default()),
-                fetch_lock: tokio::sync::Mutex::new(()),
+                state: Arc::default(),
             }),
         })
+    }
+
+    /// The feed of `client`'s deployment, fetched with that client's own
+    /// transport: its custom CA and TLS floor, without its session.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn for_client(client: &crate::client::AxiamClient) -> Result<Self, AxiamError> {
+        Self::new(client.http_bare().clone(), client.base_url())
     }
 
     /// Override the poll interval, clamped to [`MIN_POLL_INTERVAL`].
     #[must_use]
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
-        let clamped = interval.max(MIN_POLL_INTERVAL);
-        // The `Arc` is not yet shared at build time in any supported usage, so
-        // rebuilding is cheap and keeps `FeedInner`'s fields immutable —
-        // which is what lets `is_revoked` read them without a lock.
-        let inner = Arc::get_mut(&mut self.inner);
-        match inner {
-            Some(inner) => inner.poll_interval = clamped,
-            None => {
-                let old = &self.inner;
-                self.inner = Arc::new(FeedInner {
-                    http_client: old.http_client.clone(),
-                    feed_url: old.feed_url.clone(),
-                    poll_interval: clamped,
-                    state: RwLock::new(FeedState::default()),
-                    fetch_lock: tokio::sync::Mutex::new(()),
-                });
-            }
-        }
+        Arc::make_mut(&mut self.inner).poll_interval = interval.max(MIN_POLL_INTERVAL);
         self
     }
 
@@ -187,76 +209,213 @@ impl RevocationFeed {
     /// Has this session been revoked, as far as this poller knows?
     ///
     /// `false` whenever the answer is not a confident yes — a feed never
-    /// fetched, unreachable, malformed, or simply not listing this session.
-    /// The caller admits the request in all of those cases, which is §10.4
-    /// rule 3 and is the whole reason the feature is safe to turn on.
+    /// fetched, unreachable, malformed, aged out, or simply not listing this
+    /// session. The caller admits the request in all of those cases, which is
+    /// §10.4 rule 3 and is the whole reason the feature is safe to turn on.
     ///
-    /// Never blocks on the network. If the cache is older than the poll
-    /// interval this starts a refresh and answers from what it currently has;
-    /// the refreshed set is what the next caller sees.
+    /// When a poll is due this starts one background fetch, unless one is
+    /// running, and answers from the held set at once. Before the first
+    /// attempt has ended it waits for that fetch, which is bounded by 5 s.
     pub async fn is_revoked(&self, sid: &str) -> bool {
-        self.refresh_if_stale().await;
-        let state = self.inner.state.read().await;
-        state
-            .entries
-            .as_ref()
+        let first = {
+            let mut state = self.state();
+            let due = state.next_attempt.is_none_or(|at| Instant::now() >= at);
+            let flight = due.then(|| self.join_flight(&mut state));
+            flight
+                .or_else(|| state.inflight.clone())
+                .filter(|_| !state.attempted)
+        };
+        if let Some(flight) = first {
+            ended(flight).await;
+        }
+        self.state()
+            .held()
             .is_some_and(|set| set.contains(&Self::entry_for(sid)))
     }
 
-    /// Fetch now, whatever the interval says. For tests and for a caller that
-    /// wants the first poll to have happened before it starts serving.
+    /// Fetch now, whatever the interval says, or wait for the fetch under way.
+    /// For tests and for a caller that wants the first poll to have happened
+    /// before it starts serving.
     pub async fn refresh(&self) {
-        let _guard = self.inner.fetch_lock.lock().await;
-        let fetched = self.fetch().await;
-        let mut state = self.inner.state.write().await;
-        state.last_attempt = Some(Instant::now());
-        if let Some(entries) = fetched {
-            state.entries = Some(entries);
-            state.last_success = Some(Instant::now());
-        }
-        // On failure the previous set is deliberately left in place. It ages
-        // out with `last_success` rather than being dropped on the first
-        // hiccup, so a blip does not un-revoke a session the guard already
-        // knows about.
+        let flight = self.join_flight(&mut self.state());
+        ended(flight).await;
     }
 
-    async fn refresh_if_stale(&self) {
-        let due = {
-            let state = self.inner.state.read().await;
-            match state.last_attempt {
-                None => true,
-                Some(at) => at.elapsed() >= self.inner.poll_interval,
-            }
+    fn state(&self) -> MutexGuard<'_, FeedState> {
+        self.inner.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The fetch under way, or a new one in a task of its own: it belongs to
+    /// the feed, so a caller that goes away does not stop it.
+    fn join_flight(&self, state: &mut FeedState) -> watch::Receiver<bool> {
+        if let Some(flight) = &state.inflight
+            && !*flight.borrow()
+            && flight.has_changed().is_ok()
+        {
+            return flight.clone();
+        }
+        let (done, flight) = watch::channel(false);
+        let feed = Arc::clone(&self.inner);
+        let held_etag = state.etag.clone();
+        let task = async move {
+            let outcome = fetch_bounded(&feed, held_etag.as_ref()).await;
+            record(&feed, outcome);
+            let _ = done.send(true);
         };
-        if due {
-            self.refresh().await;
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::spawn(task);
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(task);
+        state.inflight = Some(flight.clone());
+        flight
     }
+}
 
-    /// One fetch. `None` for every kind of failure, which the caller treats
-    /// identically — see the module docs on why "unusable" must not collapse
-    /// into "empty".
-    async fn fetch(&self) -> Option<HashSet<String>> {
-        let response = self
-            .inner
-            .http_client
-            .get(self.inner.feed_url.clone())
-            .send()
-            .await
-            .no_url()
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+async fn ended(mut flight: watch::Receiver<bool>) {
+    let _ = flight.wait_for(|done| *done).await;
+}
+
+/// One good answer: a new set, or `None` for a `304` that renews the held one.
+struct Fetched {
+    entries: Option<HashSet<String>>,
+    ttl: Duration,
+    etag: Option<String>,
+    max_age: Option<Duration>,
+}
+
+/// Why a fetch gave nothing, and how long the server asked to be left alone.
+struct Failed {
+    reason: &'static str,
+    retry_after: Option<Duration>,
+}
+
+impl From<&'static str> for Failed {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            retry_after: None,
         }
-        let document: FeedDocument = response.json().await.no_url().ok()?;
-        if document.alg != SUPPORTED_ALG {
-            return None;
-        }
-        if document.revoked.len() > MAX_ENTRIES {
-            return None;
-        }
-        Some(document.revoked.into_iter().collect())
     }
+}
+
+/// Apply an attempt's outcome. A failure leaves the held set in place: it ages
+/// out with its `ttl` rather than being dropped on the first hiccup, so a blip
+/// does not un-revoke a session the guard already knows about.
+fn record(feed: &FeedInner, outcome: Result<Fetched, Failed>) {
+    let mut state = feed.state.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    let postpone = match outcome {
+        Ok(fetched) => {
+            if state.failures >= REPORT_AFTER {
+                tracing::info!(target: "axiam_sdk::revocation", "the revocation feed answers again");
+            }
+            state.failures = 0;
+            if let Some(entries) = fetched.entries {
+                state.entries = Some(entries);
+                state.etag = fetched.etag.map(|etag| (etag, fetched.ttl));
+            }
+            state.expires_at = now.checked_add(fetched.ttl);
+            fetched.max_age
+        }
+        Err(failed) => {
+            state.failures = state.failures.saturating_add(1);
+            if state.failures == REPORT_AFTER {
+                tracing::warn!(
+                    target: "axiam_sdk::revocation",
+                    reason = failed.reason,
+                    "the revocation feed failed three times in a row; guards keep the held set until \
+                     it ages out, then behave as without the feed"
+                );
+            }
+            failed.retry_after
+        }
+    };
+    let wait = postpone
+        .unwrap_or_default()
+        .min(MAX_POSTPONE)
+        .max(feed.poll_interval);
+    state.next_attempt = now.checked_add(wait);
+    state.attempted = true;
+}
+
+/// On wasm32 there is no tokio timer, so the request carries the bound itself.
+async fn fetch_bounded(
+    feed: &FeedInner,
+    held_etag: Option<&(String, Duration)>,
+) -> Result<Fetched, Failed> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::timeout(FETCH_TIMEOUT, fetch(feed, held_etag))
+            .await
+            .unwrap_or_else(|_| Err("the fetch timed out".into()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    fetch(feed, held_etag).await
+}
+
+/// One fetch. Every kind of failure leaves the feed as it was — see the module
+/// docs on why "unusable" must not collapse into "empty".
+async fn fetch(
+    feed: &FeedInner,
+    held_etag: Option<&(String, Duration)>,
+) -> Result<Fetched, Failed> {
+    use reqwest::header;
+
+    let mut request = feed.http_client.get(feed.feed_url.clone());
+    #[cfg(target_arch = "wasm32")]
+    {
+        request = request.timeout(FETCH_TIMEOUT);
+    }
+    if let Some((etag, _)) = held_etag {
+        request = request.header(header::IF_NONE_MATCH, etag);
+    }
+    let response = request
+        .send()
+        .await
+        .no_url()
+        .map_err(|_| Failed::from("the request failed"))?;
+    let text =
+        |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok());
+    let max_age = text(header::CACHE_CONTROL).and_then(|value| {
+        value.split(',').find_map(|directive| {
+            let seconds = directive.trim().strip_prefix("max-age=")?;
+            seconds.parse().ok().map(Duration::from_secs)
+        })
+    });
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some((_, ttl)) = held_etag
+    {
+        return Ok(Fetched {
+            entries: None,
+            ttl: *ttl,
+            etag: None,
+            max_age,
+        });
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(Failed {
+            reason: "the status was not 200",
+            retry_after: text(header::RETRY_AFTER).and_then(crate::retry::parse_retry_after),
+        });
+    }
+    let etag = text(header::ETAG).map(str::to_owned);
+    let document: FeedDocument = response
+        .json()
+        .await
+        .no_url()
+        .map_err(|_| Failed::from("the body is no feed document"))?;
+    if document.alg != SUPPORTED_ALG {
+        return Err("the feed's alg is not SHA-256".into());
+    }
+    if document.revoked.len() > MAX_ENTRIES {
+        return Err("the feed has too many entries".into());
+    }
+    Ok(Fetched {
+        entries: Some(document.revoked.into_iter().collect()),
+        ttl: Duration::from_secs(document.ttl.unwrap_or(DEFAULT_TTL_SECS)),
+        etag,
+        max_age,
+    })
 }
 
 #[cfg(test)]

@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   top-level name twice is refused, and a handler that panics before it returns its future no longer
   ends the consumer. New: `amqp::reactor::verify_event_bytes`. The sample `grant.pre_assign` handler
   denies a `grantee_kind` it does not know.
+- **Revocation feed (§10.4 rule 2).** Guards that found the set stale together fetched one after
+  the other and each waited. There is now one background fetch with a 5 s timeout, guards answer
+  from the held set, a cancelled caller does not stop it, and the set ages out after the document's
+  `ttl`. A document without `revoked` is unusable, no longer an empty list. `ETag`, `Retry-After`
+  and `Cache-Control` are honoured, and three failures in a row are logged. New:
+  `RevocationFeed::for_client`.
+- **SSF receiver (§32.7).** The discovery fetch is one flight that a cancelled `verify_set` or
+  `poll` no longer stops or repeats.
 - `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run

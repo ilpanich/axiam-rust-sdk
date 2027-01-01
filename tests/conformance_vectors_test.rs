@@ -395,3 +395,61 @@ mod reactor_events {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// revocation_feed (§10.4 rule 3)
+// ---------------------------------------------------------------------------
+
+mod revocation_feed {
+    use super::*;
+    use axiam_sdk::token::revocation::RevocationFeed;
+
+    async fn answer(server: &MockServer, status: u16, body: &str) {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/oauth2/revocations"))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn revocation_feed_vectors() {
+        let held_sid = text(group("revocation_feed"), "held_sid");
+        let held = json!({"alg": "SHA-256", "issued_at": 1_798_761_600_i64, "ttl": 900,
+                          "revoked": [RevocationFeed::entry_for(held_sid)]})
+        .to_string();
+        for case in cases("revocation_feed") {
+            let name = text(case, "name");
+            match text(case, "set") {
+                "replaced" | "kept" => {}
+                other => panic!("{name}: unknown set {other}"),
+            }
+            let server = MockServer::start().await;
+            answer(&server, 200, &held).await;
+            let base = url::Url::parse(&server.uri()).unwrap();
+            let feed = RevocationFeed::new(reqwest::Client::new(), &base).unwrap();
+            feed.refresh().await;
+            assert!(feed.is_revoked(held_sid).await, "{name}: the held set");
+            answer(
+                &server,
+                case["status"].as_u64().unwrap() as u16,
+                text(case, "body"),
+            )
+            .await;
+            feed.refresh().await;
+            for sid in case["revoked"].as_array().unwrap() {
+                assert!(
+                    feed.is_revoked(sid.as_str().unwrap()).await,
+                    "{name}: {sid}"
+                );
+            }
+            for sid in case["admitted"].as_array().unwrap() {
+                assert!(
+                    !feed.is_revoked(sid.as_str().unwrap()).await,
+                    "{name}: {sid}"
+                );
+            }
+        }
+    }
+}

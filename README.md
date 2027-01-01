@@ -504,12 +504,18 @@ use axiam_sdk::token::revocation::RevocationFeed;
 let verifier = JwksVerifier::new(http.clone(), &base_url)?
     .expect_tenant_id(tenant_uuid)
     .expect_audience("axiam:user")
-    .with_revocation_feed(RevocationFeed::new(http, &base_url)?);
+    .with_revocation_feed(RevocationFeed::for_client(&client)?);
 ```
 
 **It is not a control, and every property follows from that.** It is off unless you
 attach one. It is never consulted over the network on the request path — `verify` reads
-a cached set and, at most, starts a refresh whose result the *next* caller sees. And it
+the held set and, when a poll is due, starts **one** background fetch whose result the *next*
+caller sees; only until the first attempt has ended do callers wait, all on that fetch and for no
+longer than its 5 s timeout. The held set ages out after the document's `ttl`, `ETag`,
+`Retry-After` and `Cache-Control: max-age` are honoured, and three failures in a row are logged
+once (`tracing` target `axiam_sdk::revocation`). `for_client` fetches with the client's own
+transport, custom CA included; `new` takes a `reqwest::Client` of yours, whose TLS is then your
+responsibility. And it
 **never fails closed**: an unreachable feed, a non-`200`, a body that does not parse, or
 an `alg` this build does not know all behave exactly as no feed at all — not as an empty
 list, which would assert that nothing has been revoked and is a guard silently honouring
@@ -2788,7 +2794,9 @@ let mut config = SsfReceiverConfig::new(
 config.access_token_provider = Some(Arc::new(move || Box::pin(fetch_ssf_manage_token())));
 let receiver = SsfReceiver::new(&client, config)?;
 
-// Push: verify, then answer 202 — or 400 {"err": reason.push_error_code()} for a
+// Push: FIRST compare the request's `Authorization` header with the one you configured on the
+// stream, and answer 401 otherwise — an anonymous body is not worth a verification.
+// Then verify, and answer 202 — or 400 {"err": reason.push_error_code()} for a
 // refusal. An error with no `set_failure_reason` (the JWKS fetch failed) is no
 // verdict on the SET: answer 5xx, so the transmitter retries.
 let event = receiver.verify_set(&body).await?;

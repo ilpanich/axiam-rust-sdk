@@ -350,7 +350,10 @@ pub struct SsfReceiver {
     clock: Clock,
     /// When the SSF configuration fetch last failed: like a failed JWKS fill,
     /// it counts toward the once-a-minute limit (§34.2 P6).
-    discovery_failed_at: Mutex<Option<crate::time::Instant>>,
+    discovery_failed_at: Arc<Mutex<Option<crate::time::Instant>>>,
+    /// Held by the discovery fetch while it runs, so that SETs that need it join it.
+    discovery_lock: Arc<tokio::sync::Mutex<()>>,
+    discovered: Arc<std::sync::OnceLock<String>>,
 }
 
 impl std::fmt::Debug for SsfReceiver {
@@ -433,7 +436,9 @@ impl SsfReceiver {
             replay_store: config.replay_store,
             memory: MemoryReplayStore::default(),
             clock: Clock::default(),
-            discovery_failed_at: Mutex::new(None),
+            discovery_failed_at: Arc::default(),
+            discovery_lock: Arc::default(),
+            discovered: Arc::default(),
         })
     }
 
@@ -465,10 +470,16 @@ impl SsfReceiver {
             .await
     }
 
-    /// [`Self::discover_jwks_uri`], made at most once a minute after a failure
-    /// (§34.2 P6): a SET inside that minute makes no fetch and gets a
-    /// `NetworkError` — no verdict — so an outage is not one fetch per SET.
+    /// The discovery fetch: one flight, in a task of its own, so that a caller
+    /// that cancels neither stops it nor counts as a failure (§32.7). Made at
+    /// most once a minute after a failure (§34.2 P6): a SET inside that minute
+    /// makes no fetch and gets a `NetworkError`, no verdict.
     async fn discover_jwks_uri_limited(&self, discovery_url: &str) -> Result<String, AxiamError> {
+        let url = parse_secure("discovery_url", discovery_url)?;
+        let flight = Arc::clone(&self.discovery_lock).lock_owned().await;
+        if let Some(jwks_uri) = self.discovered.get() {
+            return Ok(jwks_uri.clone());
+        }
         let recent = self
             .discovery_failed_at
             .lock()
@@ -480,45 +491,21 @@ impl SsfReceiver {
                  (CONTRACT.md §34.2 P6)",
             ));
         }
-        let outcome = self.discover_jwks_uri(discovery_url).await;
-        *self
-            .discovery_failed_at
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = outcome.is_err().then(crate::time::Instant::now);
-        outcome
-    }
-
-    async fn discover_jwks_uri(&self, discovery_url: &str) -> Result<String, AxiamError> {
-        let url = parse_secure("discovery_url", discovery_url)?;
-        let response = self
-            .client
-            .http_bare()
-            .get(url)
-            .omit_browser_credentials()
-            .send()
-            .await
-            .no_url()
-            .map_err(|e| AxiamError::network(format!("SSF configuration fetch failed: {e}")))?;
-        if !response.status().is_success() {
-            return Err(AxiamError::from_http_status(
-                response.status().as_u16(),
-                "SSF configuration endpoint returned a non-success status",
-            ));
-        }
-        let doc: Value = response
-            .json()
-            .await
-            .no_url()
-            .map_err(|e| AxiamError::network(format!("SSF configuration parse failed: {e}")))?;
-        if doc.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
-            return Err(AxiamError::network(
-                "the SSF configuration's issuer is not the configured issuer",
-            ));
-        }
-        doc.get("jwks_uri")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| AxiamError::network("the SSF configuration carries no jwks_uri"))
+        let http = self.client.http_bare().clone();
+        let issuer = self.issuer.clone();
+        let failed_at = Arc::clone(&self.discovery_failed_at);
+        let discovered = Arc::clone(&self.discovered);
+        crate::detached::run_detached(async move {
+            let _flight = flight;
+            let outcome = discover_jwks_uri(http, issuer, url).await;
+            *failed_at.lock().unwrap_or_else(|p| p.into_inner()) =
+                outcome.is_err().then(crate::time::Instant::now);
+            if let Ok(jwks_uri) = &outcome {
+                let _ = discovered.set(jwks_uri.clone());
+            }
+            outcome
+        })
+        .await
     }
 
     /// Verify one compact SET (§32.7), in this order, refusing at the first
@@ -862,6 +849,42 @@ impl SsfReceiver {
             unjudged,
         })
     }
+}
+
+async fn discover_jwks_uri(
+    http: reqwest::Client,
+    issuer: String,
+    url: url::Url,
+) -> Result<String, AxiamError> {
+    // The client of the SDK has no timeout of its own for this call.
+    let response = http
+        .get(url)
+        .omit_browser_credentials()
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .no_url()
+        .map_err(|e| AxiamError::network(format!("SSF configuration fetch failed: {e}")))?;
+    if !response.status().is_success() {
+        return Err(AxiamError::from_http_status(
+            response.status().as_u16(),
+            "SSF configuration endpoint returned a non-success status",
+        ));
+    }
+    let doc: Value = response
+        .json()
+        .await
+        .no_url()
+        .map_err(|e| AxiamError::network(format!("SSF configuration parse failed: {e}")))?;
+    if doc.get("issuer").and_then(Value::as_str) != Some(issuer.as_str()) {
+        return Err(AxiamError::network(
+            "the SSF configuration's issuer is not the configured issuer",
+        ));
+    }
+    doc.get("jwks_uri")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| AxiamError::network("the SSF configuration carries no jwks_uri"))
 }
 
 fn parse_secure(label: &str, raw: &str) -> Result<url::Url, AxiamError> {
