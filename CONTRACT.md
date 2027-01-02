@@ -1101,7 +1101,14 @@ verification and for the TLS 1.3 floor. It never claims that such an object cann
 
 | SDK | `https` only | Custom CA: adds or replaces |
 |---|---|---|
-| all eleven | recorded by each SDK with the release that vendors contract 1.77; **not known before** | the same |
+| rust, go, java, kotlin, php | yes | adds (php: replaces where the system has no CA bundle to add to) |
+| typescript | yes | adds to the default roots; in a browser the platform decides |
+| python | yes | adds on REST, JWKS, the revocation feed and AMQP; replaces on gRPC |
+| csharp | yes | adds, on every transport |
+| swift | yes | adds, on every transport |
+| c, cplusplus | yes | depends on the libcurl build: c adds where libcurl has a CA directory and replaces where it has only a bundle file; cplusplus may replace |
+
+"Not known" holds for every release before the one that vendors contract 1.77.
 
 Per-language builder pattern:
 ```
@@ -2708,9 +2715,10 @@ answer to something sent under A.
 24. *(Contract 1.77.)* A's refresh is held, B's login completes, `logout` is called, then A's refresh is
     answered with success: the server receives one logout, and it carries **B's** credentials and B's
     CSRF token. Each kind of sign-in is B once. The same with A's refresh answered after the logout.
-25. *(Contract 1.77.)* `logout` or `close` while a sign-in of several requests (`login_opaque`, its
-    password fallback, a WebAuthn pair, `sso_complete`) is between two of them: no further request of that
-    sign-in is sent, and the client stays signed out or closed.
+25. *(Contract 1.77.)* `logout` or `close` while a sign-in that one call makes with several
+    requests (`login_opaque`, its password fallback, a device login after its discovery) is between two of
+    them: no further request of that sign-in is sent, and the client stays signed out or closed. A WebAuthn
+    or SSO sign-in starts at its finishing call (rule 10).
 
 
 Per-language implementation guidance:
@@ -3431,17 +3439,17 @@ As §21.9 and §21.10: an unrecorded row is not a supported answer, and
 
 | SDK | Polls the revocation feed | Background, one flight, client's CA (1.77) |
 |---|---|---|
-| rust | yes — `RevocationFeed`, attached with `JwksVerifier::with_revocation_feed` | not yet known |
-| typescript | yes — `RevocationFeed`, set as `VerifiableSession.revocationFeed` | not yet known |
-| python | yes — `RevocationFeed`, passed as `JwksVerifier(revocation_feed=…)` | not yet known |
-| go | yes — `RevocationFeed`, attached with `JWKSVerifier.WithRevocationFeed` | not yet known |
-| java | yes — `RevocationFeed`, passed to the three-argument `JwksVerifier` | not yet known |
-| kotlin | yes — `RevocationFeed`, attached with `Builder.revocationFeed` | not yet known |
-| csharp | yes — `RevocationFeed`, passed as `JwksVerifier(revocationFeed:)` | not yet known |
-| php | yes — `RevocationFeed`, passed as the sixth `JwksVerifier` argument | not yet known |
-| swift | yes — `RevocationFeed`, enabled with `AxiamConfig.revocationFeedEnabled` | not yet known |
-| c | yes — `axiam_client_enable_revocation_feed`, off by default | not yet known |
-| cplusplus | yes — `RevocationFeed`, set as `AuthenticatorOptions::revocation_feed` | not yet known |
+| rust | yes — `RevocationFeed`, attached with `JwksVerifier::with_revocation_feed` | yes; honours `ETag` and `Retry-After`; `for_client` shares the client's CA |
+| typescript | yes — `RevocationFeed`, set as `VerifiableSession.revocationFeed` | yes, with the same `customCa`; `Retry-After` is not read |
+| python | yes — `RevocationFeed`, passed as `JwksVerifier(revocation_feed=…)` | yes; one poll is bounded to 10 s |
+| go | yes — `RevocationFeed`, attached with `JWKSVerifier.WithRevocationFeed` | yes |
+| java | yes — `RevocationFeed`, passed to the three-argument `JwksVerifier` | yes; a private CA comes with the `OkHttpClient` given to the feed |
+| kotlin | yes — `RevocationFeed`, attached with `Builder.revocationFeed` | yes; `Retry-After` is not read |
+| csharp | yes — `RevocationFeed`, passed as `JwksVerifier(revocationFeed:)` | yes; honours `ETag` and `Retry-After` |
+| php | yes — `RevocationFeed`, passed as the sixth `JwksVerifier` argument | one flight and the client's CA; polls inline, bounded to 5 s: PHP has no background |
+| swift | yes — `RevocationFeed`, enabled with `AxiamConfig.revocationFeedEnabled` | yes; `Retry-After` is not read |
+| c | yes — `axiam_client_enable_revocation_feed`, off by default | yes; honours `ETag` and `Retry-After` |
+| cplusplus | yes — `RevocationFeed`, set as `AuthenticatorOptions::revocation_feed` | yes, with the CA of the transport given; honours `ETag` and `Retry-After` |
 
 ### §10.3 Sender-constrained tokens over gRPC (contract 1.17, normative)
 
@@ -3817,6 +3825,9 @@ the Ktor `requireScope(...)`, **Swift** `requireScope(_:)`, **C++** `require_sco
    cannot be reflected) is **refused** with `403`, never admitted. **Required tests**, for each of
    `require_auth`, `require_role`, `require_scope` and `require_access` that the SDK offers on a type: a
    base class, an interface and a composed annotation each refuse what the direct declaration refuses.
+   An overriding method that declares no rule of its own keeps the rule of the method it overrides, also in
+   an SDK whose guards stand on methods only (the NestJS guard of TypeScript); required test: an override
+   without a rule refuses what the overridden method refuses.
    **Breaking** where such a route was open: it now refuses. An SDK without guards on types says so in its
    README.
 
@@ -3835,6 +3846,8 @@ the Ktor `requireScope(...)`, **Swift** `requireScope(_:)`, **C++** `require_sco
    that rule 5 documents, whatever the request holds. Input that is not valid UTF-8, or that the SDK's
    JSON or string library refuses, in a header, a cookie, a token or a resource id, is such a refusal
    (`401` for a credential, `400` for a resource id); no exception of a library passes the guard.
+   **Breaking** where a resource id that is not a UUID was sent to the server, or where a guard named the
+   `401` otherwise than `authentication_failed` (PHP: `AuthError`).
    Vectors: `guard_input` of `conformance-vectors.json`.
 
 ---
@@ -8965,6 +8978,11 @@ is not tidiness: a reactor that can bind is a reactor that can bind itself to
 `*.token.pre_issue` and read another tenant's issuance events. Refusing to hold
 that capability at all is cheaper than proving each actor does not misuse it.
 
+**The broker account of a reactor (contract 1.77; for operators, no SDK change).** Each reactor has a
+broker account of its own: no `configure` right, `write` on `amq.default` for the reply, and `read` on its own
+queue only. No other account may read `axiam.reactor.q.*`. An account that may configure or bind can attach a
+queue to another tenant's routing key and read that tenant's events, which AXIAM cannot prevent.
+
 **Reply addressing.** The reply is published back to the reply queue named in
 the delivery's AMQP `reply_to` basic property, echoing the delivery's
 `correlation_id` property — standard AMQP RPC. What the **server** authenticates
@@ -11758,6 +11776,14 @@ synchronous and asynchronous twins ships them for all 162 operations (202 since 
      forbids for the same reason.
    - The `X-Tenant-ID` header of §5 rule 2 is still sent on every request regardless, and
      is **not** a substitute for the path parameter.
+   - **An id taken from the session goes out with that session only (contract 1.77, normative).**
+     Where the id comes from the signed-in session (a claim of its access token) and neither from the
+     configuration nor from an argument, the request is sent only under the credentials of the same
+     session. If a sign-in or `logout` came in between, the call fails client-side with `AuthError`
+     ([§9](#9-single-flight-refresh-guard) rule 8), nothing is sent, and the call is not repeated under
+     the new session; after a `close`, [§18.1](#181-semantics-normative) rule 4 applies. A refresh of the same session is no change.
+     **Required test:** another sign-in between the resolution of the id and the sending: no request
+     arrives; with a configured id or an argument, the request arrives.
 
 4. **Pagination.** Twenty-six operations take `offset`/`limit`/`search` and return the
    envelope `{ items, total, offset, limit }`. An SDK MUST:
@@ -12867,7 +12893,7 @@ that vendors contract 1.50. The C-12 review (§27.14) re-read it from each repos
 | permissions | yes | yes | yes |
 | roles | yes | yes | yes |
 | role → permission grants | yes | yes, reconciled (fixed in C-6) | no; grants only order the apply |
-| drift of a grant's `effect` and scopes (1.77, [§27.6.1](#2761-the-manifest-spec-where-151-makes-it-explicit) item 5) | not yet known | not yet known (`effect` only: no scopes) | not applicable: no grants |
+| drift of a grant's `effect` and scopes (1.77, [§27.6.1](#2761-the-manifest-spec-where-151-makes-it-explicit) item 5) | yes | yes, `effect` only: no scopes | not applicable: no grants |
 | groups | yes | yes | yes |
 | group → role bindings | yes, both shapes | yes, both shapes (C-6) | yes, both shapes (new in C-9, C-10, C-11) |
 | users, user → role bindings | yes, both shapes | no | no |
@@ -18808,8 +18834,8 @@ The column "Vectors" names the group in the file, or says why there is none.
 | (b) Four DPoP algorithms, each bound to its key type; a replay record that outlives the window; `jti` at most 256 bytes | §21.7.2, §21.8 | normative for an SDK that verifies proofs | the list, the margin, `ES384` | the nine that verify proofs | **does not conform** where it accepts another algorithm | `dpop_algorithms` |
 | (c) `https` only, loopback excepted, no opt-out; custom CA; caller-supplied client | §6 | normative, **breaking** | the check at construction and on discovered endpoints; README | all eleven | **does not conform** where it accepts another `http` address | `url_policy`; custom CA and caller's client: a test against a local TLS server, no data |
 | (d) 100 items in a batch, 256 bytes in an action or scope | §11.2 rule 15, §8 | normative | split or refuse; documentation | all eleven | `400` for a longer batch, nothing evaluated | `authz_limits` |
-| (e) Type-level guards are inherited | §11.2 rule 14 | normative, **breaking** | the lookup | Java, PHP; Kotlin and C# check whether they ship such a guard; the others state that they have none | **does not conform** where it reads the direct declaration only | none: it depends on the language's types; required tests in the rule |
-| (f) Guards end in the documented error only; the real method decides the CSRF check | §11.2 rule 16, §3 | normative | the exception paths; the method | all eleven | **does not conform** where another exception escapes | `guard_input`; the method: a test per framework |
+| (e) Type-level guards are inherited, and a method guard holds the overriding method | §11.2 rule 14 | normative, **breaking** | the lookup | Java, PHP; TypeScript for overriding methods (NestJS); Kotlin and C# check whether they ship such a guard; the others state that they have none | **does not conform** where it reads the direct declaration only | none: it depends on the language's types; required tests in the rule |
+| (f) Guards end in the documented error only, `400` for a resource id that is not a UUID; the real method decides the CSRF check | §11.2 rule 16, §3 | normative, **breaking** | the exception paths; the method | all eleven | **does not conform** where another exception escapes | `guard_input`; the method: a test per framework |
 | (g) The revocation feed polls in the background, in one flight, with the client's CA | §10.4 rule 2 | normative where the feed is shipped | the fetch | all eleven | a guard can wait for a slow feed | `revocation_feed` for the matching and the documents; the flight is timing: required tests in §10.4 |
 | (h) A cancelled caller is not a failed fetch | §32.7, §34.2 P6, §10.4 rule 2 | normative | the fetch and the bookkeeping | the seven with §32.7; all eleven for §10.4 | **does not conform** where it counts one | none: timing; required tests in the clauses |
 | (i) Possession is asked of a valid token only | §10.3 rule 5 | normative | the helper | all eleven, where such a helper exists | **does not conform** where the helper reads `cnf` alone | `possession` |
@@ -18830,6 +18856,7 @@ The column "Vectors" names the group in the file, or says why there is none.
 | (x) One audit event is recorded once; limits of an AMQP body | §8 | the first informative, the second normative (SHOULD) | the size check before signing | the seven AMQP SDKs | correct: such a request gets no answer | none: a length |
 | (y) When logout tokens are sent; `session-revoked` per `sid`; subjects of an external exchange; `login_hint`; device-grant replay | §12.7.1, §32.3 rule 14, §15.7, §33.2, §9 | informative | nothing to implement | none | correct | none: server behaviour |
 | (z) A discovery document is held to an issuer the application configured, never to the base URL | §12.3 rule 6 | normative | the comparison, where an expected issuer can be configured | all eleven | **does not conform** where it goes on with another issuer | none: one string comparison; a test with a configured and an unconfigured issuer |
+| (aa) An organization or tenant id taken from the session is sent only under that session's credentials | §27.4 rule 3 | normative | the session's identity is compared when the credentials are attached | all eleven; an SDK that takes these ids from the configuration only has nothing to do | **wrong** where sessions change while calls run: an administrator of two organizations can change the wrong one | none: one comparison; the required test of the rule |
 
 **The vectors.** `conformance-vectors.json` is `{ contract, about, keys, groups }`. Each group is `{ clause,
 cases[] }`, with a `note` where it needs one; members that a group shares stand beside `cases`. A case is
