@@ -192,7 +192,7 @@ impl actix_web::ResponseError for AuthzGuardError {
         // A misconfiguration message is for the operator: it can name internals.
         let message = match self {
             Self::Misconfigured(message) => {
-                tracing::error!(message = %message, "AXIAM guard is misconfigured");
+                tracing::error!(reason = %message, "AXIAM guard is misconfigured");
                 "the server is misconfigured"
             }
             _ => self.message(),
