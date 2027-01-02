@@ -73,6 +73,34 @@ pub struct AuditListSystemFilter {
     pub to: Option<String>,
 }
 
+/// Optional filters for `audit.verify`.
+///
+/// Every field is `None` by default; construct with `..Default::default()`
+/// and set only what you mean to filter on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditVerifyFilter {
+    /// Filter on `from`.
+    pub from: Option<String>,
+    /// Filter on `to`.
+    pub to: Option<String>,
+    /// Filter on `cursor`.
+    pub cursor: Option<String>,
+}
+
+/// Optional filters for `audit.verify_system`.
+///
+/// Every field is `None` by default; construct with `..Default::default()`
+/// and set only what you mean to filter on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditVerifySystemFilter {
+    /// Filter on `from`.
+    pub from: Option<String>,
+    /// Filter on `to`.
+    pub to: Option<String>,
+    /// Filter on `cursor`.
+    pub cursor: Option<String>,
+}
+
 impl<'c> Audit<'c> {
     pub(crate) fn new(client: &'c AxiamClient) -> Self {
         Self {
@@ -185,5 +213,59 @@ impl<'c> Audit<'c> {
         let mut pinned = *self;
         pinned.client = &client;
         collect_pages(start, |p| pinned.list_system(filter, p)).await
+    }
+
+    /// `GET /api/v1/audit-logs/verify`
+    pub async fn verify(
+        &self,
+        filter: &AuditVerifyFilter,
+    ) -> Result<models::AuditVerification, AxiamError> {
+        let mut query: Vec<(&'static str, String)> = Vec::new();
+        if let Some(v) = filter.from.as_deref() {
+            query.push(("from", v.to_string()));
+        }
+        if let Some(v) = filter.to.as_deref() {
+            query.push(("to", v.to_string()));
+        }
+        if let Some(v) = filter.cursor.as_deref() {
+            query.push(("cursor", v.to_string()));
+        }
+        let call = Call {
+            operation: "audit.verify",
+            verb: Verb::Get,
+            path_template: "/api/v1/audit-logs/verify",
+            path: "/api/v1/audit-logs/verify".to_string(),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::AuditVerification>(call, None::<&()>)
+            .await
+    }
+
+    /// `GET /api/v1/audit-logs/system/verify`
+    pub async fn verify_system(
+        &self,
+        filter: &AuditVerifySystemFilter,
+    ) -> Result<models::AuditVerification, AxiamError> {
+        let mut query: Vec<(&'static str, String)> = Vec::new();
+        if let Some(v) = filter.from.as_deref() {
+            query.push(("from", v.to_string()));
+        }
+        if let Some(v) = filter.to.as_deref() {
+            query.push(("to", v.to_string()));
+        }
+        if let Some(v) = filter.cursor.as_deref() {
+            query.push(("cursor", v.to_string()));
+        }
+        let call = Call {
+            operation: "audit.verify_system",
+            verb: Verb::Get,
+            path_template: "/api/v1/audit-logs/system/verify",
+            path: "/api/v1/audit-logs/system/verify".to_string(),
+            query: &query,
+        };
+        self.client
+            .management_send::<_, models::AuditVerification>(call, None::<&()>)
+            .await
     }
 }

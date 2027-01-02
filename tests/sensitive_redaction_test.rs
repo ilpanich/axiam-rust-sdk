@@ -167,3 +167,22 @@ fn from_http_status_403_extracts_action_only_when_resource_id_absent() {
         other => panic!("expected AxiamError::Authz, got: {other:?}"),
     }
 }
+
+/// CONTRACT.md §5.2 rule 4: the proofs of a `factor_proof` are secrets, on the
+/// proof itself and on the request that carries it.
+#[cfg(feature = "rest")]
+#[test]
+fn a_factor_proof_is_redacted() {
+    use axiam_sdk::management::models::FactorProof;
+
+    let proof = FactorProof {
+        totp_code: Some(Sensitive::new("271828".to_string())),
+        state_token: Some(Sensitive::new(FAKE_JWT.to_string())),
+        response: None,
+    };
+    let debug = format!("{proof:?}");
+    assert!(
+        !debug.contains("271828") && !debug.contains("eyJ"),
+        "{debug}"
+    );
+}

@@ -208,6 +208,150 @@ pub fn canonical_event_bytes(body: &serde_json::Value) -> Result<Vec<u8>, EventR
         .map_err(|_| EventRejection::Malformed("body could not be re-serialized"))
 }
 
+/// The limits of an event (§22.3, contract 1.77). They are fixed: there is no
+/// option to raise them.
+const MAX_EVENT_BYTES: usize = 1 << 20;
+const MAX_EVENT_DEPTH: usize = 128;
+
+/// Verify an event **as it was received** and decode it: CONTRACT.md §22.2 and
+/// §22.3 (contract 1.77). This is the check [`reactor_serve`](super::reactor_serve)
+/// runs, for an application that brings its own transport.
+///
+/// In order: size (1 MiB), nesting depth (128 levels), the ending and the MAC
+/// over the received bytes, one decoding, `key_version`, freshness. The event
+/// is never serialized again to check it. The tenant of the event and the
+/// nonce seen-set are the caller's to check: they are state and configuration,
+/// not properties of the message.
+///
+/// # Errors
+/// The first check that fails, as an [`EventRejection`].
+pub fn verify_event_bytes(
+    data: &[u8],
+    signing_key: &[u8],
+    now: DateTime<Utc>,
+    skew: chrono::Duration,
+) -> Result<ReactorEvent, EventRejection> {
+    require_key(signing_key).map_err(|_| EventRejection::EmptySigningKey)?;
+    if data.len() > MAX_EVENT_BYTES {
+        return Err(EventRejection::Malformed("body exceeds 1 MiB"));
+    }
+    if nests_too_deeply(data) {
+        return Err(EventRejection::Malformed(
+            "body is nested more than 128 levels deep",
+        ));
+    }
+    verify_received_mac(data, signing_key)?;
+
+    let object = decode_once(data)?;
+    if !object
+        .get("payload")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(EventRejection::Malformed("payload is not an object"));
+    }
+    let key_version = object
+        .get("key_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or(EventRejection::Malformed(
+            "key_version is absent or invalid",
+        ))?;
+    if key_version < REACTOR_KEY_VERSION {
+        return Err(EventRejection::KeyVersionTooOld(key_version));
+    }
+    let event: ReactorEvent = serde_json::from_value(serde_json::Value::Object(object))
+        .map_err(|_| EventRejection::Malformed("body does not decode as a reactor event"))?;
+    if !is_fresh(event.issued_at, now, skew) {
+        return Err(EventRejection::Stale);
+    }
+    Ok(event)
+}
+
+/// A loop over the bytes, not a recursion: each `{` or `[` outside a string
+/// opens one level.
+fn nests_too_deeply(data: &[u8]) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &byte in data {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > MAX_EVENT_DEPTH {
+                        return true;
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// §22.2 steps 1 to 3: the body ends in the signature member, the signed bytes
+/// are the body with its value replaced by `null`, and the MAC matches.
+fn verify_received_mac(data: &[u8], signing_key: &[u8]) -> Result<(), EventRejection> {
+    const MEMBER: &[u8] = br#","hmac_signature":"#;
+    const DIGITS: usize = 64;
+    let bad = EventRejection::BadSignature;
+    let rest = data.strip_suffix(br#""}"#).ok_or(bad.clone())?;
+    let at = rest.len().checked_sub(DIGITS).ok_or(bad.clone())?;
+    let (head, digits) = rest.split_at(at);
+    let head = head
+        .strip_suffix(b"\"")
+        .filter(|head| head.ends_with(MEMBER))
+        .ok_or(bad.clone())?;
+    let digits = std::str::from_utf8(digits)
+        .ok()
+        .filter(|d| d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or(bad.clone())?;
+    let signed = [head, b"null}"].concat();
+    match verify_payload(signing_key, &signed, digits) {
+        Ok(true) => Ok(()),
+        _ => Err(bad),
+    }
+}
+
+/// §22.2 step 4: one JSON object, nothing after it, no top-level name twice.
+fn decode_once(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, EventRejection> {
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with no name twice")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut object = serde_json::Map::new();
+            while let Some((name, value)) = map.next_entry::<String, serde_json::Value>()? {
+                if object.insert(name, value).is_some() {
+                    return Err(serde::de::Error::custom("a name appears twice"));
+                }
+            }
+            Ok(object)
+        }
+    }
+    let bad = |_| EventRejection::Malformed("body is not one JSON object");
+    let mut decoder = serde_json::Deserializer::from_slice(data);
+    // The depth is already bounded above, and serde_json's own limit stops one level short.
+    decoder.disable_recursion_limit();
+    let object = serde::Deserializer::deserialize_map(&mut decoder, Unique).map_err(bad)?;
+    decoder.end().map_err(bad)?;
+    Ok(object)
+}
+
 /// Verify a delivered event and decode it, in the order §22.3 fixes:
 /// **`key_version`, then the MAC, then freshness** — the fourth check, the
 /// nonce seen-set, is the runtime's rather than this function's, because it is
@@ -215,6 +359,10 @@ pub fn canonical_event_bytes(body: &serde_json::Value) -> Result<Vec<u8>, EventR
 ///
 /// A runtime that hands an unverified payload to user code has already lost:
 /// the handler will act on it, and "we checked afterwards" is not a check.
+///
+/// **Not for a received message** (contract 1.77): it serializes `body` again
+/// to check it, and two JSON libraries do not write the same bytes. Use
+/// [`verify_event_bytes`].
 pub fn verify_event(
     body: &serde_json::Value,
     signing_key: &[u8],

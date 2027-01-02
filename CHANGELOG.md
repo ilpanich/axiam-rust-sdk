@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Contract 1.77** (AXIAM 1.10.0): re-vendored `CONTRACT.md`, `openapi.json`,
+  `management-registry.json`, `proto/` and the test vectors (now with
+  `testdata/conformance-vectors.json`), and regenerated the management surface (218 operations,
+  with `audit.verify` and `audit.verify_system`). Response members that a server older than 1.10.0
+  omits decode as absent (`Option`).
+- **Breaking.** Because the server now has defaults for them, `CreateCertificateRequest::key_algorithm`
+  and `validity_days`, `SignCertificateCsrRequest::validity_days` and `CreatePgpKeyRequest::algorithm`
+  are `Option`. Leaving one out works only against a server that implements contract 1.77. A struct
+  literal of a generated model can also need a new member (`factor_proof`, `callback_config_id`, `iss`,
+  `idp_entity_id`, `extra_acs_urls`).
+
+### Security
+
+- **Ids of the session (§27.4 rule 3, TA-49, R-29).** `opaque_enrollment_for_self` sends the tenant id
+  of a session only under the credentials of that session: when another task signs in or out in
+  between, it fails with `AxiamError::Auth` and sends nothing. The refresh made for a `logout` names the
+  ids of the session it ends. Management calls take their ids from the handle or the configuration.
+- **Manifest grant drift (§27.6.1 item 5).** `plan` compared a role's grants by permission id only,
+  so a manifest stating a `deny` or narrower scopes for a held grant was reported as converged and
+  nothing was sent. Effect and scopes are now compared; a difference is an `Update`, applied as
+  revoke then grant, and `Outcome::GrantUpdateFailed` says when the role holds neither. A tenant
+  with existing drift sees writes on its next `apply`.
+- **Reactor (§22.2, §22.3, §22.10).** The MAC was checked over the event serialized again, so a
+  genuine event with a number or an escape that `serde_json` writes differently was refused; it is now
+  checked over the received bytes. Events above 1 MiB or 128 levels are refused before parsing, a
+  top-level name twice is refused, and a handler that panics before it returns its future no longer
+  ends the consumer. New: `amqp::reactor::verify_event_bytes`. The sample `grant.pre_assign` handler
+  denies a `grantee_kind` it does not know.
+- **Revocation feed (§10.4 rule 2).** Guards that found the set stale together fetched one after
+  the other and each waited. There is now one background fetch with a 5 s timeout, guards answer
+  from the held set, a cancelled caller does not stop it, and the set ages out after the document's
+  `ttl`. A document without `revoked` is unusable, no longer an empty list. `ETag`, `Retry-After`
+  and `Cache-Control` are honoured, and three failures in a row are logged. New:
+  `RevocationFeed::for_client`.
+- **SSF receiver (§32.7).** The discovery fetch is one flight that a cancelled `verify_set` or
+  `poll` no longer stops or repeats.
+- **ES384 (§12.4 rule 1).** Access, ID and logout tokens and SETs signed with a P-384 key now
+  verify; the key's type fixes the one algorithm and the header must name it. DPoP proofs may use
+  `ES384`, a proof `jti` is at most 256 bytes, and its replay record now outlives the proof by 5 s.
+- **Breaking. `https` only (§6).** A plaintext address other than `http` on `localhost`,
+  `127.0.0.0/8` or `[::1]` is refused: `JwksVerifier::new`, `RevocationFeed::new`,
+  `SsfReceiver::new`, the gRPC target and every discovered endpoint included. A gRPC target that
+  is no URL is an error and is no longer handed to the transport.
+- **Introspection (§12.1).** `IntrospectionResult` now has `cnf`, `aud` and `permissions`. A
+  resource server that introspects must apply the binding rule to `cnf` (`CnfClaim::verify`) and
+  compare `aud` with its own. Code that builds the struct itself needs the three fields.
+- **Server numbers and answers.** A huge `interval` or `expires_in` no longer panics the device or
+  CIBA loop, the body of a 5xx from `ciba_poll` is no longer quoted in the error, and a
+  `batch_check` answer with another count than the request is an error (REST and gRPC).
+- **Second factor (§2, §5.2, §24.1, §38.1).** A `403` `step_up_required` with `reason_code`
+  `second_factor` is `AuthzKind::SecondFactorRequired`, no longer `Denied`. New:
+  `SecondFactorProof`, `webauthn_step_up_start`, `mfa_confirm_with_proof`,
+  `webauthn_register_finish_with_proof`, `users().delete_mfa_method_with_proof` and
+  `reset_mfa_with_proof`, and `*_with_factor` for the provider links. A request that carries a
+  `step_up_token` or `factor_proof` is never re-sent after a `401`. A directory account sends its
+  directory password for every factor.
+- **The PAT is the only credential** of a Protection API call (§20.2 rule 1): a signed-in client
+  sent its session cookies and CSRF token with it.
+- **Batch limits (§11.2 rule 15).** `batch_check` splits a list of more than 100 checks (REST and
+  gRPC) and fails as a whole. An AMQP `AuthzRequest` or `AuditEventMessage` over 65536 bytes is
+  refused before it is signed.
+- **Guards** take a resource id only as 8-4-4-4-12: braces, `urn:uuid:` and the form without
+  hyphens are refused. `AuthzGuardError::misconfigured` logs its message and no longer sends it in
+  the `500` body.
+- **Overlapping sign-in and logout (§9 rule 9).** `login_opaque` took its place in the order of
+  sign-ins only after `login/start`: a `logout` in between did not stop it, and it replaced a newer
+  sign-in. It now takes it first, sends neither `login/finish` nor the password of the `optional`
+  fallback once overtaken, and sends nothing on a closed client. An overtaken sign-in of any kind
+  no longer fetches the JWKS.
+- New optional inputs and members: `CallbackReturn` for the `*_with_return` completions (§12.1 rule
+  12e), and `UserInfo::email_verified` on the gRPC `get_user_info` (§1.1 rule 5; code that builds
+  `UserInfo` itself needs the field). Do not recognise a person by an `email` that is not verified.
+- `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
+- `SECURITY.md` states how to report a vulnerability and which releases are supported.
+- CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run
+  `cargo clippy` (build scripts of a pull request).
+
 ## [1.9.0] - 2026-12-31
 
 ### Changed

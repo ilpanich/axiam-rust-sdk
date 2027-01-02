@@ -36,9 +36,15 @@ pub struct UserInfo {
     /// Organization UUID — always present.
     pub org_id: String,
     /// User email. `Some` only when the access token carried the `email` scope.
+    /// Do not recognise a person by it unless `email_verified` is
+    /// `Some(true)`: it may be no more than what the account's holder entered.
     pub email: Option<String>,
     /// Preferred username. `Some` only when the token carried the `profile` scope.
+    /// May be absent although the `profile` scope was granted.
     pub preferred_username: Option<String>,
+    /// Whether the server vouches for `email` (contract 1.77). `None` when the
+    /// server did not say, which is not the same as `Some(false)`.
+    pub email_verified: Option<bool>,
 }
 
 impl From<WireGetUserInfoResponse> for UserInfo {
@@ -49,6 +55,7 @@ impl From<WireGetUserInfoResponse> for UserInfo {
             org_id: wire.org_id,
             email: wire.email,
             preferred_username: wire.preferred_username,
+            email_verified: wire.email_verified,
         }
     }
 }

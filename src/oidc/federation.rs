@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::AxiamError;
 use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
 
-use super::exchange::{SsoCompleteResult, SsoStartResult, network_err};
+use super::exchange::{CallbackReturn, SsoCompleteResult, SsoStartResult, network_err};
 
 /// Path of the public provider-listing endpoint.
 pub const SSO_PROVIDERS_PATH: &str = "/api/v1/auth/federation/providers";
@@ -138,6 +138,10 @@ struct OAuth2StartResponseWire {
 struct OAuth2CallbackRequestWire<'a> {
     state: &'a str,
     code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_config_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -503,9 +507,25 @@ impl AxiamClient {
         &self,
         params: SsoCompleteOauth2Params,
     ) -> Result<SsoCompleteResult, AxiamError> {
+        self.sso_complete_oauth2_with_return(params, CallbackReturn::default())
+            .await
+    }
+
+    /// [`Self::sso_complete_oauth2`] with the provider the browser came back
+    /// from and the `iss` it carried (§12.1 rule 12e).
+    ///
+    /// # Errors
+    /// As [`Self::sso_complete_oauth2`].
+    pub async fn sso_complete_oauth2_with_return(
+        &self,
+        params: SsoCompleteOauth2Params,
+        came_back: CallbackReturn,
+    ) -> Result<SsoCompleteResult, AxiamError> {
         let body = OAuth2CallbackRequestWire {
             state: &params.state,
             code: &params.code,
+            callback_config_id: came_back.callback_config_id.as_deref(),
+            iss: came_back.iss.as_deref(),
         };
         let url = self
             .base_url()

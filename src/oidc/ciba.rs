@@ -529,7 +529,8 @@ impl AxiamClient {
                      (CONTRACT.md §33.1)",
                 )
             })?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url =
+            self.oidc_endpoint_url("backchannel_authentication_endpoint", endpoint, tenant_id)?;
 
         let mut form: Vec<(&'static str, Sensitive<String>)> =
             vec![("client_id", Sensitive::new(auth.client_id.clone()))];
@@ -630,7 +631,7 @@ impl AxiamClient {
             )
             .map_err(PollFailure::terminal)?;
         let url = self
-            .oidc_endpoint_url(endpoint, tenant_id)
+            .oidc_endpoint_url("token_endpoint", endpoint, tenant_id)
             .map_err(PollFailure::terminal)?;
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", CIBA_GRANT_TYPE),
@@ -688,8 +689,12 @@ impl AxiamClient {
                     // P8: on this operation a 5xx is transient whatever its
                     // body, so it maps by status (§2) rather than by `error`.
                     if status >= 500 {
-                        let text = response.text().await.no_url().unwrap_or_default();
-                        let err = AxiamError::from_http_status(status, text);
+                        // The status alone, never the body: §16 hands this
+                        // text to the §19 telemetry sink.
+                        let err = AxiamError::from_http_status(
+                            status,
+                            format!("ciba_poll request failed: HTTP {status}"),
+                        );
                         return Err(Attempt { err, retry_after });
                     }
                     let err = oauth2_error_or_fallback(response).await;
@@ -780,14 +785,17 @@ impl AxiamClient {
             Some(c) => c,
             None => self.oidc_discover().await?,
         };
-        let deadline = initiated.received_at + Duration::from_secs(initiated.expires_in);
+        // Clamped, as the wait below is: the server's numbers must not
+        // overflow the clock.
+        let clamped = |secs: u64| Duration::from_secs(secs).min(crate::MAX_TOLERANCE);
+        let deadline = initiated.received_at + clamped(initiated.expires_in);
         let mut interval = if initiated.interval == 0 {
             DEFAULT_CIBA_INTERVAL_SECS
         } else {
             initiated.interval
         };
         loop {
-            let wait = Duration::from_secs(interval);
+            let wait = clamped(interval);
             if clock.now() + wait >= deadline {
                 return Err(expired_token());
             }
@@ -813,7 +821,9 @@ impl AxiamClient {
                 }
                 Err(PollFailure { err, step }) => match step {
                     Step::Pending | Step::Transient => continue,
-                    Step::SlowDown => interval += CIBA_SLOW_DOWN_INCREMENT_SECS,
+                    Step::SlowDown => {
+                        interval = interval.saturating_add(CIBA_SLOW_DOWN_INCREMENT_SECS);
+                    }
                     Step::Terminal => return Err(err),
                 },
             }

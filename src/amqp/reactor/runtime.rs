@@ -30,7 +30,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{FutureExt, StreamExt};
 use lapin::BasicProperties;
 use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicPublishOptions};
@@ -40,7 +40,7 @@ use uuid::Uuid;
 use crate::amqp::consumer::ReplayGuard;
 use crate::amqp::reactor::protocol::{
     DEFAULT_FRESHNESS_SKEW_SECS, EventRejection, ReactorEvent, ReactorReply, ReplyDecision,
-    queue_name, verify_event,
+    queue_name, verify_event_bytes,
 };
 use crate::amqp::reactor::registry::{ReactorMode, event_spec, events};
 use crate::error::AxiamError;
@@ -550,6 +550,9 @@ pub(crate) struct DispatchContext {
     pub(crate) freshness_skew: chrono::Duration,
     pub(crate) replay: ReplayGuard,
     pub(crate) telemetry: Telemetry,
+    /// The clock the freshness check reads, so that the conformance vectors, which carry
+    /// fixed times, can be run.
+    pub(crate) clock: fn() -> DateTime<Utc>,
 }
 
 /// Verify one delivery, dispatch it to `handler`, and publish the answer.
@@ -563,21 +566,12 @@ where
     F: Fn(ReactorEvent) -> Fut + Send + Sync,
     Fut: Future<Output = ReactorDecision> + Send,
 {
-    let Some(body) = parse_body(delivery.data()) else {
-        tracing::warn!(
-            target: "axiam_sdk::security",
-            "reactor delivery body failed JSON parse; nacking without requeue"
-        );
-        delivery.nack(false).await;
-        return;
-    };
-
-    // §22.3, in order: key_version, MAC, freshness. Only then is anything in
-    // the payload looked at.
-    let event = match verify_event(
-        &body,
+    // §22.3, in order: size, depth, MAC, one decoding, key_version, freshness. Only then is
+    // anything in the payload looked at.
+    let event = match verify_event_bytes(
+        delivery.data(),
         ctx.signing_key.expose(),
-        Utc::now(),
+        (ctx.clock)(),
         ctx.freshness_skew,
     ) {
         Ok(event) => event,
@@ -586,12 +580,6 @@ where
             return;
         }
     };
-
-    // The fourth §22.3 check: the nonce seen-set.
-    if !ctx.replay.check_and_record_nonce(&event.nonce.to_string()) {
-        reject(delivery, &EventRejection::ReplayedNonce.to_string()).await;
-        return;
-    }
 
     // A queue is per-tenant and the subkey is per-tenant, so this can only
     // fire on a misconfiguration — but a reactor answering for a tenant it was
@@ -602,6 +590,12 @@ where
             "event names a different tenant than this reactor is configured for",
         )
         .await;
+        return;
+    }
+
+    // The last §22.3 check: the nonce seen-set.
+    if !ctx.replay.check_and_record_nonce(&event.nonce.to_string()) {
+        reject(delivery, &EventRejection::ReplayedNonce.to_string()).await;
         return;
     }
 
@@ -620,7 +614,9 @@ where
     // resolve to *no reply*, never to a synthesized `allow`.
     let outcome = tokio::time::timeout(
         event.timeout(),
-        AssertUnwindSafe(handler(event.clone())).catch_unwind(),
+        // The call is inside the guarded block too: a handler can panic before it returns
+        // its future.
+        AssertUnwindSafe(async { handler(event.clone()).await }).catch_unwind(),
     )
     .await;
 
@@ -800,10 +796,6 @@ async fn publish_answer<D: ReactorDelivery>(
     }
 }
 
-fn parse_body(data: &[u8]) -> Option<serde_json::Value> {
-    serde_json::from_slice(data).ok()
-}
-
 /// Nack without requeue and log the reason. The reason never carries the
 /// signing key, and never the received or expected MAC.
 async fn reject<D: ReactorDelivery>(delivery: &D, reason: &str) {
@@ -886,6 +878,7 @@ where
         freshness_skew: config.freshness_skew,
         replay: ReplayGuard::new(config.freshness_skew),
         telemetry: config.telemetry,
+        clock: Utc::now,
     };
     let mut shutdown_rx = config.shutdown.as_ref().map(ReactorShutdown::subscribe);
     let mut consecutive_failures: u32 = 0;
@@ -1245,11 +1238,113 @@ mod tests {
             freshness_skew: skew,
             replay: ReplayGuard::new(skew),
             telemetry: Telemetry::default(),
+            clock: Utc::now,
         }
     }
 
     fn intercept_context() -> DispatchContext {
         context(subkey(), ReactorMode::Intercept)
+    }
+
+    /// CONTRACT.md §34.21 (j), §22.13: every case of `reactor_events` through the consume
+    /// loop, in order, with one nonce store. Then more bad messages than any prefetch, a
+    /// handler that panics before it returns its future, one that panics inside it and one
+    /// that hangs, and a genuine event: it is answered, and each delivery was settled once.
+    #[tokio::test]
+    async fn conformance_reactor_events() {
+        use base64::Engine;
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/conformance-vectors.json"
+        );
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let group = &vectors["groups"]["reactor_events"];
+        let hex = group["subkey_hex"].as_str().unwrap();
+        let key: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut ctx = context(key.clone(), ReactorMode::Intercept);
+        ctx.tenant_id = group["tenant_id"].as_str().unwrap().parse().unwrap();
+        ctx.clock = || DateTime::from_timestamp(1_798_761_600, 0).unwrap();
+        assert_eq!(group["now"], serde_json::json!(1_798_761_600));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = counting_handler(Arc::clone(&calls), ReactorDecision::allow());
+        let mut bad = Vec::new();
+        for case in group["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut body = Vec::new();
+            for part in case["body_parts"].as_array().unwrap() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(part["b64"].as_str().unwrap())
+                    .unwrap();
+                for _ in 0..part["repeat"].as_u64().unwrap() {
+                    body.extend_from_slice(&bytes);
+                }
+            }
+            let expect = case["expect"].as_str().unwrap();
+            if expect == "refuse" {
+                bad.push(body.clone());
+            }
+            let delivery = FakeDelivery::new(body);
+            let before = calls.load(Ordering::SeqCst);
+            dispatch_delivery(&delivery, &ctx, &handler).await;
+            let handled = calls.load(Ordering::SeqCst) > before;
+            match expect {
+                "handle" => assert!(handled && delivery.published().len() == 1, "{name}"),
+                "refuse" => {
+                    assert!(!handled && delivery.published().is_empty(), "{name}");
+                    assert_eq!(
+                        delivery.nacked_no_requeue.load(Ordering::SeqCst),
+                        1,
+                        "{name}"
+                    );
+                }
+                other => panic!("{name}: unknown expect {other}"),
+            }
+            let settled = delivery.acked.load(Ordering::SeqCst)
+                + delivery.nacked_no_requeue.load(Ordering::SeqCst);
+            assert_eq!(settled, 1, "{name}");
+        }
+
+        // The runtime as a whole. Each event is signed now: the clock is the real one.
+        let ctx = context(subkey(), ReactorMode::Intercept);
+        let failing = |event: ReactorEvent| {
+            let kind = event.timeout_ms;
+            assert!(kind != 1, "panic before the future");
+            async move {
+                assert!(kind != 2, "panic inside the future");
+                if kind == 3 {
+                    std::future::pending::<()>().await;
+                }
+                ReactorDecision::allow()
+            }
+        };
+        let mut deliveries: Vec<FakeDelivery> =
+            bad.iter().cloned().map(FakeDelivery::new).collect();
+        for timeout_ms in [1, 2, 3, 5_000] {
+            let body = fresh_event_bytes(&subkey(), events::GRANT_PRE_ASSIGN, timeout_ms);
+            deliveries.push(FakeDelivery::new(body));
+        }
+        assert!(deliveries.len() > 16, "more than any prefetch");
+        let mut stream = futures_util::stream::iter(
+            deliveries
+                .iter()
+                .cloned()
+                .map(Ok::<_, std::convert::Infallible>),
+        );
+        let exit = consume_loop(&mut stream, &ctx, &failing, None).await;
+        assert_eq!(exit, ServeExit::StreamEnded);
+        for delivery in &deliveries {
+            let settled = delivery.acked.load(Ordering::SeqCst)
+                + delivery.nacked_no_requeue.load(Ordering::SeqCst);
+            assert_eq!(settled, 1);
+            assert_eq!(delivery.nacked_requeue.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(deliveries.last().unwrap().published().len(), 1);
     }
 
     /// A handler that records how many times it ran and answers `decision`.

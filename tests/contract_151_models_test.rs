@@ -132,7 +132,7 @@ async fn a_server_certificate_sends_its_names_externally_tagged() {
         .generate(&models::CreateCertificateRequest {
             cert_type: models::CertificateType::Server,
             issuer_ca_id: example_id(),
-            key_algorithm: models::KeyAlgorithm::Ed25519,
+            key_algorithm: Some(models::KeyAlgorithm::Ed25519),
             metadata: None,
             subject: "api.lakeside.internal".into(),
             subject_alt_names: Some(vec![
@@ -140,7 +140,7 @@ async fn a_server_certificate_sends_its_names_externally_tagged() {
                 models::SubjectAltName::Ip("10.0.0.5".into()),
             ]),
             user_id: None,
-            validity_days: 90,
+            validity_days: Some(90),
         })
         .await
         .expect("certificates.generate");
@@ -160,12 +160,12 @@ fn a_leaf_request_without_names_omits_the_key() {
     let generate = serde_json::to_value(models::CreateCertificateRequest {
         cert_type: models::CertificateType::Device,
         issuer_ca_id: example_id(),
-        key_algorithm: models::KeyAlgorithm::Ed25519,
+        key_algorithm: Some(models::KeyAlgorithm::Ed25519),
         metadata: None,
         subject: "device-001".into(),
         subject_alt_names: None,
         user_id: None,
-        validity_days: 90,
+        validity_days: Some(90),
     })
     .unwrap();
     let sign = serde_json::to_value(models::SignCertificateCsrRequest {
@@ -175,7 +175,7 @@ fn a_leaf_request_without_names_omits_the_key() {
         metadata: None,
         subject_alt_names: None,
         user_id: None,
-        validity_days: 90,
+        validity_days: Some(90),
     })
     .unwrap();
     for (label, body) in [("generate", generate), ("sign_csr", sign)] {

@@ -25,7 +25,7 @@ use uuid::Uuid;
 use axiam_opaque::{AxiamKsf, ClientLoginState, ClientRegistrationState};
 
 use super::auth::{LoginResult, LoginUserInfoWire, absorb_session_cookies};
-use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
+use crate::client::{AxiamClient, OrgIdentifier, SignIn, TenantIdentifier};
 use crate::error::AxiamError;
 use crate::sensitive::Sensitive;
 
@@ -252,6 +252,8 @@ impl AxiamClient {
         username_or_email: &str,
         password: &str,
     ) -> Result<LoginResult, AxiamError> {
+        // §9 rule 9: a sign-in takes its place before its first request.
+        let sign_in = self.sign_in()?;
         let (state, ke1) = ClientLoginState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
 
@@ -297,16 +299,15 @@ impl AxiamClient {
         // The whole of the client's authentication check. A failure here covers
         // both halves of the mutual authentication, and nothing further may be
         // sent: no `KE3` leaves this process on any path below (§23.4 rule 7).
-        let finished = match state.finish(password, &started.ke2, &ksf) {
-            Ok(finished) => finished,
-            Err(_) => {
-                return self
-                    .ke2_failure(username_or_email, password, started.mode)
-                    .await;
-            }
+        let finished = state.finish(password, &started.ke2, &ksf);
+        // §9 rule 9: an overtaken sign-in sends neither `KE3` nor the password.
+        self.ensure_wanted(&sign_in)?;
+        let Ok(finished) = finished else {
+            return self
+                .ke2_failure(sign_in, username_or_email, password, started.mode)
+                .await;
         };
 
-        let sign_in = self.sign_in()?;
         let request = self
             .http()
             .post(self.url(LOGIN_FINISH_PATH))
@@ -383,7 +384,7 @@ impl AxiamClient {
     /// `NetworkError` when the tenant has OPAQUE disabled or the SDK cannot
     /// perform the KSF the server named.
     pub async fn opaque_enrollment(&self, password: &str) -> Result<OpaqueEnrollment, AxiamError> {
-        self.enroll(password, self.workspace_body()).await
+        self.enroll(password, self.workspace_body(), None).await
     }
 
     /// Build a registration record for the **caller's own** new password,
@@ -412,7 +413,7 @@ impl AxiamClient {
         &self,
         password: &str,
     ) -> Result<OpaqueEnrollment, AxiamError> {
-        let Some(principal_tenant) = self.resolved_principal_tenant_id() else {
+        let Some((principal_tenant, epoch)) = self.resolved_principal_tenant_id() else {
             return Err(AxiamError::network(
                 "OPAQUE: no principal tenant is known yet -- sign in before \
                  building a registration record for your own password",
@@ -424,18 +425,23 @@ impl AxiamClient {
         // is the exact confusion this method exists to avoid.
         workspace.tenant_id = Some(principal_tenant);
         workspace.tenant_slug = None;
-        self.enroll(password, workspace).await
+        self.enroll(password, workspace, Some(epoch)).await
     }
 
     /// The shared body of the two enrollment methods; they differ only in the
-    /// workspace the record is sealed against.
+    /// workspace the record is sealed against. With `of`, the workspace names a
+    /// tenant of the session numbered so, and the request goes out under that
+    /// session only (§27.4 rule 3).
     async fn enroll(
         &self,
         password: &str,
         workspace: WorkspaceBody,
+        of: Option<u64>,
     ) -> Result<OpaqueEnrollment, AxiamError> {
         let (state, request) = ClientRegistrationState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
+        #[cfg(test)]
+        super::auth::after_ids::run();
 
         let request = self
             .http()
@@ -447,13 +453,14 @@ impl AxiamClient {
                 workspace,
                 registration_request: request,
             });
-        let response = self
-            .send_current(request)
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("OPAQUE register/start request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let sent = match of {
+            Some(epoch) => AxiamClient::send_in(self.request_cookies(epoch).await?, request).await,
+            None => self.send_current(request).await,
+        };
+        let response = sent.map_err(|e| AxiamError::Network {
+            message: format!("OPAQUE register/start request failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
 
         let status = response.status().as_u16();
         if status == 404 {
@@ -508,8 +515,9 @@ impl AxiamClient {
     ///   is next set, so a failed exchange is the ordinary case rather than an
     ///   error. Treating it as final would lock out every user of the tenant,
     ///   which is precisely the state `optional` exists to avoid. Retry over
-    ///   [`AxiamClient::login`] and return whatever that says — its success on
-    ///   success, its error on failure.
+    ///   the password login and return whatever that says — its success on
+    ///   success, its error on failure. It is still the sign-in `sign_in`, with
+    ///   its place in the order of sign-ins.
     /// * `required`, an unrecognised value, or **no `mode` at all** (a server
     ///   older than the field) — the exchange is over and the failure is an
     ///   `AuthError`. No retry: `required` answers `403 opaque_required` for
@@ -517,12 +525,13 @@ impl AxiamClient {
     ///   for nothing.
     async fn ke2_failure(
         &self,
+        sign_in: SignIn,
         username_or_email: &str,
         password: &str,
         mode: Option<String>,
     ) -> Result<LoginResult, AxiamError> {
         if mode.as_deref() == Some("optional") {
-            return self.login(username_or_email, password).await;
+            return self.login_as(sign_in, username_or_email, password).await;
         }
         // Fail closed: `required`, anything unrecognised, and absence alike.
         Err(AxiamError::auth("invalid credentials"))

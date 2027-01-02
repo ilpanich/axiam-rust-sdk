@@ -114,10 +114,13 @@ pub struct RptPermission {
 /// `urn:uuid:` and the form without hyphens are refused.
 fn hyphenated_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
     let text = String::deserialize(d)?;
-    uuid::Uuid::try_parse(&text)
+    parse_hyphenated_uuid(&text).ok_or_else(|| serde::de::Error::custom("not a UUID"))
+}
+
+pub(crate) fn parse_hyphenated_uuid(text: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::try_parse(text)
         .ok()
         .filter(|_| text.len() == 36)
-        .ok_or_else(|| serde::de::Error::custom("not a UUID"))
 }
 
 /// The latest time claim read: the last second of the year 9999.
@@ -779,6 +782,7 @@ impl JwksVerifier {
             message: format!("invalid JWKS URL: {e}"),
             source: None,
         })?;
+        crate::url_guard::ensure_https("base_url", &jwks_url)?;
         Ok(Self {
             http_client,
             jwks_url,
@@ -1072,7 +1076,7 @@ impl JwksVerifier {
     /// unlike [`Self::new`]'s `base_url`, which
     /// `AxiamClientBuilder::base_url` already validated. The sole caller,
     /// `AxiamClient::oidc_verifier_for`, runs
-    /// [`crate::url_guard::ensure_secure_scheme`] before constructing — keep
+    /// [`crate::url_guard::secure_url`] before constructing — keep
     /// it that way if a second caller ever appears, or the SDK will fetch its
     /// signing keys over cleartext.
     pub(crate) fn for_jwks_url(http_client: reqwest::Client, jwks_url: url::Url) -> Self {
@@ -1148,21 +1152,24 @@ impl JwksVerifier {
             AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidAlg,
                 format!(
-                    "malformed token (only EdDSA is accepted): {}",
+                    "malformed token (only EdDSA and ES384 are accepted): {}",
                     jwt_fault(&e)
                 ),
             )
         })?;
 
-        if header.alg != Algorithm::EdDSA {
-            return Err(AxiamError::id_token_invalid(
+        let wrong_alg = || {
+            AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidAlg,
                 format!(
-                    "expected alg \"{}\", got {:?}",
+                    "expected alg \"{}\" or \"ES384\", of its key, got {:?}",
                     crate::oidc::id_token::ID_TOKEN_ALG,
                     header.alg
                 ),
-            ));
+            )
+        };
+        if !ACCEPTED_ALGS.contains(&header.alg) {
+            return Err(wrong_alg());
         }
 
         let kid = header.kid.as_deref().ok_or_else(|| {
@@ -1186,6 +1193,9 @@ impl JwksVerifier {
             }
         };
 
+        if header.alg != key_algorithm(&jwk) {
+            return Err(wrong_alg());
+        }
         let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|_| {
             AxiamError::id_token_invalid(
                 IdTokenFailureReason::InvalidSignature,
@@ -1193,7 +1203,7 @@ impl JwksVerifier {
             )
         })?;
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::new(key_algorithm(&jwk));
         // Rules 3-6 (issuer/audience/time/nonce) are applied by the caller
         // (`crate::oidc::id_token`) over the returned claims, with its own
         // configurable clock skew — disable jsonwebtoken's own exp/nbf/aud
@@ -1457,15 +1467,15 @@ impl JwksVerifier {
     ///
     /// # Errors
     ///
-    /// [`AxiamError::Auth`] if the `alg` is not EdDSA, the `kid` is unknown,
+    /// [`AxiamError::Auth`] if the `alg` is not EdDSA or ES384, the `kid` is unknown,
     /// the signature does not verify, or the payload is not shaped like
     /// [`Claims`]; [`AxiamError::Network`] if the JWKS is unreachable.
     pub async fn verify_signature_only_unchecked(&self, token: &str) -> Result<Claims, AxiamError> {
-        let decoding_key = self
+        let (decoding_key, alg) = self
             .decoding_key_for(token, AccessTokenRules::Lenient)
             .await?;
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::new(alg);
         validation.required_spec_claims.clear();
         validation.validate_exp = false;
         validation.validate_nbf = false;
@@ -1503,9 +1513,9 @@ impl JwksVerifier {
         token: &str,
         rules: AccessTokenRules,
     ) -> Result<(Claims, serde_json::Value), AxiamError> {
-        let decoding_key = self.decoding_key_for(token, rules).await?;
+        let (decoding_key, alg) = self.decoding_key_for(token, rules).await?;
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::new(alg);
         // Rule 7: one named, bounded, non-operator-settable leeway for both
         // the `exp` and the `nbf` comparison.
         validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
@@ -1564,16 +1574,17 @@ impl JwksVerifier {
         )
     }
 
-    /// §10.1 rule 1's first half: pin `alg` to EdDSA from the header
-    /// **before** any JWKS lookup, then resolve the `kid` to a decoding key.
+    /// §10.1 rule 1's first half: filter the header's `alg` against
+    /// [`ACCEPTED_ALGS`] **before** any JWKS lookup, then resolve the `kid` to a
+    /// decoding key and that key's own algorithm, which the header must equal.
     async fn decoding_key_for(
         &self,
         token: &str,
         rules: AccessTokenRules,
-    ) -> Result<DecodingKey, AxiamError> {
+    ) -> Result<(DecodingKey, Algorithm), AxiamError> {
         let header = decode_header(token).map_err(|e| AxiamError::Auth {
             message: format!(
-                "invalid token header (only EdDSA is accepted): {}",
+                "invalid token header (only EdDSA and ES384 are accepted): {}",
                 jwt_fault(&e)
             ),
             oauth: None,
@@ -1585,9 +1596,9 @@ impl JwksVerifier {
 
         // Rule 1: rejected WITHOUT consulting a key — `alg: none` and every
         // HS-family confusion attempt dies here, before `get_or_fetch`.
-        if header.alg != Algorithm::EdDSA {
+        if !ACCEPTED_ALGS.contains(&header.alg) {
             return Err(AxiamError::Auth {
-                message: "unexpected alg: only EdDSA is accepted".into(),
+                message: "unexpected alg: only EdDSA and ES384 are accepted".into(),
                 oauth: None,
                 reason: None,
                 set_reason: None,
@@ -1643,14 +1654,21 @@ impl JwksVerifier {
             }
         };
 
-        DecodingKey::from_jwk(&jwk).map_err(|_| AxiamError::Auth {
+        let alg = key_algorithm(&jwk);
+        if header.alg != alg {
+            return Err(auth_err(
+                "unexpected alg: the token names another than its key",
+            ));
+        }
+        let key = DecodingKey::from_jwk(&jwk).map_err(|_| AxiamError::Auth {
             message: "unable to build decoding key from JWK".into(),
             oauth: None,
             reason: None,
             set_reason: None,
             retry_after: None,
             refusal: None,
-        })
+        })?;
+        Ok((key, alg))
     }
 
     /// §10.1 rule 4 — the `tenant_id` claim MUST equal the configured tenant.
@@ -2002,7 +2020,7 @@ async fn fetch_once(
             .flatten()
             // Judged on the raw entry: the parsed `Jwk` reads `"alg": null`
             // as absent.
-            .filter(|k| is_eddsa_key(k))
+            .filter(|k| is_usable_key(k))
             .filter_map(|k| serde_json::from_value(k.clone()).ok())
             .collect(),
     };
@@ -2112,17 +2130,33 @@ enum AccessTokenRules {
     Lenient,
 }
 
-/// CONTRACT.md §12.4 rule 1: a key is usable only when the SDK's compile-time
-/// algorithm list (EdDSA alone) holds its algorithm. That is its `alg` member,
-/// or, only when the member is absent, what `kty` `OKP` with `crv` `Ed25519`
-/// implies. An `alg` that is anything else, `null` and `""` included, or a
-/// `kty`/`crv` contradicting it, makes the entry unusable.
+/// The algorithms the SDK accepts from the server, fixed at compile time
+/// (CONTRACT.md §12.4 rule 1a).
 #[cfg(any(feature = "rest", feature = "actix"))]
-fn is_eddsa_key(jwk: &serde_json::Value) -> bool {
+pub(crate) const ACCEPTED_ALGS: [Algorithm; 2] = [Algorithm::EdDSA, Algorithm::ES384];
+
+/// A JWK is usable only when [`ACCEPTED_ALGS`] holds its algorithm. That is its
+/// `alg` member, or, only when the member is absent, what `kty`/`crv` implies.
+/// An `alg` that is anything else, `null` and `""` included, or a `kty`/`crv`
+/// contradicting it, makes the entry unusable.
+#[cfg(any(feature = "rest", feature = "actix"))]
+fn is_usable_key(jwk: &serde_json::Value) -> bool {
     let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
-    member("kty") == Some("OKP")
-        && member("crv") == Some("Ed25519")
-        && (jwk.get("alg").is_none() || member("alg") == Some("EdDSA"))
+    let implied = match (member("kty"), member("crv")) {
+        (Some("OKP"), Some("Ed25519")) => "EdDSA",
+        (Some("EC"), Some("P-384")) => "ES384",
+        _ => return false,
+    };
+    jwk.get("alg").is_none() || member("alg") == Some(implied)
+}
+
+/// The one algorithm of a usable key (rule 1c): its type binds it.
+#[cfg(any(feature = "rest", feature = "actix"))]
+pub(crate) fn key_algorithm(jwk: &jsonwebtoken::jwk::Jwk) -> Algorithm {
+    match jwk.algorithm {
+        jsonwebtoken::jwk::AlgorithmParameters::EllipticCurve(_) => Algorithm::ES384,
+        _ => Algorithm::EdDSA,
+    }
 }
 
 /// Seconds since the epoch.

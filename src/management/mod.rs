@@ -106,6 +106,8 @@ pub mod page;
 pub(crate) mod request;
 #[cfg(feature = "rest")]
 pub(crate) mod scope;
+#[cfg(feature = "rest")]
+mod users_proofs;
 
 #[cfg(feature = "rest")]
 pub use checks::SsfStreamChanges;

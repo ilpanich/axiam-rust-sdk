@@ -66,6 +66,12 @@ use crate::AxiamError;
 /// bare `60` three call frames deep is a number nobody ever revisits.
 pub const DPOP_IAT_LEEWAY_SECS: u64 = 60;
 
+/// How long a `jti` record outlives the proof's last passing instant.
+const JTI_MARGIN_SECS: u64 = 5;
+
+/// §21.7.2 check 8 — the longest `jti` that is accepted and stored.
+const MAX_JTI_BYTES: usize = 256;
+
 /// RFC 9449 §4.3 — private key material that must never appear in a proof's
 /// embedded public `jwk`. `k` is the symmetric-key member: its presence means
 /// the "public key" is a shared secret.
@@ -231,10 +237,11 @@ fn expected_alg(jwk: &serde_json::Value) -> Result<Algorithm, AxiamError> {
     match (kty, crv) {
         (Some("RSA"), _) => Ok(Algorithm::PS256),
         (Some("EC"), Some("P-256")) => Ok(Algorithm::ES256),
+        (Some("EC"), Some("P-384")) => Ok(Algorithm::ES384),
         (Some("OKP"), Some("Ed25519")) => Ok(Algorithm::EdDSA),
         _ => Err(auth(format!(
             "DPoP proof key type is not permitted by CONTRACT.md §21.7.2 \
-             (kty={}, crv={}; permitted: ES256, EdDSA, PS256)",
+             (kty={}, crv={}; permitted: ES256, ES384, EdDSA, PS256)",
             kty.unwrap_or("<missing>"),
             crv.unwrap_or("<missing>")
         ))),
@@ -483,12 +490,15 @@ pub fn verify_dpop_proof(
     if jti.is_empty() {
         return Err(auth("DPoP proof is missing a non-empty jti"));
     }
+    if jti.len() > MAX_JTI_BYTES {
+        return Err(auth("DPoP proof jti is longer than 256 bytes"));
+    }
     let expires_at = u64::try_from(iat)
         .unwrap_or(0)
         .saturating_add(request.leeway_secs)
         // The proof is still accepted at `iat + leeway`, and a store drops an
-        // entry once its expiry is reached.
-        .saturating_add(1);
+        // entry once its expiry is reached on its own clock (§21.7.2 check 8).
+        .saturating_add(JTI_MARGIN_SECS);
     if !jti_store.claim(jti, expires_at) {
         return Err(auth("DPoP proof jti has already been used (replay)"));
     }

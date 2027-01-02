@@ -21,6 +21,7 @@ use crate::rest::auth::{
     CsrfHeaderExt, LoginUserInfoWire, TenantHeadersExt, absorb_session_cookies, deser_err,
     map_error_response,
 };
+use crate::rest::federation_links::LinkProof;
 
 const MFA_ENROLL_PATH: &str = "/api/v1/auth/mfa/enroll";
 const MFA_CONFIRM_PATH: &str = "/api/v1/auth/mfa/confirm";
@@ -131,13 +132,70 @@ struct LoginSuccessWire {
     user: Option<LoginUserInfoWire>,
 }
 
-/// `MfaConfirmRequest` (§5.2 rule 4): the code, and the step-up password when
-/// the account already has a confirmed factor.
+/// A proof of a second factor the account already has, sent as `factor_proof`
+/// beside the first proof (CONTRACT.md §5.2 rule 4, contract 1.77). It is
+/// exactly one of a code of the authenticator app and a signed passkey or
+/// security-key challenge, and it shows neither. Without it such an account is
+/// answered [`AuthzKind::SecondFactorRequired`](crate::AuthzKind). Every proof
+/// works once.
+#[derive(Clone)]
+pub struct SecondFactorProof(SecondFactor);
+
+#[derive(Clone)]
+enum SecondFactor {
+    Totp(Sensitive<String>),
+    Webauthn {
+        state_token: Sensitive<String>,
+        response: serde_json::Value,
+    },
+}
+
+impl SecondFactorProof {
+    /// A code of the account's authenticator app.
+    pub fn totp(code: Sensitive<String>) -> Self {
+        Self(SecondFactor::Totp(code))
+    }
+
+    /// The `state_token` of `webauthn_step_up_start` and the authenticator's
+    /// signed answer to its challenge.
+    pub fn webauthn(state_token: Sensitive<String>, response: serde_json::Value) -> Self {
+        Self(SecondFactor::Webauthn {
+            state_token,
+            response,
+        })
+    }
+
+    pub(crate) fn wire(&self) -> serde_json::Value {
+        match &self.0 {
+            SecondFactor::Totp(code) => serde_json::json!({ "totp_code": code.expose() }),
+            SecondFactor::Webauthn {
+                state_token,
+                response,
+            } => serde_json::json!({
+                "state_token": state_token.expose(),
+                "response": response,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for SecondFactorProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecondFactorProof(<redacted>)")
+    }
+}
+
+/// `MfaConfirmRequest` (§5.2 rule 4): the code, and the proofs when the account
+/// already has a confirmed factor.
 #[derive(Serialize)]
 struct MfaConfirmBody {
     totp_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factor_proof: Option<serde_json::Value>,
 }
 
 impl std::fmt::Debug for MfaConfirmBody {
@@ -148,7 +206,7 @@ impl std::fmt::Debug for MfaConfirmBody {
                 "current_password",
                 &self.current_password.as_ref().map(|_| "[REDACTED]"),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -258,7 +316,13 @@ impl AxiamClient {
     ///
     /// `current_password` is the §5.2 rule 4 step-up: the server requires it
     /// (`400 validation_error` when missing, `401` when wrong) once the account
-    /// already has a confirmed factor, and ignores it for a first enrolment.
+    /// already has a confirmed factor, and ignores it for a first enrolment. An
+    /// account whose password a directory (LDAP, Active Directory) holds sends
+    /// the directory password for **every** factor, the first included.
+    ///
+    /// An account that already has a second factor also proves it, with
+    /// [`Self::mfa_confirm_with_proof`]; without it the error's kind is
+    /// [`AuthzKind::SecondFactorRequired`](crate::AuthzKind).
     /// It is omitted from the body when `None`, and never logged. The request
     /// is sent once: a `401` for a wrong password is returned, not re-sent.
     pub async fn mfa_confirm(
@@ -266,12 +330,38 @@ impl AxiamClient {
         totp_code: &str,
         current_password: Option<&Sensitive<String>>,
     ) -> Result<bool, AxiamError> {
-        self.ensure_open()?;
-        self.ensure_not_logged_out()?;
-        let body = MfaConfirmBody {
+        self.send_mfa_confirm(MfaConfirmBody {
             totp_code: totp_code.to_string(),
             current_password: current_password.map(|p| p.expose().clone()),
-        };
+            step_up_token: None,
+            factor_proof: None,
+        })
+        .await
+    }
+
+    /// [`Self::mfa_confirm`] with a first proof (the password, or a step-up
+    /// token for an account without one) and a proof of a factor the account
+    /// already has (contract 1.77). `totp_code` is the code of the **new** app.
+    /// Each member is sent only when given, and the request is sent once.
+    pub async fn mfa_confirm_with_proof(
+        &self,
+        totp_code: &str,
+        proof: Option<&LinkProof>,
+        factor: Option<&SecondFactorProof>,
+    ) -> Result<bool, AxiamError> {
+        let (current_password, step_up_token) = LinkProof::parts(proof);
+        self.send_mfa_confirm(MfaConfirmBody {
+            totp_code: totp_code.to_string(),
+            current_password,
+            step_up_token,
+            factor_proof: factor.map(SecondFactorProof::wire),
+        })
+        .await
+    }
+
+    async fn send_mfa_confirm(&self, body: MfaConfirmBody) -> Result<bool, AxiamError> {
+        self.ensure_open()?;
+        self.ensure_not_logged_out()?;
         let response = self.account_post(MFA_CONFIRM_PATH, &body).await?;
         match response.status().as_u16() {
             200 => Ok(response
@@ -593,6 +683,8 @@ mod tests {
             MfaConfirmBody {
                 totp_code: "654321".into(),
                 current_password: Some(step_up.clone()),
+                step_up_token: None,
+                factor_proof: None,
             }
         );
         assert!(!rendered.contains("654321"), "{rendered}");

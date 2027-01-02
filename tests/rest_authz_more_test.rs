@@ -85,3 +85,26 @@ async fn check_access_maps_a_transport_failure_to_a_network_error() {
         .expect_err("a refused connection must surface as a network error");
     assert!(matches!(err, AxiamError::Network { .. }));
 }
+
+/// TA-54: an answer with another count than the request is an error, so that a
+/// decision is never read for the wrong check.
+#[tokio::test]
+async fn a_batch_answer_with_another_count_is_an_error() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/authz/check/batch"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"results": [{"allowed": true}]})),
+        )
+        .mount(&mock_server)
+        .await;
+    let checks = vec![
+        AccessCheckRequest::new("read", uuid::Uuid::new_v4()),
+        AccessCheckRequest::new("write", uuid::Uuid::new_v4()),
+    ];
+    let err = build_client(&mock_server.uri())
+        .batch_check(checks)
+        .await
+        .expect_err("one answer for two checks");
+    assert!(matches!(err, AxiamError::Network { .. }), "{err}");
+}

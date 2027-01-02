@@ -185,19 +185,37 @@ impl AxiamClient {
     /// `POST /api/v1/authz/check/batch` — evaluate an ordered list of
     /// checks; results are returned in the same order as `requests`
     /// (CONTRACT.md §1).
+    ///
+    /// The server takes 100 checks in one request (§11.2 rule 15), so a longer
+    /// list is split into requests of at most 100, sent in order. When one of
+    /// them fails the whole call fails: the answer is never shorter than the
+    /// question. It also fails if the session is replaced between two of them.
+    /// An `action` or `scope` of more than 256 bytes of UTF-8 is refused by the
+    /// server.
     pub async fn batch_check(
         &self,
         requests: Vec<AccessCheckRequest>,
     ) -> Result<Vec<AccessDecision>, AxiamError> {
         self.ensure_open()?;
         self.ensure_not_logged_out()?;
-        let body = BatchCheckRequestBody { checks: requests };
-        let wire: BatchCheckResponseWire = self
-            .send_authz("batch_check", BATCH_CHECK_PATH, &body)
-            .await?
-            .1;
-
-        Ok(wire.results)
+        let mut decisions = Vec::with_capacity(requests.len());
+        let mut session = None;
+        let mut rest = requests;
+        loop {
+            let after = rest.split_off(rest.len().min(crate::MAX_BATCH_CHECKS));
+            let body = BatchCheckRequestBody { checks: rest };
+            let (epoch, wire): (u64, BatchCheckResponseWire) = self
+                .send_authz("batch_check", BATCH_CHECK_PATH, &body)
+                .await?;
+            if session.replace(epoch).is_some_and(|first| first != epoch) {
+                return Err(AxiamError::auth("the session changed during batch_check"));
+            }
+            decisions.extend(crate::batch_count(body.checks.len(), wire.results)?);
+            if after.is_empty() {
+                return Ok(decisions);
+            }
+            rest = after;
+        }
     }
 
     async fn check_access_request(

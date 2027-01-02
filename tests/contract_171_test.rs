@@ -128,12 +128,12 @@ fn generate(key_algorithm: models::KeyAlgorithm) -> models::CreateCertificateReq
     models::CreateCertificateRequest {
         cert_type: models::CertificateType::Device,
         issuer_ca_id: Uuid::parse_str(EXAMPLE_ID).unwrap(),
-        key_algorithm,
+        key_algorithm: Some(key_algorithm),
         metadata: None,
         subject: "device-001".into(),
         subject_alt_names: None,
         user_id: None,
-        validity_days: 90,
+        validity_days: Some(90),
     }
 }
 

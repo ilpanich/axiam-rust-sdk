@@ -283,25 +283,44 @@ impl AuthzGrpcClient {
     /// returned in the same order as `requests` (CONTRACT.md §1). Shares the
     /// same UNAUTHENTICATED single-flight-retry behavior as
     /// [`Self::check_access`].
+    ///
+    /// A list of more than 100 is split into requests of at most 100, sent in
+    /// order; when one fails, or the session is replaced in between, the whole
+    /// call fails (§11.2 rule 15).
     pub async fn batch_check(
         &self,
         requests: Vec<CheckAccessRequest>,
     ) -> Result<Vec<AccessDecision>, AxiamError> {
-        let wire_requests: Vec<WireCheckAccessRequest> =
-            requests.iter().map(WireCheckAccessRequest::from).collect();
-        let wire_request = WireBatchCheckAccessRequest {
-            requests: wire_requests,
-        };
-
-        let sent = sent(&self.token_manager);
-        match self.try_batch_check(wire_request.clone()).await {
-            Ok(results) => Ok(results.into_iter().map(Into::into).collect()),
-            Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(sent, status, || self.try_batch_check(wire_request.clone()))
-                .await
-                .map(|results| results.into_iter().map(Into::into).collect()),
-            Err(status) => Err(status_to_axiam_error(status)),
+        let mut decisions = Vec::with_capacity(requests.len());
+        let session = self.token_manager.epoch();
+        let mut chunks: Vec<_> = requests.chunks(crate::MAX_BATCH_CHECKS).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
         }
+        for chunk in chunks {
+            let wire_request = WireBatchCheckAccessRequest {
+                requests: chunk.iter().map(WireCheckAccessRequest::from).collect(),
+            };
+            let sent = sent(&self.token_manager);
+            let results = match self.try_batch_check(wire_request.clone()).await {
+                Ok(results) => Ok(results),
+                Err(status) if status.code() == Code::Unauthenticated => {
+                    self.refresh_and_retry(sent, status, || {
+                        self.try_batch_check(wire_request.clone())
+                    })
+                    .await
+                }
+                Err(status) => Err(status_to_axiam_error(status)),
+            }?;
+            if self.token_manager.epoch() != session {
+                return Err(AxiamError::auth("the session changed during batch_check"));
+            }
+            decisions.extend(crate::batch_count(
+                chunk.len(),
+                results.into_iter().map(AccessDecision::from).collect(),
+            )?);
+        }
+        Ok(decisions)
     }
 
     async fn try_check_access(

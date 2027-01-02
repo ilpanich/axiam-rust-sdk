@@ -29,6 +29,8 @@
 //! held as [`serde_json::Value`] precisely so there is nothing to normalize
 //! through.
 
+use crate::rest::account::SecondFactorProof;
+use crate::rest::federation_links::LinkProof;
 use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,6 +48,7 @@ use crate::rest::auth::{
 
 const REGISTER_START_PATH: &str = "/api/v1/auth/webauthn/register/start";
 const REGISTER_FINISH_PATH: &str = "/api/v1/auth/webauthn/register/finish";
+const STEP_UP_START_PATH: &str = "/api/v1/auth/webauthn/step-up/start";
 const AUTH_START_PATH: &str = "/api/v1/auth/webauthn/authenticate/start";
 const AUTH_FINISH_PATH: &str = "/api/v1/auth/webauthn/authenticate/finish";
 const DISCOVERABLE_START_PATH: &str = "/api/v1/auth/webauthn/authenticate/discoverable/start";
@@ -198,6 +201,10 @@ struct RegisterFinishBody {
     response: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    factor_proof: Option<Value>,
 }
 
 impl std::fmt::Debug for RegisterFinishBody {
@@ -210,7 +217,7 @@ impl std::fmt::Debug for RegisterFinishBody {
                 "current_password",
                 &self.current_password.as_ref().map(|_| "[REDACTED]"),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -302,6 +309,20 @@ impl AxiamClient {
         Self::read_challenge(response).await
     }
 
+    /// `POST /api/v1/auth/webauthn/step-up/start` (CONTRACT.md §24.1, contract
+    /// 1.77) — a challenge for a passkey or security key of the signed-in
+    /// account. Sign it (§24.6) and give the `state_token` and the answer to
+    /// [`SecondFactorProof::webauthn`](crate::rest::SecondFactorProof) for the
+    /// next change. It signs nobody in and changes neither session nor tokens.
+    pub async fn webauthn_step_up_start(&self) -> Result<WebauthnChallenge, AxiamError> {
+        self.ensure_open()?;
+        self.require_webauthn_session("webauthn_step_up_start")?;
+        let response = self
+            .send_replayed(|| self.webauthn_headers(STEP_UP_START_PATH))
+            .await?;
+        Self::read_challenge(response).await
+    }
+
     /// `POST /api/v1/auth/webauthn/register/finish` (CONTRACT.md §24.1).
     ///
     /// `response` is the authenticator's answer, as
@@ -319,7 +340,10 @@ impl AxiamClient {
     ///
     /// `current_password` is the §5.2 rule 4 step-up: required by the server
     /// (`400 validation_error` when missing, `401` when wrong) once the account
-    /// already has a confirmed factor. Omitted from the body when `None`,
+    /// already has a confirmed factor (a directory account sends its directory
+    /// password for every factor, the first included). An account that has a
+    /// second factor also proves it, with
+    /// [`Self::webauthn_register_finish_with_proof`]. Omitted from the body when `None`,
     /// never logged, and the request is sent once -- a `401` is not re-sent.
     pub async fn webauthn_register_finish(
         &self,
@@ -328,15 +352,46 @@ impl AxiamClient {
         response: Value,
         current_password: Option<&Sensitive<String>>,
     ) -> Result<WebauthnCredential, AxiamError> {
-        self.ensure_open()?;
-        self.require_webauthn_session("webauthn_register_finish")?;
-
-        let body = RegisterFinishBody {
+        self.send_register_finish(RegisterFinishBody {
             state_token: state_token.expose().clone(),
             credential_name: credential_name.to_string(),
             response,
             current_password: current_password.map(|p| p.expose().clone()),
-        };
+            step_up_token: None,
+            factor_proof: None,
+        })
+        .await
+    }
+
+    /// [`Self::webauthn_register_finish`] with a first proof (the password, or a
+    /// step-up token for an account without one) and a proof of a factor the
+    /// account already has (contract 1.77). Sent once.
+    pub async fn webauthn_register_finish_with_proof(
+        &self,
+        state_token: &Sensitive<String>,
+        credential_name: &str,
+        response: Value,
+        proof: Option<&LinkProof>,
+        factor: Option<&SecondFactorProof>,
+    ) -> Result<WebauthnCredential, AxiamError> {
+        let (current_password, step_up_token) = LinkProof::parts(proof);
+        self.send_register_finish(RegisterFinishBody {
+            state_token: state_token.expose().clone(),
+            credential_name: credential_name.to_string(),
+            response,
+            current_password,
+            step_up_token,
+            factor_proof: factor.map(SecondFactorProof::wire),
+        })
+        .await
+    }
+
+    async fn send_register_finish(
+        &self,
+        body: RegisterFinishBody,
+    ) -> Result<WebauthnCredential, AxiamError> {
+        self.ensure_open()?;
+        self.require_webauthn_session("webauthn_register_finish")?;
         let http_response = self.webauthn_post(REGISTER_FINISH_PATH, &body).await?;
 
         match http_response.status().as_u16() {
@@ -611,6 +666,11 @@ impl AxiamClient {
     }
 
     fn webauthn_request<B: Serialize>(&self, path: &str, body: &B) -> reqwest::RequestBuilder {
+        self.webauthn_headers(path).json(body)
+    }
+
+    /// A session request of this section, without its body.
+    fn webauthn_headers(&self, path: &str) -> reqwest::RequestBuilder {
         self.http()
             .post(self.url(path))
             .maybe_csrf_header(self)
@@ -623,7 +683,6 @@ impl AxiamClient {
             // rule and only ever sent §5.2 rule 1's `X-Axiam-Tenant` ("as
             // normal", §5.2.2 rule 4).
             .tenant_headers_of(self)
-            .json(body)
     }
 
     /// POST a JSON body for the two `setup/register/*` operations, which take
@@ -856,6 +915,8 @@ mod tests {
                 credential_name: "Alice's laptop".into(),
                 response: serde_json::json!({ "id": "credential-id" }),
                 current_password: Some(pw.clone()),
+                step_up_token: None,
+                factor_proof: None,
             }
         );
         assert!(!rendered.contains("state-token-abc"), "{rendered}");

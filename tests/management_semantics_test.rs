@@ -692,7 +692,7 @@ async fn sign_csr_decodes_as_certificate_and_drops_a_private_key_the_server_sent
             metadata: None,
             subject_alt_names: None,
             user_id: None,
-            validity_days: 90,
+            validity_days: Some(90),
         })
         .await
         .expect("certificates.sign_csr");

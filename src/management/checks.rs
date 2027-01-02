@@ -37,10 +37,10 @@ pub(crate) fn parse_sp_metadata_exactly_one(
 /// The four known values, `EcdsaP384` and `EcdsaP521` included, pass untouched.
 fn key_algorithm_is_known(
     operation: &'static str,
-    key_algorithm: &models::KeyAlgorithm,
+    key_algorithm: Option<&models::KeyAlgorithm>,
 ) -> Result<(), AxiamError> {
     match key_algorithm {
-        models::KeyAlgorithm::Unknown(value) => Err(local_refusal(
+        Some(models::KeyAlgorithm::Unknown(value)) => Err(local_refusal(
             operation,
             "key_algorithm",
             format!(
@@ -56,21 +56,24 @@ fn key_algorithm_is_known(
 pub(crate) fn ca_key_algorithm_is_known(
     body: &models::CreateCaCertificateRequest,
 ) -> Result<(), AxiamError> {
-    key_algorithm_is_known("ca_certificates.generate", &body.key_algorithm)
+    key_algorithm_is_known("ca_certificates.generate", Some(&body.key_algorithm))
 }
 
 /// `ca_certificates.generate_signing_ca`: see [`key_algorithm_is_known`].
 pub(crate) fn signing_ca_key_algorithm_is_known(
     body: &models::CreateIntermediateCaRequest,
 ) -> Result<(), AxiamError> {
-    key_algorithm_is_known("ca_certificates.generate_signing_ca", &body.key_algorithm)
+    key_algorithm_is_known(
+        "ca_certificates.generate_signing_ca",
+        Some(&body.key_algorithm),
+    )
 }
 
 /// `certificates.generate`: see [`key_algorithm_is_known`].
 pub(crate) fn certificate_key_algorithm_is_known(
     body: &models::CreateCertificateRequest,
 ) -> Result<(), AxiamError> {
-    key_algorithm_is_known("certificates.generate", &body.key_algorithm)
+    key_algorithm_is_known("certificates.generate", body.key_algorithm.as_ref())
 }
 
 /// §5.2.3 rule 1: the server refuses `tenant_scope: []`, and leaving the member

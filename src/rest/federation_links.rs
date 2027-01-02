@@ -33,6 +33,8 @@ use crate::AxiamError;
 use crate::Sensitive;
 use crate::client::AxiamClient;
 use crate::management::error::from_management_status;
+use crate::oidc::CallbackReturn;
+use crate::rest::account::SecondFactorProof;
 use crate::rest::auth::{CsrfHeaderExt, TenantHeadersExt, deser_err};
 
 const LINKS_PATH: &str = "/api/v1/users/me/federation-links";
@@ -156,6 +158,15 @@ impl LinkProof {
         Self(Proof::StepUpToken(token))
     }
 
+    /// `(current_password, step_up_token)` of an optional proof.
+    pub(crate) fn parts(proof: Option<&Self>) -> (Option<String>, Option<String>) {
+        match proof.map(|p| &p.0) {
+            Some(Proof::Password(value)) => (Some(value.expose().clone()), None),
+            Some(Proof::StepUpToken(value)) => (None, Some(value.expose().clone())),
+            None => (None, None),
+        }
+    }
+
     fn members(&self) -> ProofMembers<'_> {
         match &self.0 {
             Proof::Password(value) => ProofMembers {
@@ -256,6 +267,13 @@ struct OfferBody<'a> {
 }
 
 #[derive(Serialize)]
+struct WithFactor<B> {
+    #[serde(flatten)]
+    body: B,
+    factor_proof: serde_json::Value,
+}
+
+#[derive(Serialize)]
 struct StartBody<'a> {
     federation_config_id: Uuid,
     redirect_uri: &'a str,
@@ -268,6 +286,10 @@ struct StartBody<'a> {
 struct CompleteBody<'a> {
     state: &'a str,
     code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_config_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -340,10 +362,24 @@ impl AxiamClient {
         state: &str,
         code: &Sensitive<String>,
     ) -> Result<ProviderLinkResult, AxiamError> {
+        self.complete_provider_link_with_return(state, code, CallbackReturn::default())
+            .await
+    }
+
+    /// [`Self::complete_provider_link`] with the provider the browser came back from and the
+    /// `iss` it carried (§12.1 rule 12e). Sent once.
+    pub async fn complete_provider_link_with_return(
+        &self,
+        state: &str,
+        code: &Sensitive<String>,
+        came_back: CallbackReturn,
+    ) -> Result<ProviderLinkResult, AxiamError> {
         self.ensure_open()?;
         let body = CompleteBody {
             state,
             code: code.expose(),
+            callback_config_id: came_back.callback_config_id.as_deref(),
+            iss: came_back.iss.as_deref(),
         };
         let response = self
             .link_send(
@@ -415,10 +451,24 @@ impl AxiamClient {
         state: &str,
         code: &Sensitive<String>,
     ) -> Result<ProviderLinkStepUp, AxiamError> {
+        self.complete_provider_link_step_up_with_return(state, code, CallbackReturn::default())
+            .await
+    }
+
+    /// [`Self::complete_provider_link_step_up`] with the provider the browser came back from and the
+    /// `iss` it carried (§12.1 rule 12e). Sent once.
+    pub async fn complete_provider_link_step_up_with_return(
+        &self,
+        state: &str,
+        code: &Sensitive<String>,
+        came_back: CallbackReturn,
+    ) -> Result<ProviderLinkStepUp, AxiamError> {
         self.ensure_open()?;
         let body = CompleteBody {
             state,
             code: code.expose(),
+            callback_config_id: came_back.callback_config_id.as_deref(),
+            iss: came_back.iss.as_deref(),
         };
         let response = self
             .link_send(
@@ -478,6 +528,87 @@ impl AxiamClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// [`Self::start_provider_link_with_proof`] for an account that has a
+    /// second factor (§38.1 rule 20). Sent once.
+    pub async fn start_provider_link_with_factor(
+        &self,
+        federation_config_id: Uuid,
+        redirect_uri: &str,
+        proof: &LinkProof,
+        factor: &SecondFactorProof,
+        invitation_token: Option<&Sensitive<String>>,
+    ) -> Result<ProviderLinkStart, AxiamError> {
+        self.ensure_open()?;
+        let body = WithFactor {
+            body: ProofStartBody {
+                federation_config_id,
+                redirect_uri,
+                proof: proof.members(),
+                invitation_token: invitation_token.map(|t| t.expose().as_str()),
+            },
+            factor_proof: factor.wire(),
+        };
+        let response = self
+            .link_send(
+                "federation_links.start",
+                Method::POST,
+                START_PATH.to_string(),
+                Some(&body),
+            )
+            .await?;
+        response.json().await.no_url().map_err(deser_err)
+    }
+
+    /// [`Self::unlink_provider_with_proof`] for an account that has a second
+    /// factor (§38.1 rule 20). Sent once.
+    pub async fn unlink_provider_with_factor(
+        &self,
+        link_id: Uuid,
+        proof: &LinkProof,
+        factor: &SecondFactorProof,
+    ) -> Result<(), AxiamError> {
+        self.ensure_open()?;
+        let body = WithFactor {
+            body: proof.members(),
+            factor_proof: factor.wire(),
+        };
+        self.link_send(
+            "federation_links.unlink",
+            Method::DELETE,
+            format!("{LINKS_PATH}/{link_id}"),
+            Some(&body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// [`Self::accept_provider_link_offer`] for an account that has a second
+    /// factor (§38.1 rule 20). Sent once.
+    pub async fn accept_provider_link_offer_with_factor(
+        &self,
+        offer: &Sensitive<String>,
+        proof: Option<&LinkProof>,
+        factor: &SecondFactorProof,
+    ) -> Result<ProviderLinkResult, AxiamError> {
+        self.ensure_open()?;
+        let body = WithFactor {
+            body: OfferBody {
+                offer: offer.expose(),
+                proof: proof.map(LinkProof::members),
+            },
+            factor_proof: factor.wire(),
+        };
+        let response = self
+            .link_send(
+                "federation_links.accept_offer",
+                Method::POST,
+                format!("{LINKS_PATH}/offer/complete"),
+                Some(&body),
+            )
+            .await?;
+        response.json().await.no_url().map_err(deser_err)
     }
 
     /// `POST /api/v1/auth/federation/link-offer` (contract 1.75, §38.3) — who

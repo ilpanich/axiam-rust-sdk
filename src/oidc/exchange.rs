@@ -6,6 +6,7 @@
 //! **query** parameter on `/oauth2/*` (note 2) — never in the form body —
 //! alongside the unconditional §5 `X-Tenant-ID` header.
 
+use crate::token::{CnfClaim, RptPermission};
 use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -88,6 +89,12 @@ struct IntrospectionResponseWire {
     exp: Option<i64>,
     #[serde(default)]
     iat: Option<i64>,
+    #[serde(default)]
+    cnf: Option<CnfClaim>,
+    #[serde(default)]
+    aud: Option<String>,
+    #[serde(default)]
+    permissions: Option<Vec<RptPermission>>,
 }
 
 /// The RFC 6749 error body shape (`OAuth2ErrorResponse`) returned by
@@ -128,6 +135,10 @@ struct OidcStartResponseWire {
 struct OidcPublicCallbackRequestWire<'a> {
     state: &'a str,
     code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_config_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +284,15 @@ pub struct IntrospectionResult {
     pub exp: Option<i64>,
     /// Issued-at time, epoch seconds.
     pub iat: Option<i64>,
+    /// The token's sender constraint. **A token with a `cnf` is not a bearer
+    /// token** (§10.1 rule 9): call [`CnfClaim::verify`] with the proofs of your
+    /// own connection before accepting it. `Some` with no member is refused by
+    /// that call; `None` is an unbound token.
+    pub cnf: Option<CnfClaim>,
+    /// Who the token is for. Compare it with your own audience.
+    pub aud: Option<String>,
+    /// The entries of a permission token (§20); an empty list is not `None`.
+    pub permissions: Option<Vec<RptPermission>>,
 }
 
 /// Arguments to `sso_start` (`POST /api/v1/auth/federation/oidc/start`).
@@ -311,6 +331,18 @@ pub struct SsoStartResult {
     /// Remaining TTL of the server-side state row, in seconds (600 = 10
     /// min).
     pub expires_in_secs: u64,
+}
+
+/// What else the browser came back with (CONTRACT.md §12.1 rule 12e, contract
+/// 1.77), for an application with its own callback page. Both are passed
+/// through unchanged and omitted when `None`.
+#[derive(Debug, Clone, Default)]
+pub struct CallbackReturn {
+    /// The id of the provider whose callback address the browser came back to:
+    /// the last segment of that address.
+    pub callback_config_id: Option<String>,
+    /// The `iss` parameter of the return, as it came (RFC 9207).
+    pub iss: Option<String>,
 }
 
 /// Arguments to `sso_complete`
@@ -616,13 +648,13 @@ impl AxiamClient {
     /// header that accompanies it.
     pub(crate) fn oidc_endpoint_url(
         &self,
+        member: &str,
         endpoint: &str,
         tenant_id: Uuid,
     ) -> Result<url::Url, AxiamError> {
-        let mut url = url::Url::parse(endpoint).map_err(|e| AxiamError::Network {
-            message: format!("invalid endpoint URL in discovery document: {e}"),
-            source: None,
-        })?;
+        // §6: a discovered address is checked before the first request to it.
+        let label = format!("endpoint URL in discovery document ({member})");
+        let mut url = crate::url_guard::secure_url(&label, endpoint)?;
 
         // Rebuild the query only when there is a `tenant_id` to displace.
         // Appending to an untouched query keeps it byte-for-byte as the
@@ -662,7 +694,7 @@ impl AxiamClient {
             |a| a.token_endpoint.as_deref(),
             &configuration.token_endpoint,
         )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url = self.oidc_endpoint_url("token_endpoint", endpoint, tenant_id)?;
         let response = self
             .idp_form_post(url)
             .form(form)
@@ -759,7 +791,11 @@ impl AxiamClient {
         };
 
         let endpoint = self.mtls_preferred(&configuration, select, top_level(&configuration))?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let member = match op {
+            "revoke" => "revocation_endpoint",
+            _ => "introspection_endpoint",
+        };
+        let url = self.oidc_endpoint_url(member, endpoint, tenant_id)?;
         let form = IntrospectOrRevokeForm {
             token: call.token.expose().as_str(),
             client_id: &client_id,
@@ -1074,6 +1110,9 @@ impl AxiamClient {
             token_type: wire.token_type,
             exp: wire.exp,
             iat: wire.iat,
+            cnf: wire.cnf,
+            aud: wire.aud,
+            permissions: wire.permissions,
         })
     }
 
@@ -1206,9 +1245,26 @@ impl AxiamClient {
         &self,
         params: SsoCompleteParams,
     ) -> Result<SsoCompleteResult, AxiamError> {
+        self.sso_complete_with_return(params, CallbackReturn::default())
+            .await
+    }
+
+    /// [`Self::sso_complete`] with the provider the browser came back from and
+    /// the `iss` it carried (§12.1 rule 12e). A return at another provider's
+    /// address, or with another issuer, is refused `401`.
+    ///
+    /// # Errors
+    /// As [`Self::sso_complete`].
+    pub async fn sso_complete_with_return(
+        &self,
+        params: SsoCompleteParams,
+        came_back: CallbackReturn,
+    ) -> Result<SsoCompleteResult, AxiamError> {
         let body = OidcPublicCallbackRequestWire {
             state: &params.state,
             code: &params.code,
+            callback_config_id: came_back.callback_config_id.as_deref(),
+            iss: came_back.iss.as_deref(),
         };
 
         let sign_in = self.sign_in()?;

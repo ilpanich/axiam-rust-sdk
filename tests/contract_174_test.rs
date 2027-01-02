@@ -505,6 +505,7 @@ async fn oidc_authorize_state_and_callback_external_account() {
     )
     .await;
     let req = models::OidcAuthorizeRequest {
+        factor_proof: None,
         config_id: example_id(),
         current_password: Some(secret(PASSWORD.as_str())),
         nonce: "n".into(),
@@ -536,6 +537,8 @@ async fn oidc_authorize_state_and_callback_external_account() {
     let cb = client
         .federation()
         .oidc_callback(&models::OidcCallbackRequest {
+            callback_config_id: None,
+            iss: None,
             code: "c".into(),
             config_id: example_id(),
             nonce: "n".into(),

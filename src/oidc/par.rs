@@ -213,7 +213,8 @@ impl AxiamClient {
                      RFC 9126 (CONTRACT.md §26.1)",
                 )
             })?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url =
+            self.oidc_endpoint_url("pushed_authorization_request_endpoint", endpoint, tenant_id)?;
 
         // §26.2 rule 1: everything below was computed by `oidc_begin`. There is
         // no second generator here, and there must not be — two sources for

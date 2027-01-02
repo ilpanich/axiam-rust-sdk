@@ -49,6 +49,8 @@ use actix_web::{HttpRequest, HttpResponse};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::token::jwks::parse_hyphenated_uuid;
+
 use crate::AxiamError;
 use crate::client::AxiamClient;
 use crate::middleware::AxiamUser;
@@ -125,7 +127,7 @@ impl AuthzGuardError {
     }
 
     /// Build a 500 `internal_error` error with `message`, for handler
-    /// misconfiguration.
+    /// misconfiguration. The message is logged, not sent to the caller.
     pub fn misconfigured(message: impl Into<String>) -> Self {
         Self::Misconfigured(message.into())
     }
@@ -187,9 +189,17 @@ impl actix_web::ResponseError for AuthzGuardError {
             // that does not speak UMA sees exactly the 403 it saw before.
             builder.insert_header((actix_web::http::header::WWW_AUTHENTICATE, header.as_str()));
         }
+        // A misconfiguration message is for the operator: it can name internals.
+        let message = match self {
+            Self::Misconfigured(message) => {
+                tracing::error!(reason = %message, "AXIAM guard is misconfigured");
+                "the server is misconfigured"
+            }
+            _ => self.message(),
+        };
         builder.json(ErrorBody {
             error: self.code(),
-            message: self.message(),
+            message,
         })
     }
 }
@@ -197,7 +207,7 @@ impl actix_web::ResponseError for AuthzGuardError {
 /// Resolve a resource [`Uuid`] from a named path/route parameter (§11.3b).
 ///
 /// Returns [`AuthzGuardError::InvalidResource`] (400 `invalid_request`) if the
-/// parameter is absent or does not parse as a UUID — never a silent allow and
+/// parameter is absent or is not a UUID written as 8-4-4-4-12 — never a silent allow and
 /// never a nil-UUID fallback.
 ///
 /// ```no_run
@@ -210,7 +220,7 @@ impl actix_web::ResponseError for AuthzGuardError {
 /// ```
 pub fn resource_from_path(req: &HttpRequest, param: &str) -> Result<Uuid, AuthzGuardError> {
     match req.match_info().get(param) {
-        Some(raw) => Uuid::parse_str(raw).map_err(|_| {
+        Some(raw) => parse_hyphenated_uuid(raw).ok_or_else(|| {
             AuthzGuardError::invalid_resource(format!(
                 "path parameter '{param}' is not a valid resource UUID"
             ))
@@ -227,7 +237,7 @@ pub fn resource_from_path(req: &HttpRequest, param: &str) -> Result<Uuid, AuthzG
 /// Returns [`AuthzGuardError::InvalidResource`] (400 `invalid_request`) if the
 /// literal does not parse as a UUID.
 pub fn resource_from_static(literal: &str) -> Result<Uuid, AuthzGuardError> {
-    Uuid::parse_str(literal).map_err(|_| {
+    parse_hyphenated_uuid(literal).ok_or_else(|| {
         AuthzGuardError::invalid_resource(format!(
             "static resource_id '{literal}' is not a valid UUID"
         ))

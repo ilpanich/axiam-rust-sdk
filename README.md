@@ -69,7 +69,31 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
-This SDK conforms to **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
+This SDK conforms to **contract 1.77** (§34.21), the security round of AXIAM 1.10.0. The clauses
+change what the SDK refuses and accepts:
+
+- **`https` only (§6).** Plaintext is refused except `http` to `localhost`, `127.0.0.0/8` or `[::1]`,
+  for the base URL, the gRPC target, a JWKS and every discovered endpoint; there is no opt-out.
+  `with_custom_ca` **adds** its certificates to the system roots. An HTTP client that the caller
+  supplies keeps its own TLS settings.
+- **`ES384` beside `EdDSA`.** The type of the key fixes the algorithm.
+- **Batches (§11.2 rule 15).** `batch_check` splits a list of more than 100 checks into requests of
+  at most 100, sent in order, and returns every decision or an error. An `action` or `scope` over
+  256 bytes of UTF-8 is refused by the server, never cut.
+- **Guards** take a resource id only as 8-4-4-4-12. This SDK has no guard that is declared on a
+  type, so the inheritance rule 14 of §11.2 has nothing to apply to.
+- **Second factor (§2, §5.2).** `AuthzKind::SecondFactorRequired`, `SecondFactorProof`,
+  `webauthn_step_up_start` and the `*_with_proof` / `*_with_factor` methods; see
+  [Account lifecycle](#account-lifecycle-and-mfa-enrolment-25).
+- **Mailed links (§25.4).** A reset or verification link carries its token in the fragment
+  (`#token=`), older ones in the query (`?token=`). This SDK parses no link: a page of your own
+  reads the fragment first, then the query, and removes both from the address bar.
+- **Revocation feed, reactor limits, manifest drift, introspection**: see the changelog.
+
+The second-factor operations, the callback members, `email_verified` and the server-side limits need
+AXIAM 1.10.0; the other rules hold against any server.
+
+Before it, **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
 `email_templates` namespace (eight operations) and `privacy().get_oidc_consent_client()`, optional
 new model members (`tokens_valid_after`, `address_history`, `link_deletion_grace_days`, and
 `algorithm` on the three passkey models), discovery members that can be absent, verification against
@@ -323,7 +347,8 @@ A request, retry, auto-paged listing, manifest operation or device or CIBA polli
 the session it started under. After a sign-in, `logout()` or `close()` it sends nothing more and
 returns `AxiamError::Auth` (a closed client may answer with its own error), and the answer of an
 earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
-returns an error and signs nobody in. Sign-ins are ordered by when they were started: one that
+returns an error and signs nobody in; `login_opaque` then sends neither its second request nor the
+password of its fallback. Sign-ins are ordered by when they were started: one that
 completes after a later-started one has signed the client in returns `AxiamError::Auth` and is not
 adopted, while a later one that fails does not stop an earlier one; an MFA challenge that arrives
 for an older sign-in is not kept either. A REST call answered `401`, `check_access` and the account
@@ -426,7 +451,7 @@ with a stale allow.
 ### §10.1 minimum local-verification set
 
 `JwksVerifier::verify` is the documented guard entry point and applies **every** §10.1
-rule on every inbound token: EdDSA `alg` pinned before the JWKS is consulted, a REQUIRED
+rule on every inbound token: `alg` filtered to `EdDSA` or `ES384` before the JWKS is consulted and then decided by the key, a REQUIRED
 numeric `exp`, `nbf` honoured when present, `tenant_id` asserted against the configured
 tenant, `iss`/`aud` checked when configured, all under a named 60-second
 `CLOCK_SKEW_LEEWAY_SECS`. The §10 `AxiamUser` extractor and the §11 `require_auth` /
@@ -504,12 +529,18 @@ use axiam_sdk::token::revocation::RevocationFeed;
 let verifier = JwksVerifier::new(http.clone(), &base_url)?
     .expect_tenant_id(tenant_uuid)
     .expect_audience("axiam:user")
-    .with_revocation_feed(RevocationFeed::new(http, &base_url)?);
+    .with_revocation_feed(RevocationFeed::for_client(&client)?);
 ```
 
 **It is not a control, and every property follows from that.** It is off unless you
 attach one. It is never consulted over the network on the request path — `verify` reads
-a cached set and, at most, starts a refresh whose result the *next* caller sees. And it
+the held set and, when a poll is due, starts **one** background fetch whose result the *next*
+caller sees; only until the first attempt has ended do callers wait, all on that fetch and for no
+longer than its 5 s timeout. The held set ages out after the document's `ttl`, `ETag`,
+`Retry-After` and `Cache-Control: max-age` are honoured, and three failures in a row are logged
+once (`tracing` target `axiam_sdk::revocation`). `for_client` fetches with the client's own
+transport, custom CA included; `new` takes a `reqwest::Client` of yours, whose TLS is then your
+responsibility. And it
 **never fails closed**: an unreachable feed, a non-`200`, a body that does not parse, or
 an `alg` this build does not know all behave exactly as no feed at all — not as an empty
 list, which would assert that nothing has been revoked and is a guard silently honouring
@@ -536,7 +567,7 @@ dependencies for the transports/integrations it actually uses:
 
 | Feature | Default | Enables |
 |---------|---------|---------|
-| `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS/EdDSA verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
+| `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS (EdDSA/ES384) verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
 | `grpc` | on | `AuthzGrpcClient` gRPC transport: `check_access`/`batch_check`; `UserInfoGrpcClient` gRPC `get_user_info` (OIDC identity read, CONTRACT §1.1); `TokenGrpcClient` gRPC `validate_token`/`introspect_token` (CONTRACT §1.1.1, reading `cnf` per §10.3) — all over a shared lazily-connected `tonic::Channel`, with the shared single-flight refresh guard driven on `UNAUTHENTICATED` |
 | `amqp` | on | `consume(amqp_url, queue, signing_key, target, skew, handler)` closure-handler AMQP consumer with mandatory pre-handler HMAC-SHA256 verification (CONTRACT.md §8), `AuthzRequester` — signed AMQP authorization requests with verified, bound answers (CONTRACT.md §8), and `reactor_serve(config, handler)` — the CONTRACT.md §22 reactor runtime (hook events, signed in **both** directions) |
 | `observability` | off | Enables `tracing` instrumentation crate-wide beyond what is always emitted regardless of this flag: the AMQP security events, the error of a role rebind nobody waits for (§27.6.1) and the Actix guard's refusals |
@@ -755,7 +786,7 @@ reference implementation of [`axiam_sdk::oidc::OidcStateStore`] — and pass `no
 
 The five §12.5 secret fields — `access_token`, `refresh_token`, `id_token`, `client_secret`,
 `code_verifier` — are all [`Sensitive<String>`](#security-notes); `state` and `nonce` are **not**
-secrets and are plain `String`s. ID-token validation is `EdDSA`-only (rejecting `alg: none` and
+secrets and are plain `String`s. ID-token validation accepts `EdDSA` and `ES384`, as the key decides, (rejecting `alg: none` and
 every other algorithm outright) and all-or-nothing: on any failure the whole token set —
 including the access and refresh tokens from the same response — is discarded and an `AuthError`
 carrying one of `invalid_alg`/`unknown_kid`/`invalid_signature`/`invalid_issuer`/
@@ -977,6 +1008,20 @@ own panic reaches the runtime unchanged so nothing is published.
 See [`examples/reactor/`](examples/reactor/) for a complete three-hook reactor with
 graceful shutdown and a telemetry hook.
 
+#### What a delivery goes through (contract 1.77)
+
+A body of more than 1 MiB, or nested more than 128 levels deep, is refused before anything of it is
+parsed. The MAC is then checked over **the received bytes** (the body with the signature's value
+replaced by `null`), and the body is decoded once: one object, no top-level name twice, `payload` an
+object. Then `key_version`, the tenant, freshness and the nonce. A refusal at any step publishes
+nothing, calls no handler, settles the delivery without requeue and logs one warning. A handler that
+panics or outlives `timeout_ms` publishes nothing either, and the runtime goes on. An application with
+its own transport calls `amqp::reactor::verify_event_bytes`; `verify_event` (a decoded `Value`)
+serializes the event again and is not for received messages.
+
+On `grant.pre_assign` read `payload.grantee_kind` and **deny a value you do not know**, as the
+example's handler does.
+
 #### The five hookable events, and their allow-lists
 
 | Event | Mutable | Complete allow-list | Default failure policy |
@@ -1142,6 +1187,9 @@ The `401` of a refused token says `authentication failed` and nothing about why;
 reads the reason from `AxiamExtractorError::error`, or from the log: `tracing` target
 `axiam_sdk::middleware`, at `debug` for a refused token and at `warn` when the keys cannot be
 fetched. A misconfigured guard answers `500` with a fixed text and logs the detail at `error`.
+
+The attributes apply to functions only. This SDK has **no type-level guards**, so nothing is
+inherited from a type or a trait (§11.2 rule 14).
 
 For handlers that don't fit the attribute shape, the same logic is available
 programmatically via `middleware::RequireAccess`:
@@ -1819,6 +1867,26 @@ matters: it *is* `otpauth://…?secret=…`, so it contains the secret it sits b
 Wrapping only the secret would have wrapped nothing — the URI is the field that
 actually reaches a log, because it is the field you hand to a QR renderer.
 
+### A second factor on the account (contract 1.77)
+
+An account that has an authenticator app, a passkey or a security key proves it for every change of
+its sign-in factors and provider links. Without the proof the error is `AxiamError::Authz` with
+`kind: AuthzKind::SecondFactorRequired`; the client stays signed in and nothing was spent. Ask the
+person, then repeat the call with the first proof **and** the factor:
+
+```rust
+let first = LinkProof::password(password); // or LinkProof::step_up_token(token)
+let factor = SecondFactorProof::totp(code);
+// or a passkey: sign `webauthn_step_up_start()` (§24.6), then
+// SecondFactorProof::webauthn(challenge.state_token, response)
+client.mfa_confirm_with_proof(new_app_code, Some(&first), Some(&factor)).await?;
+```
+
+The same pair goes to `webauthn_register_finish_with_proof` and to
+`users().delete_mfa_method_with_proof` / `reset_mfa_with_proof` on the own account; provider links
+have `*_with_factor`. Every proof works once, and no request that carries one is sent again. An
+account whose password a directory holds sends that password for every factor, the first included.
+
 ## Linking a sign-in provider (§38, contract 1.74)
 
 Four operations on `AxiamClient` link a provider to the account of the person who is **signed in**
@@ -1845,6 +1913,11 @@ administrator's invitation. The native ID-token link (§38 row 3) is not impleme
 ### Step-up, the choice of proof and link offers (contract 1.75)
 
 The operations above are unchanged; these are added.
+
+- **Your own callback page (contract 1.77).** Serve it at the address the configuration names for the
+  provider, and pass the last path segment and the returned `iss` as a `CallbackReturn` to
+  `sso_complete_with_return`, `sso_complete_oauth2_with_return`,
+  `complete_provider_link_with_return` or `complete_provider_link_step_up_with_return`.
 
 - **One proof, chosen by you.** `start_provider_link_with_proof` and `unlink_provider_with_proof` take a
   `LinkProof`: `LinkProof::password(...)` or `LinkProof::step_up_token(...)`. The SDK never picks one, keeps one
@@ -2047,6 +2120,7 @@ client.confirm_password_reset(&PasswordResetConfirmation {
 }).await?;
 ```
 
+The mailed link carries the token in its fragment (see [Contract conformance](#contract-conformance)).
 The context discloses no identity, and a `404` covers unknown, expired and
 already-consumed without distinguishing them.
 
@@ -2472,6 +2546,20 @@ all of the subject's direct assignments of that role:
 | listed, not held | `Create` | assign |
 | held, not listed | `Remove` | unassign that scope |
 
+#### A role's grants have drift (contract 1.77)
+
+A grant the manifest states is compared with the held one: its `effect` by value and its scopes as
+a set. A difference is one `Update`, which `apply` performs as **revoke, then grant**, because the
+server has no replace call. An omitted effect states nothing, and so does an empty scope list
+(`GrantSpec::scopes` is a `Vec`, which cannot tell the two apart), so the new grant carries the held
+value over: an `Update` of the scopes never turns a deny into an allow, and a manifest cannot widen a
+narrowed grant back to the whole resource (revoke it with `roles().revoke_permission` for that).
+
+**Between the two calls the role holds neither grant.** If the new grant fails, the outcome is
+`Outcome::GrantUpdateFailed`, the role holds **neither** the old nor the new grant, and `apply` stops;
+the next run plans a `Create`. Where the old grant was a `deny`, losing it **widens access** for that
+time. A dropped `apply` still sends the grant once the revoke has gone out.
+
 A role the subject's `roles` do not name is left alone, and a subject with no roles loses
 nothing. **Moving** a role is a `Create` and a `Remove`, in that order: a refused assignment
 leaves the subject as it was, and a refused removal leaves both, which the outcome says and the
@@ -2760,7 +2848,9 @@ let mut config = SsfReceiverConfig::new(
 config.access_token_provider = Some(Arc::new(move || Box::pin(fetch_ssf_manage_token())));
 let receiver = SsfReceiver::new(&client, config)?;
 
-// Push: verify, then answer 202 — or 400 {"err": reason.push_error_code()} for a
+// Push: FIRST compare the request's `Authorization` header with the one you configured on the
+// stream, and answer 401 otherwise — an anonymous body is not worth a verification.
+// Then verify, and answer 202 — or 400 {"err": reason.push_error_code()} for a
 // refusal. An error with no `set_failure_reason` (the JWKS fetch failed) is no
 // verdict on the SET: answer 5xx, so the transmitter retries.
 let event = receiver.verify_set(&body).await?;
@@ -2875,7 +2965,14 @@ the §24.6a JSON bridge instead.
   return value to a log/`Debug`/serialization sink.
 - **TLS** (§6): strict TLS verification against the system trust store is always on. The only
   escape hatch is `with_custom_ca(pem)` for development environments with self-signed
-  certificates — there is no API surface that disables or skips certificate verification.
+  certificates — there is no API surface that disables or skips certificate verification. It
+  **adds** its certificates to the system roots, on every transport.
+- **`https` only** (§6, contract 1.77, no opt-out): every HTTP and gRPC address — the base URL, the
+  gRPC target, JWKS, revocation feed and SSF addresses, and every endpoint a discovery document
+  names — must be `https`. `http` is accepted for `localhost`, `127.0.0.0/8` and `[::1]` alone.
+  A configured address is refused when the object is built, a discovered one before the first
+  request to it. A `reqwest::Client`, tonic `Channel` or lapin `Channel` that you supply keeps your
+  own settings: you then answer for host name verification, redirects and the TLS 1.3 floor.
 
 ### TLS 1.3 minimum (contract 1.73, CONTRACT.md §6.3)
 

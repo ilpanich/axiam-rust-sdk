@@ -297,14 +297,18 @@ impl RoleSpec {
 pub struct GrantSpec {
     /// The `key` of the [`PermissionSpec`] being granted.
     pub permission: String,
-    /// Allow or deny. `None` lets the server default, which is allow.
+    /// Allow or deny. `None` states nothing: a new grant takes the server's
+    /// default, allow, and a held grant keeps its effect.
     ///
     /// A [`Deny`](PermissionEffect::Deny) grant overrides **every** allow, at
     /// any depth of the resource hierarchy and at equal specificity — AXIAM's
     /// RBAC engine is deny-override, not most-specific-wins.
     pub effect: Option<PermissionEffect>,
     /// The `key`s of the [`ScopeSpec`]s this grant is narrowed to. Empty means
-    /// the whole resource.
+    /// the whole resource for a new grant. For a held one it states nothing:
+    /// the type cannot tell "none stated" from "no scopes", so a manifest
+    /// cannot widen a narrowed grant back to the whole resource (revoke it
+    /// with `roles().revoke_permission` for that).
     pub scopes: Vec<String>,
 }
 

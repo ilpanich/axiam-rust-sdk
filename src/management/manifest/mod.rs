@@ -111,7 +111,7 @@ pub use spec::{
     ScopeSpec, ServiceAccountSpec, UserSpec,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -163,7 +163,7 @@ struct Snapshot {
     /// Read only when the manifest names a service account, so a manifest
     /// without that section costs no request it did not cost before 1.51.
     service_accounts: Vec<models::ServiceAccountResponse>,
-    role_grants: HashMap<Uuid, Vec<Uuid>>,
+    role_grants: HashMap<Uuid, Vec<HeldGrant>>,
     role_users: HashMap<Uuid, Vec<Held>>,
     role_groups: HashMap<Uuid, Vec<Held>>,
     role_service_accounts: HashMap<Uuid, Vec<Held>>,
@@ -326,7 +326,11 @@ impl<'c> Manifest<'c> {
                     .list_permissions(role.id)
                     .await?
                     .into_iter()
-                    .map(|g| g.permission.id)
+                    .map(|g| HeldGrant {
+                        permission: g.permission.id,
+                        effect: g.effect,
+                        scope_ids: g.scope_ids,
+                    })
                     .collect::<Vec<_>>(),
             );
             role_users.insert(
@@ -415,6 +419,50 @@ impl<'c> Manifest<'c> {
     }
 }
 
+/// A role → permission grant as the server holds it.
+#[derive(Debug, Clone)]
+struct HeldGrant {
+    permission: Uuid,
+    effect: models::PermissionEffect,
+    scope_ids: Vec<Uuid>,
+}
+
+/// What a stated grant differs in from the held one, as the text of its plan
+/// entry; `None` when nothing stated differs. An omitted effect and an empty
+/// scope list state nothing ([`GrantSpec`]). Scopes are compared as a set of
+/// ids, and a scope still to be created differs by definition.
+fn grant_drift(
+    grant: &GrantSpec,
+    held: &HeldGrant,
+    scope_ids: &HashMap<String, Uuid>,
+) -> Option<String> {
+    let mut differs = Vec::new();
+    if let Some(effect) = grant.effect.as_ref().filter(|e| **e != held.effect) {
+        differs.push(format!("effect {:?} -> {effect:?}", held.effect));
+    }
+    if !grant.scopes.is_empty() {
+        let stated: Option<HashSet<Uuid>> = grant
+            .scopes
+            .iter()
+            .map(|key| scope_ids.get(key).copied())
+            .collect();
+        if stated != Some(held.scope_ids.iter().copied().collect()) {
+            let names: Vec<String> = held
+                .scope_ids
+                .iter()
+                .map(
+                    |id| match scope_ids.iter().find(|(_, known)| *known == id) {
+                        Some((key, _)) => key.clone(),
+                        None => id.to_string(),
+                    },
+                )
+                .collect();
+            differs.push(format!("scopes {names:?} -> {:?}", grant.scopes));
+        }
+    }
+    (!differs.is_empty()).then(|| format!(": {}", differs.join(", ")))
+}
+
 /// One executable step, carrying manifest keys rather than ids.
 ///
 /// Keys, not ids, because a child resource's parent may not exist until the
@@ -462,6 +510,14 @@ enum Step {
         key: String,
         description: String,
         is_global: bool,
+    },
+    /// §27.6.1 item 5: revoke, then grant.
+    RegrantPermission {
+        role: String,
+        permission: String,
+        effect: Option<models::PermissionEffect>,
+        scopes: Vec<String>,
+        held: HeldGrant,
     },
     GrantPermission {
         role: String,
@@ -773,9 +829,9 @@ impl<'c> Manifest<'c> {
             }
         }
 
-        // Role grants. Present-or-absent only: a grant this manifest does not
-        // mention is left alone (§27.6 rule 3), which is also why there is no
-        // "revoke" step.
+        // Role grants. A grant this manifest does not mention is left alone
+        // (§27.6 rule 3), so nothing is revoked on its own; `effect` and the
+        // scopes of a stated grant are drift (§27.6.1 item 5, contract 1.77).
         for spec in &manifest.roles {
             let held = resolved
                 .roles
@@ -783,30 +839,38 @@ impl<'c> Manifest<'c> {
                 .and_then(|id| snapshot.role_grants.get(id));
             for grant in &spec.grants {
                 let permission_id = resolved.permissions.get(&grant.permission).copied();
-                let present =
-                    matches!((held, permission_id), (Some(list), Some(pid)) if list.contains(&pid));
-                steps.push((
-                    action(
-                        if present {
-                            Change::NoChange
-                        } else {
-                            Change::Create
-                        },
-                        Target::RoleGrant,
-                        &spec.key,
-                        format!("role {:?} grants {:?}", spec.name, grant.permission),
-                    ),
-                    if present {
-                        Step::Noop
-                    } else {
+                let existing = permission_id.and_then(|pid| {
+                    held.and_then(|list| list.iter().find(|h| h.permission == pid))
+                });
+                let mut summary = format!("role {:?} grants {:?}", spec.name, grant.permission);
+                let (change, step) = match existing {
+                    None => (
+                        Change::Create,
                         Step::GrantPermission {
                             role: spec.key.clone(),
                             permission: grant.permission.clone(),
                             effect: grant.effect.clone(),
                             scopes: grant.scopes.clone(),
+                        },
+                    ),
+                    Some(held) => match grant_drift(grant, held, &resolved.scopes) {
+                        None => (Change::NoChange, Step::Noop),
+                        Some(drift) => {
+                            summary.push_str(&drift);
+                            (
+                                Change::Update,
+                                Step::RegrantPermission {
+                                    role: spec.key.clone(),
+                                    permission: grant.permission.clone(),
+                                    effect: grant.effect.clone(),
+                                    scopes: grant.scopes.clone(),
+                                    held: held.clone(),
+                                },
+                            )
                         }
                     },
-                ));
+                };
+                steps.push((action(change, Target::RoleGrant, &spec.key, summary), step));
             }
         }
 
@@ -1302,6 +1366,15 @@ impl<'c> Manifest<'c> {
                         )),
                     ));
                 }
+                Err(StepError::GrantLost(e)) => {
+                    stopped = true;
+                    out.push((
+                        action,
+                        Outcome::GrantUpdateFailed {
+                            error: e.to_string(),
+                        },
+                    ));
+                }
                 Err(StepError::Rebind(failure)) => {
                     let RebindFailure { error, restore } = *failure;
                     stopped = true;
@@ -1455,19 +1528,46 @@ impl<'c> Manifest<'c> {
                     .map(|s| lookup(&resolved.scopes, s, "scope"))
                     .collect::<Result<Vec<_>, _>>()?;
                 c.roles()
-                    .grant_permission(
-                        role_id,
-                        &models::GrantPermissionRequest {
-                            permission_id,
-                            effect,
-                            scope_ids: if scope_ids.is_empty() {
-                                None
-                            } else {
-                                Some(scope_ids)
-                            },
-                        },
-                    )
+                    .grant_permission(role_id, &grant_request(permission_id, effect, scope_ids))
                     .await?;
+            }
+            Step::RegrantPermission {
+                role,
+                permission,
+                effect,
+                scopes,
+                held,
+            } => {
+                // Every lookup before the first write, as for a rebind.
+                let role_id = lookup(&resolved.roles, &role, "role")?;
+                let permission_id = lookup(&resolved.permissions, &permission, "permission")?;
+                let scope_ids = if scopes.is_empty() {
+                    held.scope_ids.clone()
+                } else {
+                    scopes
+                        .iter()
+                        .map(|s| lookup(&resolved.scopes, s, "scope"))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let effect = effect.unwrap_or_else(|| held.effect.clone());
+                // An effect this SDK does not know is never sent back (§34.4 R-22), so it
+                // cannot be carried over: say so while the old grant is still there.
+                if matches!(effect, models::PermissionEffect::Unknown(_)) {
+                    return Err(AxiamError::network(
+                        "the held grant has an effect this SDK does not know; state the effect",
+                    )
+                    .into());
+                }
+                let wanted = grant_request(permission_id, Some(effect), scope_ids);
+                let gate = Arc::clone(gate);
+                let client = self.client.clone();
+                let (caller, _waiting) = tokio::sync::oneshot::channel::<()>();
+                crate::detached::run_detached(async move {
+                    let _gate = gate;
+                    let this = Manifest { client: &client };
+                    Ok(this.regrant(role_id, wanted, held, caller).await)
+                })
+                .await??;
             }
             Step::CreateGroup {
                 key,
@@ -1727,6 +1827,42 @@ impl<'c> Manifest<'c> {
         Ok(())
     }
 
+    /// §27.6.1 item 5: revoke the held grant, then make the new one. Run through
+    /// `run_detached`, so a dropped `apply` does not leave the role with neither.
+    async fn regrant(
+        &self,
+        role_id: Uuid,
+        wanted: models::GrantPermissionRequest,
+        held: HeldGrant,
+        caller: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<(), StepError> {
+        let roles = self.client.roles();
+        match roles.revoke_permission(role_id, held.permission).await {
+            Ok(()) => {}
+            // AXIAM's own 404: the grant the plan wanted gone is not there.
+            Err(e) if e.is_not_found() && e.error_code() == Some("not_found") => {}
+            Err(error) => {
+                // As for a rebind: a caller that stopped waiting cannot look, so where the
+                // revoke may have happened, the old grant is made again.
+                if caller.is_closed() && self.outcome_unknown(&error) {
+                    let old = grant_request(held.permission, Some(held.effect), held.scope_ids);
+                    // A 409 says the grant is still there.
+                    if !holds_binding(&roles.grant_permission(role_id, &old).await) {
+                        report_lost_grant(role_id, held.permission);
+                    }
+                }
+                return Err(error.into());
+            }
+        }
+        if let Err(error) = roles.grant_permission(role_id, &wanted).await {
+            if caller.is_closed() {
+                report_lost_grant(role_id, held.permission);
+            }
+            return Err(StepError::GrantLost(error));
+        }
+        Ok(())
+    }
+
     /// Whether the server may have carried out a write that failed with `error`.
     fn outcome_unknown(&self, error: &AxiamError) -> bool {
         // In a browser the answer to a request of a session that has ended is
@@ -1861,6 +1997,8 @@ enum Done {
 /// How a step failed.
 enum StepError {
     Plain(AxiamError),
+    /// A grant `Update` whose new grant failed after the old one was revoked.
+    GrantLost(AxiamError),
     /// A binding `Update` whose unassign found nothing to remove and whose
     /// assign then failed.
     NothingHeld(AxiamError),
@@ -1889,6 +2027,30 @@ fn report_lost_binding(kind: Subject, role_id: Uuid, subject_id: Uuid, resource_
         subject_id = %subject_id,
         resource_id = %resource_id.map_or_else(|| "none".to_owned(), |id| id.to_string()),
         "apply was dropped and its role rebind ended without the binding in place, or without \
+         knowing: run plan, and look before the next apply"
+    );
+}
+
+/// The grant body; an empty scope list is the whole resource and is omitted.
+fn grant_request(
+    permission_id: Uuid,
+    effect: Option<models::PermissionEffect>,
+    scope_ids: Vec<Uuid>,
+) -> models::GrantPermissionRequest {
+    models::GrantPermissionRequest {
+        permission_id,
+        effect,
+        scope_ids: (!scope_ids.is_empty()).then_some(scope_ids),
+    }
+}
+
+/// [`report_lost_binding`], for a grant: the role may hold neither grant.
+fn report_lost_grant(role_id: Uuid, permission_id: Uuid) {
+    tracing::error!(
+        target: "axiam_sdk::manifest",
+        role_id = %role_id,
+        permission_id = %permission_id,
+        "apply was dropped and its grant update ended without the grant in place, or without \
          knowing: run plan, and look before the next apply"
     );
 }

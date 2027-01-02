@@ -154,20 +154,7 @@ impl AxiamClientBuilder {
     /// sole exception is a loopback host (localhost/127.0.0.1/::1) for local
     /// development.
     pub fn base_url(mut self, url: impl AsRef<str>) -> Result<Self, AxiamError> {
-        let parsed = url::Url::parse(url.as_ref()).map_err(|e| AxiamError::Network {
-            message: format!("invalid base_url: {e}"),
-            source: None,
-        })?;
-        crate::url_guard::ensure_secure_scheme(
-            "base_url",
-            parsed.scheme(),
-            parsed.host_str(),
-            "https",
-        )
-        .map_err(|message| AxiamError::Network {
-            message,
-            source: None,
-        })?;
+        let parsed = crate::url_guard::secure_url("base_url", url.as_ref())?;
         self.base_url = Some(parsed);
         Ok(self)
     }
@@ -1444,6 +1431,9 @@ impl AxiamClient {
         }
         self.take_pending_mfa_challenge();
         self.set_principal_scope(None);
+        if let Ok(mut principal) = self.inner.resolved_principal_tenant_id.write() {
+            *principal = None;
+        }
         self.set_bearer_credential(false);
         self.decision_memo().clear();
         previous
@@ -1542,8 +1532,10 @@ impl AxiamClient {
         Ok(())
     }
 
-    /// Refuse an answer that opens no session yet (a challenge, or the pending
-    /// MFA setup) when it arrives after `logout`, `close` or a newer sign-in.
+    /// Whether the sign-in may still complete: refused after `logout`, `close` or
+    /// the adoption of a newer one. Asked before each further request (§9 rule 9)
+    /// and when an answer opens no session yet (a challenge, the pending MFA
+    /// setup).
     pub(crate) fn ensure_wanted(&self, sign_in: &SignIn) -> Result<(), AxiamError> {
         let state = self.inner.token_manager.lock();
         self.still_current(&state, sign_in)
@@ -1554,7 +1546,7 @@ impl AxiamClient {
         if state.superseded(sign_in.start) {
             return Err(AxiamError::auth(
                 "a sign-in started after this one has already signed this client in; this \
-                 challenge was not kept",
+                 one was given up",
             ));
         }
         Ok(())
@@ -2041,30 +2033,9 @@ impl AxiamClient {
         {
             return Ok(existing);
         }
-        let url = url::Url::parse(jwks_uri).map_err(|e| AxiamError::Network {
-            message: format!("invalid jwks_uri in discovery document: {e}"),
-            source: None,
-        })?;
-        // X-2: `jwks_uri` is remote input — it is whatever the OIDC discovery
-        // document advertises, not a URL this process composed. `base_url` is
-        // scheme-checked in `AxiamClientBuilder::base_url`, but nothing had
-        // checked this one, so a discovery document naming `http://…` would
-        // have had the SDK fetch its ID-token signing keys over cleartext.
-        // That is a trust-anchor substitution primitive: an on-path attacker
-        // rewrites the JWKS response, and every ID token it then signs
-        // verifies. Refuse it here, at the only unguarded entry into
-        // `JwksVerifier::for_jwks_url`, with the same loopback carve-out the
-        // other transports get.
-        crate::url_guard::ensure_secure_scheme(
-            "OIDC jwks_uri",
-            url.scheme(),
-            url.host_str(),
-            "https",
-        )
-        .map_err(|message| AxiamError::Network {
-            message,
-            source: None,
-        })?;
+        // X-2: `jwks_uri` is remote input. Fetching signing keys over cleartext
+        // would let an on-path attacker substitute the trust anchor.
+        let url = crate::url_guard::secure_url("jwks_uri", jwks_uri)?;
         let verifier = Arc::new(JwksVerifier::for_jwks_url(
             self.inner.http_bare.clone(),
             url,
@@ -2133,16 +2104,16 @@ impl AxiamClient {
     }
 
     /// The tenant the signed-in principal's record lives in — CONTRACT.md
-    /// §5.2.2. `None` until a login has reported one.
+    /// §5.2.2 — and the number of the session that named it: a request with this
+    /// id goes out under that session only (§27.4 rule 3). `None` until a login
+    /// has reported one, and after the session ended.
     ///
     /// Only the OPAQUE login path reads it, so it exists only with `opaque`.
     #[cfg(feature = "opaque")]
-    pub(crate) fn resolved_principal_tenant_id(&self) -> Option<Uuid> {
-        self.inner
-            .resolved_principal_tenant_id
-            .read()
-            .ok()
-            .and_then(|g| *g)
+    pub(crate) fn resolved_principal_tenant_id(&self) -> Option<(Uuid, u64)> {
+        let _state = self.inner.token_manager.lock();
+        let id = self.inner.resolved_principal_tenant_id.read().ok()?;
+        id.map(|id| (id, self.inner.token_manager.epoch()))
     }
 
     /// Build a [`GrpcChannelConfig`](crate::grpc::GrpcChannelConfig) that

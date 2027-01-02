@@ -470,6 +470,78 @@ pub enum AttributeSource {
     Unknown(String),
 }
 
+/// The newest signed batch. To notice that the newest batches were removed,
+/// compare it with an earlier answer or with the server's log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditChainHead {
+    /// Its SHA-256 digest, in hexadecimal.
+    pub digest: String,
+    /// Its number, counted from 0.
+    pub sequence: i64,
+    /// When it was signed.
+    pub signed_at: String,
+}
+
+/// One discrepancy. It names rows and batches by id and number only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditFinding {
+    /// What is wrong.
+    pub kind: AuditFindingKind,
+    /// The audit row, for a finding about a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<Uuid>,
+    /// The number of the batch in its chain: the one that signed the row, or the
+    /// one the finding is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
+    /// The time of the row, or of the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+/// What is wrong with the signed evidence over the audit log (TA-25).
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`AuditFindingKind::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AuditFindingKind {
+    /// `row_changed`
+    #[serde(rename = "row_changed")]
+    RowChanged,
+    /// `row_deleted`
+    #[serde(rename = "row_deleted")]
+    RowDeleted,
+    /// `row_inserted`
+    #[serde(rename = "row_inserted")]
+    RowInserted,
+    /// `batch_invalid`
+    #[serde(rename = "batch_invalid")]
+    BatchInvalid,
+    /// `batch_unknown_key`
+    #[serde(rename = "batch_unknown_key")]
+    BatchUnknownKey,
+    /// `batch_missing`
+    #[serde(rename = "batch_missing")]
+    BatchMissing,
+    /// `batch_chain_broken`
+    #[serde(rename = "batch_chain_broken")]
+    BatchChainBroken,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
 /// `AuditLogEntry` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
@@ -536,6 +608,34 @@ pub enum AuditOutcome {
     /// understand.
     #[serde(untagged)]
     Unknown(String),
+}
+
+/// The result of comparing a part of the audit log with its signatures
+/// (TA-25). `axiam_core::audit_evidence` says what it proves and what not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditVerification {
+    /// Batches whose signature was checked and fits.
+    pub batches_verified: i64,
+    /// What is wrong. Empty: nothing, in the part that was looked at.
+    pub findings: Vec<AuditFinding>,
+    /// `head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<AuditChainHead>,
+    /// Where to go on: pass it as `cursor`, with the same range. Absent when the
+    /// range is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// The time of the oldest of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_pending_at: Option<String>,
+    /// Signed rows that retention deleted.
+    pub rows_aged_out: i64,
+    /// Rows not signed yet.
+    pub rows_pending: i64,
+    /// Rows that are what was signed.
+    pub rows_verified: i64,
+    /// Whether this server has a key and signs new rows.
+    pub signing_enabled: bool,
 }
 
 /// Whether this client's authorization requests may carry OpenID Connect's
@@ -755,9 +855,10 @@ pub struct Certificate {
 /// Certificate issuance constraints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CertificatePolicy {
-    /// `default_cert_validity_days`.
+    /// Validity of a certificate whose request names none, held to the cap.
     pub default_cert_validity_days: i32,
-    /// `max_cert_validity_days`.
+    /// The longest validity an issued certificate may have; it only lowers the
+    /// deployment's ceiling.
     pub max_cert_validity_days: i32,
     /// The names a `Server` certificate may be issued for (S-7, DF-001): DNS
     /// suffixes (`.lakeside.internal`, strictly below), exact hosts
@@ -907,11 +1008,11 @@ pub enum CibaDeliveryMode {
 /// The JWS algorithm a CIBA client signs its authentication requests with
 /// (CIBA Core §4 `backchannel_authentication_request_signing_alg`, §7.1.1).
 ///
-/// Exactly the three algorithms AXIAM verifies on any client-signed JWT
-/// (`axiam_oauth2::jose::PERMITTED_ALGORITHMS`): FAPI 2.0 §5.3.1.1's list. A
-/// registration naming anything else — `RS256`, `HS256`, `none` — is refused
-/// rather than stored, so no row can hold an algorithm the verifier would not
-/// honour (D-61).
+/// Exactly the algorithms AXIAM verifies on any client-signed JWT
+/// (`axiam_oauth2::jose::PERMITTED_ALGORITHMS`): FAPI 2.0 §5.3.1.1's list and
+/// ES384. A registration naming anything else — `RS256`, `HS256`, `none` — is
+/// refused rather than stored, so no row can hold an algorithm the verifier
+/// would not honour (D-61).
 /// An **open** enum. A value this SDK does not know decodes to
 /// \[`CibaRequestSigningAlg::Unknown`\] carrying the string, rather than
 /// failing the response it arrived in -- CONTRACT §27.11 rule 1. A closed
@@ -929,6 +1030,8 @@ pub enum CibaRequestSigningAlg {
     ES256,
     /// `EdDSA`
     EdDSA,
+    /// `ES384`
+    ES384,
     /// A value not in this SDK's copy of the spec, kept verbatim.
     ///
     /// Reachable only by decoding; nothing in this SDK constructs it. Re-
@@ -1256,8 +1359,10 @@ pub struct CreateCertificateRequest {
     pub cert_type: CertificateType,
     /// `issuer_ca_id`.
     pub issuer_ca_id: Uuid,
-    /// `key_algorithm`.
-    pub key_algorithm: KeyAlgorithm,
+    /// `EcdsaP384` when omitted. `Ed25519` can still be chosen, but NIST
+    /// disallows it for new signatures after 2027-12-31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_algorithm: Option<KeyAlgorithm>,
     /// `metadata`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
@@ -1289,8 +1394,10 @@ pub struct CreateCertificateRequest {
     /// contract 1.62). `None` omits the key; `null` is never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
-    /// Validity duration in days.
-    pub validity_days: i32,
+    /// Validity duration in days, at most the tenant's cap. Without it the
+    /// tenant's `default_cert_validity_days` applies, held to that cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity_days: Option<i32>,
 }
 
 /// `CreateFederationConfigRequest` (generated from openapi.json).
@@ -1341,6 +1448,13 @@ pub struct CreateFederationConfigRequest {
     /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
     /// to read it.
     pub client_secret: Sensitive<String>,
+    /// SAML only: Assertion Consumer Service URLs outside AXIAM that the signed-
+    /// in link (`/api/v1/federation/saml/authn-request`) may use, compared
+    /// exactly. The server's own ACS URL needs no entry.
+    pub extra_acs_urls: Option<Vec<String>>,
+    /// SAML only: the IdP's entity ID, which the `Issuer` of its responses has to
+    /// equal. Omitted, it is taken from the metadata at the first sign-in.
+    pub idp_entity_id: Option<String>,
     /// SAML only: the PEM certificate the IdP signs its metadata document with
     /// (#530). When set, the metadata must carry one SHA-2 signature on its
     /// `EntityDescriptor` root that verifies against it, or no sign-in starts.
@@ -1412,6 +1526,10 @@ pub(crate) struct CreateFederationConfigRequestWire {
     pub(crate) client_id: String,
     pub(crate) client_secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extra_acs_urls: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) idp_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) idp_metadata_signing_cert_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) idp_signing_cert_pem: Option<String>,
@@ -1453,6 +1571,8 @@ impl From<&CreateFederationConfigRequest> for CreateFederationConfigRequestWire 
             button_icon: v.button_icon.clone(),
             client_id: v.client_id.clone(),
             client_secret: crate::management::error::expose_for_wire(&v.client_secret),
+            extra_acs_urls: v.extra_acs_urls.clone(),
+            idp_entity_id: v.idp_entity_id.clone(),
             idp_metadata_signing_cert_pem: v.idp_metadata_signing_cert_pem.clone(),
             idp_signing_cert_pem: v.idp_signing_cert_pem.clone(),
             manages_accounts: v.manages_accounts,
@@ -1592,7 +1712,7 @@ pub struct CreateOAuth2ClientRequest {
     /// this client means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authn_request_params: Option<AuthnRequestParamsMode>,
-    /// G-7 — CIBA Core §4: `PS256`, `ES256` or `EdDSA`. When set, every
+    /// G-7 — CIBA Core §4: `PS256`, `ES256`, `EdDSA` or `ES384`. When set, every
     /// backchannel authentication request must be a signed `request` JWT under
     /// this algorithm, verified against `jwks` or `jwks_uri` (exactly one is
     /// required; an inline `jwks` must hold a key of the algorithm). Required for
@@ -1664,6 +1784,13 @@ pub struct CreateOAuth2ClientRequest {
     pub dpop_require_nonce: Option<bool>,
     /// Grant types this client is authorized to use.
     pub grant_types: Vec<String>,
+    /// #1109 — OIDC Dynamic Client Registration §2: the algorithm of this
+    /// client's ID and logout tokens, `EdDSA` or `ES384`. `400` unless a key of
+    /// this deployment signs it (`id_token_signing_alg_values_supported`). Omit
+    /// for the deployment's own choice. When the deployment later stops signing
+    /// it, the client's grants are refused with `unauthorized_client`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<String>,
     /// RFC 7591 §2 — the client's public key set, inline, for `private_key_jwt`.
     /// Exactly one of `jwks` and `jwks_uri` may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1736,7 +1863,7 @@ pub struct CreateOAuth2ClientRequest {
 /// `CreatePermissionRequest` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreatePermissionRequest {
-    /// `action`.
+    /// At most 256 bytes of UTF-8.
     pub action: String,
     /// `description`.
     pub description: String,
@@ -1745,8 +1872,10 @@ pub struct CreatePermissionRequest {
 /// `CreatePgpKeyRequest` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreatePgpKeyRequest {
-    /// `algorithm`.
-    pub algorithm: PgpKeyAlgorithm,
+    /// `Rsa4096` when omitted. `Ed25519` can still be chosen, but NIST disallows
+    /// it for new signatures after 2027-12-31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<PgpKeyAlgorithm>,
     /// Email for the OpenPGP User ID.
     pub email: String,
     /// `name`.
@@ -1848,7 +1977,10 @@ pub struct CreateResourceRequest {
 pub struct CreateRoleRequest {
     /// `description`.
     pub description: String,
-    /// `is_global`.
+    /// A global role applies to every resource, whatever resource its assignment
+    /// names: in the tenant it is assigned in and, assigned in the organization
+    /// scope, in every tenant of the organization that the assignment's
+    /// `tenant_scope` admits.
     pub is_global: bool,
     /// `name`.
     pub name: String,
@@ -1946,7 +2078,7 @@ impl From<CreateScimTokenResponseWire> for CreateScimTokenResponse {
 pub struct CreateScopeRequest {
     /// `description`.
     pub description: String,
-    /// `name`.
+    /// At most 256 bytes of UTF-8.
     pub name: String,
 }
 
@@ -2315,12 +2447,11 @@ pub struct EmailTestResult {
 /// Email verification requirements.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmailVerificationPolicy {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
+    /// Hours an unverified account may still sign in with a password, never above
+    /// the deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`.
     pub email_verification_grace_period_hours: i32,
-    /// Stored and returned by the settings API, but not read by the server:
-    /// password sign-in refuses an unverified account after the deployment's
-    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
+    /// Whether password sign-in refuses an unverified account once the grace
+    /// period has passed.
     pub email_verification_required: bool,
 }
 
@@ -2338,6 +2469,62 @@ pub struct EncryptedExport {
     pub ciphertext_armored: String,
     /// `recipient_key_id`.
     pub recipient_key_id: Uuid,
+}
+
+/// Proof of a second factor the account already has: either `totp_code`, or
+/// `state_token` and `response`.
+/// Every field is optional, so this is a **sparse** body: what you leave
+/// `None` is left unchanged, and is omitted from the wire request entirely
+/// rather than sent as `null` (§27.4 rule 5). Construct it with
+/// `..Default::default()`.
+/// This type carries secret material (§27.5), so the field is
+/// \[`Sensitive`\](crate::Sensitive) and the type derives neither `Serialize`
+/// nor `Deserialize`. Read the secret with `.expose()`, deliberately, at the
+/// point you need it.
+#[derive(Debug, Clone, Default)]
+pub struct FactorProof {
+    /// The authenticator's answer to that challenge.
+    pub response: Option<serde_json::Value>,
+    /// The `state_token` of `POST /api/v1/auth/webauthn/step-up/start`.
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub state_token: Option<Sensitive<String>>,
+    /// A code of the account's authenticator app. Each works once, so the one
+    /// used to sign in does not.
+    ///
+    /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
+    /// to read it.
+    pub totp_code: Option<Sensitive<String>>,
+}
+
+/// Wire twin of [`FactorProof`] -- plain strings, private, never logged.
+///
+/// Not `Debug`: it holds the plaintext the public type wraps (§7 rule 1).
+#[derive(Clone, Serialize, Default, Deserialize)]
+pub(crate) struct FactorProofWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) response: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) totp_code: Option<String>,
+}
+
+impl From<&FactorProof> for FactorProofWire {
+    fn from(v: &FactorProof) -> Self {
+        Self {
+            response: v.response.clone(),
+            state_token: v
+                .state_token
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+            totp_code: v
+                .totp_code
+                .as_ref()
+                .map(crate::management::error::expose_for_wire),
+        }
+    }
 }
 
 /// What the server does when an interceptor does not produce a usable reply —
@@ -2408,12 +2595,22 @@ pub struct FederationConfigResponse {
     pub effective_scopes: Vec<String>,
     /// `enabled`.
     pub enabled: bool,
+    /// SAML only: whether a response with another issuer is refused. `false` for
+    /// a provider from before 1.10.0 until it is turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_idp_issuer: Option<bool>,
+    /// SAML only: the ACS URLs outside AXIAM the signed-in link may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_acs_urls: Option<Vec<String>>,
     /// Whether AXIAM ships this provider's own mark. When true the button uses it
     /// and `button_icon` is refused; when false the button reads "Sign in with
     /// \<provider>" and may carry a custom icon.
     pub has_bundled_mark: bool,
     /// `id`.
     pub id: Uuid,
+    /// SAML only: the IdP's entity ID; `null` until the metadata was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idp_entity_id: Option<String>,
     /// SAML only: the certificate the IdP's metadata must be signed with (#530);
     /// `null` when the metadata is not signature-checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2447,6 +2644,13 @@ pub struct FederationConfigResponse {
     /// Scopes as stored. Empty means "use the per-kind default"; see
     /// `effective_scopes`.
     pub scopes: Vec<String>,
+    /// Whether the provider returns the browser to the callback URL that
+    /// providers from before 1.10.0 share, instead of to its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_callback_url: Option<bool>,
+    /// Whether `shared_callback_url` may be turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_callback_url_available: Option<bool>,
     /// `tenant_id`.
     pub tenant_id: Uuid,
     /// OAuth2-variant token endpoint.
@@ -2892,6 +3096,11 @@ pub struct GrantPermissionRequest {
 pub struct GrantScopeConsent {
     /// The relying party the claims would be released to.
     pub client_id: String,
+    /// The RFC 8707 `resource` of the authorization request, if it names one.
+    /// Recorded for a self-registered client only, whose consent covers that
+    /// target and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     /// The sensitive scopes being consented to. Order does not matter; the record
     /// is written in the canonical order so that the same consent has one name.
     pub scopes: Vec<String>,
@@ -3024,7 +3233,8 @@ pub struct IssueSamlIdpCredential {
     pub issuer_ca_id: Uuid,
     /// The slot to fill; it must be empty.
     pub slot: SamlIdpSlot,
-    /// 1 to 730, default 365; never beyond the CA's own expiry.
+    /// 1 to 730, default 365, both lowered by the tenant's certificate settings;
+    /// never beyond the CA's own expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validity_days: Option<i64>,
 }
@@ -3258,8 +3468,8 @@ pub enum MfaMethodType {
 /// Multi-factor authentication policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MfaPolicy {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
+    /// Lifetime of MFA and WebAuthn challenges, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS`.
     pub mfa_challenge_lifetime_secs: i64,
     /// `mfa_enforced`.
     pub mfa_enforced: bool,
@@ -3591,6 +3801,9 @@ pub enum NotificationEventType {
     /// `scim_delivery_failed`
     #[serde(rename = "scim_delivery_failed")]
     ScimDeliveryFailed,
+    /// `audit_signing_failed`
+    #[serde(rename = "audit_signing_failed")]
+    AuditSigningFailed,
     /// A value not in this SDK's copy of the spec, kept verbatim.
     ///
     /// Reachable only by decoding; nothing in this SDK constructs it. Re-
@@ -3604,8 +3817,7 @@ pub enum NotificationEventType {
 /// Admin notification preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationPolicy {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// tenant's notification rules decide what is mailed.
+    /// Whether the tenant's notification rules send mail.
     pub admin_notifications_enabled: bool,
 }
 
@@ -3752,6 +3964,9 @@ pub struct OAuth2ClientResponse {
     pub grant_types: Vec<String>,
     /// `id`.
     pub id: Uuid,
+    /// `id_token_signed_response_alg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<TokenSigningAlg>,
     /// X5.1 — echoed so an operator can confirm which key source is registered.
     /// The document itself is public key material, so returning it leaks nothing;
     /// a `jwks_uri` is likewise public by construction.
@@ -3851,6 +4066,8 @@ pub struct OidcAuthorizeRequest {
     /// **Secret.** Redacted from every debug and log rendering; call `.expose()`
     /// to read it.
     pub current_password: Option<Sensitive<String>>,
+    /// `factor_proof`.
+    pub factor_proof: Option<FactorProof>,
     /// Nonce for replay protection (generated by the caller). Ignored: the server
     /// generates and keeps its own.
     pub nonce: String,
@@ -3874,6 +4091,8 @@ pub(crate) struct OidcAuthorizeRequestWire {
     pub(crate) config_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) current_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) factor_proof: Option<FactorProofWire>,
     pub(crate) nonce: String,
     pub(crate) redirect_uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3888,6 +4107,7 @@ impl From<&OidcAuthorizeRequest> for OidcAuthorizeRequestWire {
                 .current_password
                 .as_ref()
                 .map(crate::management::error::expose_for_wire),
+            factor_proof: v.factor_proof.as_ref().map(FactorProofWire::from),
             nonce: v.nonce.clone(),
             redirect_uri: v.redirect_uri.clone(),
             state: v.state.clone(),
@@ -3908,10 +4128,18 @@ pub struct OidcAuthorizeResponse {
 /// `OidcCallbackRequest` (generated from openapi.json).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OidcCallbackRequest {
+    /// The provider id at the end of the callback path the browser came back to
+    /// (T-65). Required when the provider has a callback URL of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_config_id: Option<Uuid>,
     /// Authorization code returned by the external IdP.
     pub code: String,
     /// ID of the federation config used in the authorization request.
     pub config_id: Uuid,
+    /// The `iss` parameter of the provider's answer (RFC 9207), as received.
+    /// Required when the provider announces that it sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
     /// Client-supplied nonce (SECHRD-07/D-04: retained for backward compatibility
     /// with older callers, but IGNORED for verification — `expected_nonce` always
     /// comes from the server-side `FederationLoginState` row looked up via
@@ -4833,7 +5061,10 @@ pub struct Role {
     pub description: String,
     /// `id`.
     pub id: Uuid,
-    /// Global roles grant permissions across all resources.
+    /// A global role applies to every resource, whatever resource its assignment
+    /// names: in the tenant it is assigned in and, assigned in the organization
+    /// scope, in every tenant of the organization that the assignment's
+    /// `tenant_scope` admits.
     pub is_global: bool,
     /// `name`.
     pub name: String,
@@ -5881,11 +6112,10 @@ pub struct SetOrgEmailConfig {
 /// Input for setting organization-level security settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetOrgSettings {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new access tokens, at least 60 seconds and never above the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS`.
     pub access_token_lifetime_secs: i64,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// tenant's notification rules decide what is mailed.
+    /// Whether the tenant's notification rules send mail.
     pub admin_notifications_enabled: bool,
     /// T21.5 — defaulted, so an API client written before this task lands on
     /// `enabled: false`, which is what every deployment did before client ID
@@ -5915,12 +6145,11 @@ pub struct SetOrgSettings {
     /// `dynamic_registration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_registration: Option<String>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
+    /// Hours an unverified account may still sign in with a password, never above
+    /// the deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`.
     pub email_verification_grace_period_hours: i32,
-    /// Stored and returned by the settings API, but not read by the server:
-    /// password sign-in refuses an unverified account after the deployment's
-    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
+    /// Whether password sign-in refuses an unverified account once the grace
+    /// period has passed.
     pub email_verification_required: bool,
     /// `external_client_allowed_resources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5937,8 +6166,8 @@ pub struct SetOrgSettings {
     pub max_failed_login_attempts: i32,
     /// `max_lockout_duration_secs`.
     pub max_lockout_duration_secs: i64,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
+    /// Lifetime of MFA and WebAuthn challenges, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS`.
     pub mfa_challenge_lifetime_secs: i64,
     /// `mfa_enforced`.
     pub mfa_enforced: bool,
@@ -5962,8 +6191,8 @@ pub struct SetOrgSettings {
     /// `revoke_session` — the stricter direction (F4-W1-06).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_reuse_response: Option<RefreshReuseResponse>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new refresh tokens and sessions, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS`.
     pub refresh_token_lifetime_secs: i64,
     /// `require_digits`.
     pub require_digits: bool,
@@ -6064,8 +6293,9 @@ pub struct SignCertificateCsrRequest {
     /// contract 1.62). `None` omits the key; `null` is never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
-    /// Validity duration in days.
-    pub validity_days: i32,
+    /// See \[`CreateCertificateRequest::validity_days`\].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity_days: Option<i32>,
 }
 
 /// Body of `POST .../tenants/{tenant_id}/signing-cas/sign-csr`.
@@ -6508,6 +6738,9 @@ pub enum TemplateKind {
     /// `password_changed`
     #[serde(rename = "password_changed")]
     PasswordChanged,
+    /// `sign_in_factor_changed`
+    #[serde(rename = "sign_in_factor_changed")]
+    SignInFactorChanged,
     /// A value not in this SDK's copy of the spec, kept verbatim.
     ///
     /// Reachable only by decoding; nothing in this SDK constructs it. Re-
@@ -6535,6 +6768,7 @@ impl TemplateKind {
             Self::FederationLinkInvitation => "federation_link_invitation",
             Self::FederationUnlinked => "federation_unlinked",
             Self::PasswordChanged => "password_changed",
+            Self::SignInFactorChanged => "sign_in_factor_changed",
             Self::Unknown(value) => value,
         }
     }
@@ -6643,12 +6877,11 @@ pub enum TenantKind {
 /// `..Default::default()`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TenantSettingsOverride {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new access tokens, at least 60 seconds and never above the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token_lifetime_secs: Option<i64>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// tenant's notification rules decide what is mailed.
+    /// Whether the tenant's notification rules send mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_notifications_enabled: Option<bool>,
     /// `cimd`.
@@ -6679,13 +6912,12 @@ pub struct TenantSettingsOverride {
     /// `dynamic_registration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_registration: Option<String>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS` applies.
+    /// Hours an unverified account may still sign in with a password, never above
+    /// the deployment's `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verification_grace_period_hours: Option<i32>,
-    /// Stored and returned by the settings API, but not read by the server:
-    /// password sign-in refuses an unverified account after the deployment's
-    /// `AXIAM__AUTH__EMAIL_VERIFICATION_GRACE_PERIOD_HOURS`, whatever this says.
+    /// Whether password sign-in refuses an unverified account once the grace
+    /// period has passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verification_required: Option<bool>,
     /// `external_client_allowed_resources`.
@@ -6709,8 +6941,8 @@ pub struct TenantSettingsOverride {
     /// `max_lockout_duration_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lockout_duration_secs: Option<i64>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS` applies.
+    /// Lifetime of MFA and WebAuthn challenges, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__MFA_CHALLENGE_LIFETIME_SECS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mfa_challenge_lifetime_secs: Option<i64>,
     /// `mfa_enforced`.
@@ -6734,8 +6966,8 @@ pub struct TenantSettingsOverride {
     /// `refresh_reuse_response`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_reuse_response: Option<RefreshReuseResponse>,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new refresh tokens and sessions, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token_lifetime_secs: Option<i64>,
     /// `require_digits`.
@@ -6875,12 +7107,42 @@ pub struct TokenExchangeTrustResponse {
 /// Token lifetime configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenPolicy {
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new access tokens, at least 60 seconds and never above the
+    /// deployment's `AXIAM__AUTH__ACCESS_TOKEN_LIFETIME_SECS`.
     pub access_token_lifetime_secs: i64,
-    /// Stored and returned by the settings API, but not read by the server: the
-    /// deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS` applies.
+    /// Lifetime of new refresh tokens and sessions, at least 60 seconds and never
+    /// above the deployment's `AXIAM__AUTH__REFRESH_TOKEN_LIFETIME_SECS`.
     pub refresh_token_lifetime_secs: i64,
+}
+
+/// A JWS algorithm AXIAM can sign its own tokens with (#1109).
+///
+/// What a client may register as `id_token_signed_response_alg`, and what a
+/// key of the deployment signs: Ed25519 keys sign \[`Self::EdDsa`\], P-384 keys
+/// \[`Self::Es384`\], and neither the other.
+/// An **open** enum. A value this SDK does not know decodes to
+/// \[`TokenSigningAlg::Unknown`\] carrying the string, rather than failing the
+/// response it arrived in -- CONTRACT §27.11 rule 1. A closed enum here turns
+/// the next value the server adds into a parse error on the whole `list`,
+/// taking down every record on the page over one field of one of them.
+/// `#\[non_exhaustive\]` is what makes adding a known variant later non-
+/// breaking for callers; this is what makes *not* knowing it survivable at
+/// runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TokenSigningAlg {
+    /// `EdDSA`
+    EdDSA,
+    /// `ES384`
+    ES384,
+    /// A value not in this SDK's copy of the spec, kept verbatim.
+    ///
+    /// Reachable only by decoding; nothing in this SDK constructs it. Re-
+    /// serializing round-trips the original string, so reading a record and
+    /// writing it back does not silently rewrite a field this SDK did not
+    /// understand.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// What to do with an AAGUID that has no MDS entry (i.e. FIDO Alliance has no
@@ -7172,6 +7434,20 @@ pub struct UpdateFederationConfigRequest {
     pub client_secret: Option<Sensitive<String>>,
     /// `enabled`.
     pub enabled: Option<bool>,
+    /// SAML only: `true` refuses responses with another issuer than
+    /// `idp_entity_id`, for a provider from before 1.10.0. It cannot be turned
+    /// off again.
+    pub enforce_idp_issuer: Option<bool>,
+    /// SAML only: replaces the extra ACS URLs; see the create request.
+    pub extra_acs_urls: Option<Vec<String>>,
+    /// SAML only: the IdP's entity ID. Explicit `null` clears it, and the next
+    /// fetch of the metadata fills it again; omitted leaves it. A change is
+    /// audited (`federation.identity_source_changed`).
+    ///
+    /// `None` is an absent member (on a request: the key is not sent, the value
+    /// is left unchanged); `Some(None)` is an explicit `null` (on a request: it
+    /// clears the value; §27.4 rule 5).
+    pub idp_entity_id: Option<Option<String>>,
     /// SAML only: the IdP metadata signing certificate (#530). Explicit `null`
     /// clears it; omitted leaves it. Clearing it is audited
     /// (`federation.metadata_signing_cert_cleared`), and so is replacing it with
@@ -7214,6 +7490,12 @@ pub struct UpdateFederationConfigRequest {
     /// Scopes to request. Replaced wholesale; empty restores the per-kind
     /// default.
     pub scopes: Option<Vec<String>>,
+    /// Migration flag for a provider from before 1.10.0: `true` keeps the
+    /// callback URL such providers share, `false` moves this one to its own,
+    /// which has to be registered at the provider first. `true` is refused for a
+    /// provider created since. A change is audited
+    /// (`federation.shared_callback_url_changed`).
+    pub shared_callback_url: Option<bool>,
     /// OAuth2-variant token endpoint. Explicit `null` clears it.
     ///
     /// `None` is an absent member (on a request: the key is not sent, the value
@@ -7275,6 +7557,16 @@ pub(crate) struct UpdateFederationConfigRequestWire {
     pub(crate) client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enforce_idp_issuer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extra_acs_urls: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::management::checks::explicit_null"
+    )]
+    pub(crate) idp_entity_id: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7309,6 +7601,8 @@ pub(crate) struct UpdateFederationConfigRequestWire {
     pub(crate) require_pkce: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_callback_url: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7343,6 +7637,9 @@ impl From<&UpdateFederationConfigRequest> for UpdateFederationConfigRequestWire 
                 .as_ref()
                 .map(crate::management::error::expose_for_wire),
             enabled: v.enabled,
+            enforce_idp_issuer: v.enforce_idp_issuer,
+            extra_acs_urls: v.extra_acs_urls.clone(),
+            idp_entity_id: v.idp_entity_id.clone(),
             idp_metadata_signing_cert_pem: v.idp_metadata_signing_cert_pem.clone(),
             idp_signing_cert_pem: v.idp_signing_cert_pem.clone(),
             manages_accounts: v.manages_accounts,
@@ -7352,6 +7649,7 @@ impl From<&UpdateFederationConfigRequest> for UpdateFederationConfigRequestWire 
             provider_slug: v.provider_slug.clone(),
             require_pkce: v.require_pkce,
             scopes: v.scopes.clone(),
+            shared_callback_url: v.shared_callback_url,
             token_endpoint: v.token_endpoint.clone(),
             token_exchange: v.token_exchange.clone(),
             userinfo_endpoint: v.userinfo_endpoint.clone(),
@@ -7452,6 +7750,9 @@ pub struct UpdateOAuth2ClientRequest {
     /// `grant_types`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_types: Option<Vec<String>>,
+    /// #1109 — see the create DTO. `""` clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<String>,
     /// X5.1 — see the create DTO. `Some("")` clears, so a client can be migrated
     /// from an inline key set to a published one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7525,7 +7826,7 @@ pub struct UpdateOrganizationRequest {
 /// `..Default::default()`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UpdatePermissionRequest {
-    /// `action`.
+    /// At most 256 bytes of UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// `description`.
@@ -7597,7 +7898,8 @@ pub struct UpdateRole {
     /// `description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// `is_global`.
+    /// Whether the role is global: see \[`Role::is_global`\]. It reaches every
+    /// tenant of the organization when assigned in the organization scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_global: Option<bool>,
     /// `name`.
@@ -7615,7 +7917,7 @@ pub struct UpdateScopeRequest {
     /// `description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// `name`.
+    /// At most 256 bytes of UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -8066,6 +8368,10 @@ mod wire_twin_tests {
             (
                 "CreateWebhookRequestWire",
                 crate::sensitive::implements_debug!(super::CreateWebhookRequestWire),
+            ),
+            (
+                "FactorProofWire",
+                crate::sensitive::implements_debug!(super::FactorProofWire),
             ),
             (
                 "GeneratedCaCertificateWire",

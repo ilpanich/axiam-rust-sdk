@@ -138,9 +138,15 @@ fn is_single_use<B: Serialize + ?Sized>(operation: &str, body: Option<&B>) -> bo
     ) || body
         .and_then(|body| serde_json::to_value(body).ok())
         .is_some_and(|body| {
-            ["current_password", "totp_code", "state_token"]
-                .iter()
-                .any(|field| body.get(field).is_some_and(|v| !v.is_null()))
+            [
+                "current_password",
+                "step_up_token",
+                "factor_proof",
+                "totp_code",
+                "state_token",
+            ]
+            .iter()
+            .any(|field| body.get(field).is_some_and(|v| !v.is_null()))
         })
 }
 

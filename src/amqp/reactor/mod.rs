@@ -72,7 +72,7 @@ pub mod runtime;
 pub use protocol::{
     DEFAULT_FRESHNESS_SKEW_SECS, EventRejection, REACTOR_EXCHANGE, REACTOR_KEY_VERSION,
     ReactorEvent, ReactorReply, ReplyDecision, ReplyRejection, canonical_event_bytes, is_fresh,
-    queue_name, routing_key, verify_event,
+    queue_name, routing_key, verify_event, verify_event_bytes,
 };
 pub use registry::{
     DEFAULT_MAX_IN_FLIGHT, DEFAULT_TIMEOUT_MS, EVENT_REGISTRY, FailurePolicy, MAX_TIMEOUT_MS,

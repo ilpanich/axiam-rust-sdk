@@ -110,6 +110,17 @@ DEFAULT_FALSE_WHEN_ABSENT = {
 # empty".
 EMPTY_WHEN_ABSENT = {("AccountLockReport", "address_history")}
 
+# CONTRACT.md §27.19 (contract 1.77): response members that openapi.json lists as required and
+# that an older server omits. A decoder reads them as optional.
+OPTIONAL_WHEN_ABSENT = {
+    ("FederationConfigResponse", "enforce_idp_issuer"),
+    ("FederationConfigResponse", "extra_acs_urls"),
+    ("FederationConfigResponse", "shared_callback_url"),
+    ("FederationConfigResponse", "shared_callback_url_available"),
+    ("FederationCallbackUrlsResponse", "provider_spa_callback_urls"),
+    ("RequestAuditHealth", "anonymous_dropped"),
+}
+
 # Members `Debug` leaves out: personal data that does not belong in a log line
 # (CONTRACT.md §27.18 (c)). The type gets a hand-written `Debug` instead of the
 # derived one.
@@ -176,6 +187,8 @@ RUST_KEYWORDS = {
 # are null when the slot is empty, and that null must stay distinct from an
 # absent member, so a server that stopped sending the member is noticed.
 EXPLICIT_NULL_FIELDS = {
+    # §27.19 (b) (contract 1.77): `null` clears it, omitting it keeps it.
+    ("UpdateFederationConfigRequest", "idp_entity_id"),
     ("UpdateDirectoryConfig", "group_base_dn"),
     ("UpdateDirectoryConfig", "group_filter"),
     ("SamlIdpInfo", "active_credential_id"),
@@ -672,6 +685,12 @@ def wire_directions(reg: dict[str, Any]) -> dict[str, set[str]]:
     return out
 
 
+# Secrets of a schema that only appears *inside* a request body, which the registry does not
+# name: it lists top-level fields only. CONTRACT.md §5.2 rule 4: the proofs of a `factor_proof`
+# are secrets. The parent's wire twin holds this one's.
+NESTED_SECRETS = {"FactorProof": {"state_token", "totp_code"}}
+
+
 def sensitive_map(reg: dict[str, Any]) -> dict[str, set[str]]:
     """schema name -> the fields §27.5 requires wrapped."""
     out: dict[str, set[str]] = {}
@@ -685,6 +704,8 @@ def sensitive_map(reg: dict[str, Any]) -> dict[str, set[str]]:
                 out.setdefault(op["response"]["schema"].lstrip("[]"), set()).update(
                     op["sensitive_response_fields"]
                 )
+    for name, fields in NESTED_SECRETS.items():
+        out.setdefault(name, set()).update(fields)
     return out
 
 
@@ -803,6 +824,8 @@ def emit_models(reg: dict[str, Any], types: Types) -> str:
     names = closure(reg, types)
     secrets = sensitive_map(reg)
     directions = wire_directions(reg)
+    for name in NESTED_SECRETS:
+        directions.setdefault(name, set()).add("request")
     projections = projection_map(reg)
     out: list[str] = [BANNER, """
 //! Request and response types for the CONTRACT §27 management surface.
@@ -1094,9 +1117,11 @@ def emit_struct(
                     "(`validation_error`) is what the caller sees (CONTRACT §27.11 rule 5, "
                     "contract 1.62). `None` omits the key; `null` is never sent."
                 )
-            if (pname not in required or pname in projected_names) and not ty.startswith(
-                "Option<"
-            ):
+            if (
+                pname not in required
+                or pname in projected_names
+                or (name, pname) in OPTIONAL_WHEN_ABSENT
+            ) and not ty.startswith("Option<"):
                 ty = f"Option<{ty}>"
             if (name, pname) in EMPTY_WHEN_ABSENT:
                 ty = ty.removeprefix("Option<").removesuffix(">")
@@ -1221,6 +1246,9 @@ def emit_sensitive_struct(
     out.append(f"pub(crate) struct {wire} {{")
     for ident, rename, ty, is_secret, _ in fields:
         wty = ty.replace("Sensitive<String>", "String") if is_secret else ty
+        nested = ty.removeprefix("Option<").removesuffix(">")
+        if nested in NESTED_SECRETS:
+            wty = wty.replace(nested, f"{nested}Wire")
         if rename:
             out.append(f'    #[serde(rename = "{rename}")]')
         if wty.startswith("Option<"):
@@ -1252,7 +1280,10 @@ def emit_sensitive_struct(
         out.append(f"    fn from(v: &{rname}) -> Self {{")
         out.append("        Self {")
         for ident, _, ty, is_secret, _ in fields:
-            if not is_secret:
+            nested = ty.removeprefix("Option<").removesuffix(">")
+            if nested in NESTED_SECRETS:
+                out.append(f"            {ident}: v.{ident}.as_ref().map({nested}Wire::from),")
+            elif not is_secret:
                 # `.clone()` on a `Copy` field is what `clone_on_copy` fires on.
                 accessor = f"v.{ident}" if types.is_copy(ty) else f"v.{ident}.clone()"
                 out.append(f"            {ident}: {accessor},")
