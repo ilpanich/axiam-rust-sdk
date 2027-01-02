@@ -41,7 +41,6 @@ use crate::client::AxiamClient;
 use crate::error::AxiamError;
 use crate::oidc::discovery::OidcConfiguration;
 use crate::oidc::exchange::oauth2_error_or_fallback;
-use crate::rest::auth::CsrfHeaderExt;
 use crate::sensitive::Sensitive;
 
 /// `grant_type` of the UMA ticket grant (UMA 2.0 §3.3.1).
@@ -478,7 +477,9 @@ impl AxiamClient {
         }
         .header("X-Tenant-ID", self.tenant_header_value())
         .bearer_auth(pat.expose())
-        .maybe_csrf_header(self);
+        // The PAT is the only credential (§20.2 rule 1): an empty `Cookie`
+        // keeps the session's cookies out, and no CSRF token is added.
+        .header(reqwest::header::COOKIE, "");
 
         if let Some(body) = body {
             request = request.json(body);

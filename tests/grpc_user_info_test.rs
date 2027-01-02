@@ -177,6 +177,7 @@ async fn grpc_get_user_info_maps_all_claims() {
             org_id: "33333333-3333-3333-3333-333333333333".to_string(),
             email: Some("alice@example.com".to_string()),
             preferred_username: Some("alice".to_string()),
+            email_verified: None,
         }
     );
 }

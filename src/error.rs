@@ -52,6 +52,12 @@ pub enum AuthzKind {
     /// whose name is taken. Never retried (§27.4 rule 8): a 409 is the server
     /// telling the truth, not a transient fault.
     Conflict,
+    /// HTTP 403 `step_up_required` with `reason_code` `second_factor`
+    /// (`SecondFactorRequired`, CONTRACT.md §2, contract 1.77): a change of a
+    /// sign-in factor or provider link needs a proof of a second factor the
+    /// account already has. The client is still signed in; repeat the operation
+    /// with the first proof and a `SecondFactorProof`.
+    SecondFactorRequired,
 }
 
 /// The members of a refused REST call's body that a caller may branch on or
@@ -79,6 +85,13 @@ impl Refusal {
             || refusal.server_message.is_some())
         .then(|| Box::new(refusal))
     }
+}
+
+fn wants_second_factor(refusal: Option<&Refusal>) -> bool {
+    refusal.is_some_and(|r| {
+        r.error_code.as_deref() == Some("step_up_required")
+            && r.reason_code.as_deref() == Some("second_factor")
+    })
 }
 
 /// The unified error type returned by all fallible operations in this SDK.
@@ -370,14 +383,16 @@ impl AxiamError {
                     message = redacted;
                 }
                 AxiamError::Authz {
-                    refusal,
                     // §2 maps 403 and 409 to the same type; §27.4 rule 7
                     // keeps that mapping and splits only the discriminant.
                     kind: if status == 409 {
                         AuthzKind::Conflict
+                    } else if wants_second_factor(refusal.as_deref()) {
+                        AuthzKind::SecondFactorRequired
                     } else {
                         AuthzKind::Denied
                     },
+                    refusal,
                     message,
                     action,
                     resource_id,

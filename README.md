@@ -69,7 +69,31 @@ A **removal** — of a method, a field, a variant or a type — waits for 2.0.0.
 
 ## Contract conformance
 
-This SDK conforms to **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
+This SDK conforms to **contract 1.77** (§34.21), the security round of AXIAM 1.10.0. The clauses
+change what the SDK refuses and accepts:
+
+- **`https` only (§6).** Plaintext is refused except `http` to `localhost`, `127.0.0.0/8` or `[::1]`,
+  for the base URL, the gRPC target, a JWKS and every discovered endpoint; there is no opt-out.
+  `with_custom_ca` **adds** its certificates to the system roots. An HTTP client that the caller
+  supplies keeps its own TLS settings.
+- **`ES384` beside `EdDSA`.** The type of the key fixes the algorithm.
+- **Batches (§11.2 rule 15).** `batch_check` splits a list of more than 100 checks into requests of
+  at most 100, sent in order, and returns every decision or an error. An `action` or `scope` over
+  256 bytes of UTF-8 is refused by the server, never cut.
+- **Guards** take a resource id only as 8-4-4-4-12. This SDK has no guard that is declared on a
+  type, so the inheritance rule 14 of §11.2 has nothing to apply to.
+- **Second factor (§2, §5.2).** `AuthzKind::SecondFactorRequired`, `SecondFactorProof`,
+  `webauthn_step_up_start` and the `*_with_proof` / `*_with_factor` methods; see
+  [Account lifecycle](#account-lifecycle-and-mfa-enrolment-25).
+- **Mailed links (§25.4).** A reset or verification link carries its token in the fragment
+  (`#token=`), older ones in the query (`?token=`). This SDK parses no link: a page of your own
+  reads the fragment first, then the query, and removes both from the address bar.
+- **Revocation feed, reactor limits, manifest drift, introspection**: see the changelog.
+
+The second-factor operations, the callback members, `email_verified` and the server-side limits need
+AXIAM 1.10.0; the other rules hold against any server.
+
+Before it, **contract 1.76** (§34.20), the client-visible changes of AXIAM 1.9.0: the
 `email_templates` namespace (eight operations) and `privacy().get_oidc_consent_client()`, optional
 new model members (`tokens_valid_after`, `address_history`, `link_deletion_grace_days`, and
 `algorithm` on the three passkey models), discovery members that can be absent, verification against
@@ -1842,6 +1866,26 @@ matters: it *is* `otpauth://…?secret=…`, so it contains the secret it sits b
 Wrapping only the secret would have wrapped nothing — the URI is the field that
 actually reaches a log, because it is the field you hand to a QR renderer.
 
+### A second factor on the account (contract 1.77)
+
+An account that has an authenticator app, a passkey or a security key proves it for every change of
+its sign-in factors and provider links. Without the proof the error is `AxiamError::Authz` with
+`kind: AuthzKind::SecondFactorRequired`; the client stays signed in and nothing was spent. Ask the
+person, then repeat the call with the first proof **and** the factor:
+
+```rust
+let first = LinkProof::password(password); // or LinkProof::step_up_token(token)
+let factor = SecondFactorProof::totp(code);
+// or a passkey: sign `webauthn_step_up_start()` (§24.6), then
+// SecondFactorProof::webauthn(challenge.state_token, response)
+client.mfa_confirm_with_proof(new_app_code, Some(&first), Some(&factor)).await?;
+```
+
+The same pair goes to `webauthn_register_finish_with_proof` and to
+`users().delete_mfa_method_with_proof` / `reset_mfa_with_proof` on the own account; provider links
+have `*_with_factor`. Every proof works once, and no request that carries one is sent again. An
+account whose password a directory holds sends that password for every factor, the first included.
+
 ## Linking a sign-in provider (§38, contract 1.74)
 
 Four operations on `AxiamClient` link a provider to the account of the person who is **signed in**
@@ -1868,6 +1912,11 @@ administrator's invitation. The native ID-token link (§38 row 3) is not impleme
 ### Step-up, the choice of proof and link offers (contract 1.75)
 
 The operations above are unchanged; these are added.
+
+- **Your own callback page (contract 1.77).** Serve it at the address the configuration names for the
+  provider, and pass the last path segment and the returned `iss` as a `CallbackReturn` to
+  `sso_complete_with_return`, `sso_complete_oauth2_with_return`,
+  `complete_provider_link_with_return` or `complete_provider_link_step_up_with_return`.
 
 - **One proof, chosen by you.** `start_provider_link_with_proof` and `unlink_provider_with_proof` take a
   `LinkProof`: `LinkProof::password(...)` or `LinkProof::step_up_token(...)`. The SDK never picks one, keeps one
@@ -2070,6 +2119,7 @@ client.confirm_password_reset(&PasswordResetConfirmation {
 }).await?;
 ```
 
+The mailed link carries the token in its fragment (see [Contract conformance](#contract-conformance)).
 The context discloses no identity, and a `404` covers unknown, expired and
 already-consumed without distinguishing them.
 

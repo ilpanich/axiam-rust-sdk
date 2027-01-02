@@ -18,6 +18,7 @@ use std::time::Duration;
 
 /// How long a refresh the application supplies may take: the SDK's default
 /// request timeout.
+#[cfg(not(target_arch = "wasm32"))]
 const REFRESH_DEADLINE: Duration = Duration::from_secs(30);
 
 tokio::task_local! {
@@ -31,7 +32,7 @@ pub(crate) fn inside_refresh() -> bool {
     REFRESHING.try_with(|()| ()).is_ok()
 }
 
-/// `call`, given up after [`REFRESH_DEADLINE`]. A browser build has no timer
+/// `call`, given up after 30 seconds. A browser build has no timer
 /// here; `fetch` carries its own.
 pub(crate) async fn within_deadline<T>(
     call: impl Future<Output = Result<T, AxiamError>>,

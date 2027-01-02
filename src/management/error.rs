@@ -139,7 +139,7 @@ impl AxiamError {
             // step-up refusals. Every other `403` stays without, as released.
             AxiamError::Auth { .. } => self.refusal()?.reason_code.as_deref(),
             AxiamError::Authz {
-                kind: AuthzKind::Denied,
+                kind: AuthzKind::Denied | AuthzKind::SecondFactorRequired,
                 ..
             } if matches!(
                 self.error_code(),

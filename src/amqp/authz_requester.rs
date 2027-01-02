@@ -63,7 +63,7 @@ use uuid::Uuid;
 
 use crate::amqp::consumer::AckableDelivery;
 use crate::amqp::hmac::{require_key, sign_payload, verify_payload};
-use crate::amqp::messages::AuthzRequest;
+use crate::amqp::messages::{AuthzRequest, SIGNATURE_MEMBER_BYTES, check_body_size};
 use crate::amqp::transport::{AmqpTlsConfig, connect_amqps};
 use crate::error::AxiamError;
 use crate::sensitive::Sensitive;
@@ -839,6 +839,7 @@ pub(crate) fn build_authz_request(
     };
     let mut canonical = serde_json::to_vec(&request)
         .map_err(|e| AxiamError::network(format!("failed to encode the authz request: {e}")))?;
+    check_body_size("authz.request", canonical.len() + SIGNATURE_MEMBER_BYTES)?;
     let signature = sign_payload(key, &canonical)?;
     // The canonical form ends in `}`; the signature member goes before it.
     canonical.pop();
@@ -926,6 +927,19 @@ mod tests {
     }
 
     type HmacSha256 = Hmac<Sha256>;
+
+    #[test]
+    fn a_request_over_the_server_limit_is_not_signed() {
+        let id = Uuid::nil();
+        let build = |length: usize| {
+            let action = "a".repeat(length);
+            build_authz_request(&[7; 32], id, id, id, &action, id, None, id)
+        };
+        assert!(build(65_536).unwrap_err().validation().is_some());
+        let room = 65_536 - build(0).unwrap().len();
+        assert_eq!(build(room).unwrap().len(), 65_536);
+        assert!(build(room + 1).is_err());
+    }
 
     fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).unwrap();

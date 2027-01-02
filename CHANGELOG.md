@@ -54,6 +54,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Server numbers and answers.** A huge `interval` or `expires_in` no longer panics the device or
   CIBA loop, the body of a 5xx from `ciba_poll` is no longer quoted in the error, and a
   `batch_check` answer with another count than the request is an error (REST and gRPC).
+- **Second factor (§2, §5.2, §24.1, §38.1).** A `403` `step_up_required` with `reason_code`
+  `second_factor` is `AuthzKind::SecondFactorRequired`, no longer `Denied`. New:
+  `SecondFactorProof`, `webauthn_step_up_start`, `mfa_confirm_with_proof`,
+  `webauthn_register_finish_with_proof`, `users().delete_mfa_method_with_proof` and
+  `reset_mfa_with_proof`, and `*_with_factor` for the provider links. A request that carries a
+  `step_up_token` or `factor_proof` is never re-sent after a `401`. A directory account sends its
+  directory password for every factor.
+- **The PAT is the only credential** of a Protection API call (§20.2 rule 1): a signed-in client
+  sent its session cookies and CSRF token with it.
+- **Batch limits (§11.2 rule 15).** `batch_check` splits a list of more than 100 checks (REST and
+  gRPC) and fails as a whole. An AMQP `AuthzRequest` or `AuditEventMessage` over 65536 bytes is
+  refused before it is signed.
+- **Guards** take a resource id only as 8-4-4-4-12: braces, `urn:uuid:` and the form without
+  hyphens are refused. `AuthzGuardError::misconfigured` logs its message and no longer sends it in
+  the `500` body.
+- New optional inputs and members: `CallbackReturn` for the `*_with_return` completions (§12.1 rule
+  12e), and `UserInfo::email_verified` on the gRPC `get_user_info` (§1.1 rule 5; code that builds
+  `UserInfo` itself needs the field). Do not recognise a person by an `email` that is not verified.
 - `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run

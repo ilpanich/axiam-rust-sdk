@@ -851,3 +851,282 @@ mod possession {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// authz_limits (§11.2 rule 15)
+// ---------------------------------------------------------------------------
+
+mod authz_limits {
+    use super::*;
+    use axiam_sdk::rest::authz::AccessCheckRequest;
+    use wiremock::{Request, Respond};
+
+    /// One allowing decision per check, as the server answers a batch.
+    struct OnePerCheck;
+
+    impl Respond for OnePerCheck {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let results: Vec<Value> = body["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| json!({"allowed": true, "reason": c["action"]}))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "results": results }))
+        }
+    }
+
+    #[tokio::test]
+    async fn authz_limits_batches() {
+        for case in group("authz_limits")["batches"].as_array().unwrap() {
+            let items = case["items"].as_u64().unwrap() as usize;
+            let server = MockServer::start().await;
+            let client = logged_in_client(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v1/authz/check/batch"))
+                .respond_with(OnePerCheck)
+                .mount(&server)
+                .await;
+            let checks = (0..items)
+                .map(|i| AccessCheckRequest::new(format!("a{i}"), uuid::Uuid::nil()))
+                .collect();
+            let decisions = client.batch_check(checks).await.unwrap();
+            let sizes: Vec<u64> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/api/v1/authz/check/batch")
+                .map(|r| {
+                    let body: Value = serde_json::from_slice(&r.body).unwrap();
+                    body["checks"].as_array().unwrap().len() as u64
+                })
+                .collect();
+            assert_eq!(json!(sizes), case["split_into"], "{items} items");
+            let order: Vec<_> = decisions.iter().filter_map(|d| d.reason.clone()).collect();
+            let asked: Vec<_> = (0..items).map(|i| format!("a{i}")).collect();
+            assert_eq!(order, asked);
+        }
+    }
+
+    /// This SDK leaves an over-long name to the server, which answers `400`.
+    #[tokio::test]
+    async fn authz_limits_names() {
+        let max = group("authz_limits")["max_name_bytes"].as_u64().unwrap() as usize;
+        for case in cases("authz_limits") {
+            let value = text(case, "value");
+            let refused = match text(case, "expect") {
+                "accept" => false,
+                "refuse" => true,
+                other => panic!("unknown expect {other}"),
+            };
+            assert_eq!(value.len() > max, refused);
+            let server = MockServer::start().await;
+            let client = logged_in_client(&server).await;
+            let answer = if refused {
+                ResponseTemplate::new(400).set_body_json(json!({"error": "validation_error"}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"allowed": true}))
+            };
+            Mock::given(method("POST"))
+                .and(path("/api/v1/authz/check"))
+                .respond_with(answer)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let outcome = client.check_access(value, uuid::Uuid::nil(), None).await;
+            assert_eq!(outcome.is_err(), refused, "{case}");
+            let sent = server.received_requests().await.unwrap();
+            let body: Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
+            assert_eq!(body["action"], json!(value), "never cut");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// management_ids (§27.4 rule 2)
+// ---------------------------------------------------------------------------
+
+/// Every management operation takes its ids as `uuid::Uuid`, so no other text
+/// reaches a request there. The place where this SDK reads an id from text is
+/// the guard's resource id.
+#[cfg(feature = "actix")]
+mod management_ids {
+    use super::*;
+    use actix_web::test::TestRequest;
+    use axiam_sdk::middleware::{resource_from_path, resource_from_static};
+
+    #[test]
+    fn management_ids_vectors() {
+        for case in cases("management_ids") {
+            let value = text(case, "value");
+            let accepted = match text(case, "expect") {
+                "accept" => true,
+                "refuse" => false,
+                other => panic!("unknown expect {other}"),
+            };
+            assert_eq!(resource_from_static(value).is_ok(), accepted, "{value:?}");
+            let request = TestRequest::default()
+                .param("id", value.to_string())
+                .to_http_request();
+            assert_eq!(
+                resource_from_path(&request, "id").is_ok(),
+                accepted,
+                "{value:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// second_factor (§2, §5.2 rule 4)
+// ---------------------------------------------------------------------------
+
+mod second_factor {
+    use super::*;
+    use axiam_sdk::rest::{LinkProof, SecondFactorProof};
+    use axiam_sdk::{AuthzKind, AxiamError, Sensitive};
+
+    #[tokio::test]
+    async fn second_factor_vectors() {
+        const CONFIRM: &str = "/api/v1/auth/mfa/confirm";
+        for case in cases("second_factor") {
+            let name = text(case, "name");
+            let server = MockServer::start().await;
+            let client = logged_in_client(&server).await;
+            let status = case["status"].as_u64().unwrap() as u16;
+            Mock::given(method("POST"))
+                .and(path(CONFIRM))
+                .respond_with(ResponseTemplate::new(status).set_body_json(case["body"].clone()))
+                .mount(&server)
+                .await;
+            let err = client.mfa_confirm("123456", None).await.unwrap_err();
+            match text(case, "expect") {
+                "SecondFactorRequired" => assert!(
+                    matches!(
+                        err,
+                        AxiamError::Authz {
+                            kind: AuthzKind::SecondFactorRequired,
+                            ..
+                        }
+                    ),
+                    "{name}: {err:?}"
+                ),
+                "AuthzError" => assert!(
+                    matches!(
+                        err,
+                        AxiamError::Authz {
+                            kind: AuthzKind::Denied,
+                            ..
+                        }
+                    ),
+                    "{name}: {err:?}"
+                ),
+                "AuthError" => assert!(matches!(err, AxiamError::Auth { .. }), "{name}: {err:?}"),
+                other => panic!("unknown expect {other}"),
+            }
+            // One request, and the client is still signed in: the repeated
+            // call is sent, with both proofs.
+            let proof = LinkProof::password(Sensitive::new("pw".into()));
+            let factor = SecondFactorProof::totp(Sensitive::new("654321".into()));
+            let _ = client
+                .mfa_confirm_with_proof("123456", Some(&proof), Some(&factor))
+                .await;
+            let sent: Vec<Value> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == CONFIRM)
+                .map(|r| serde_json::from_slice(&r.body).unwrap())
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    json!({"totp_code": "123456"}),
+                    json!({"totp_code": "123456", "current_password": "pw",
+                           "factor_proof": {"totp_code": "654321"}}),
+                ],
+                "{name}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// guard_input (§11.2 rule 16)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "actix")]
+mod guard_input {
+    use super::*;
+    use actix_web::http::header::{self, HeaderValue};
+    use actix_web::{App, HttpRequest, HttpResponse, test, web};
+    use axiam_sdk::middleware::{AxiamUser, resource_from_path};
+    use axiam_sdk::token::JwksVerifier;
+    use base64::Engine as _;
+
+    async fn whoami(_user: AxiamUser) -> HttpResponse {
+        HttpResponse::Ok().finish()
+    }
+
+    async fn resource(request: HttpRequest) -> actix_web::Result<HttpResponse> {
+        resource_from_path(&request, "id")?;
+        Ok(HttpResponse::Ok().finish())
+    }
+
+    fn percent(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("%{b:02X}")).collect()
+    }
+
+    #[actix_web::test]
+    async fn guard_input_vectors() {
+        let jwks = MockServer::start().await;
+        management_support::mount_jwks(&jwks).await;
+        let base = url::Url::parse(&jwks.uri()).unwrap();
+        let verifier = JwksVerifier::new(reqwest::Client::new(), &base)
+            .unwrap()
+            .expect_tenant_id(management_support::TENANT_ID.parse().unwrap())
+            .accept_any_tenant_audience()
+            .into_guard()
+            .expect("the verifier states its audience");
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(verifier))
+                .route("/me", web::get().to(whoami))
+                .route("/r/{id}", web::get().to(resource)),
+        )
+        .await;
+        for case in cases("guard_input") {
+            let name = text(case, "name");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text(case, "value_b64"))
+                .unwrap();
+            let with = |prefix: &str| {
+                HeaderValue::from_bytes(&[prefix.as_bytes(), &bytes].concat()).unwrap()
+            };
+            let request = match text(case, "where") {
+                "bearer_token" => test::TestRequest::get()
+                    .uri("/me")
+                    .insert_header((header::AUTHORIZATION, with("Bearer "))),
+                "session_cookie" => test::TestRequest::get()
+                    .uri("/me")
+                    .insert_header((header::COOKIE, with("axiam_access="))),
+                "resource_id" => test::TestRequest::get().uri(&format!("/r/{}", percent(&bytes))),
+                other => panic!("unknown place {other}"),
+            };
+            let response = test::call_service(&app, request.to_request()).await;
+            assert_eq!(
+                u64::from(response.status().as_u16()),
+                case["status"].as_u64().unwrap(),
+                "{name}"
+            );
+            let body: Value = test::read_body_json(response).await;
+            assert_eq!(body["error"], case["error"], "{name}");
+        }
+    }
+}
+
+// `mailed_links` (§25.4 rule 4) binds an SDK that ships a helper which parses
+// such a link; this one ships none.

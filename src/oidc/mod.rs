@@ -92,9 +92,9 @@ pub use device::{
 };
 pub use discovery::{DISCOVERY_PATH, MIN_DISCOVERY_TTL, MtlsEndpointAliases, OidcConfiguration};
 pub use exchange::{
-    IntrospectParams, IntrospectionResult, LoginClientCredentialsParams, OidcExchangeParams,
-    OidcRefreshParams, OidcTokenSet, RevokeParams, SsoCompleteParams, SsoCompleteResult,
-    SsoStartParams, SsoStartResult,
+    CallbackReturn, IntrospectParams, IntrospectionResult, LoginClientCredentialsParams,
+    OidcExchangeParams, OidcRefreshParams, OidcTokenSet, RevokeParams, SsoCompleteParams,
+    SsoCompleteResult, SsoStartParams, SsoStartResult,
 };
 pub use federation::{
     FederationProvider, FederationProviderList, HANDOFF_CODE_TTL_SECS, HANDOFF_QUERY_PARAM,

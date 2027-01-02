@@ -173,6 +173,25 @@ pub struct AuditEventMessage {
     pub hmac_signature: Option<String>,
 }
 
+/// The largest `AuthzRequest` or `AuditEventMessage` body the server reads
+/// (CONTRACT.md §8, contract 1.77); a larger one is dead-lettered unread.
+const MAX_BODY_BYTES: usize = 65_536;
+
+/// What signing adds: `,"hmac_signature":"<64 hex>"`.
+pub(crate) const SIGNATURE_MEMBER_BYTES: usize = 84;
+
+/// Refuse, before signing, a body the server would not read.
+pub(crate) fn check_body_size(operation: &'static str, bytes: usize) -> Result<(), AxiamError> {
+    if bytes <= MAX_BODY_BYTES {
+        return Ok(());
+    }
+    Err(crate::management::error::local_refusal(
+        operation,
+        "body",
+        "an AMQP body of more than 65536 bytes is dropped unread by the server (CONTRACT.md §8)",
+    ))
+}
+
 impl AuditEventMessage {
     /// Refuse a reserved `action` before anything is published (CONTRACT.md §8,
     /// contract 1.63): an action that begins with `tenants.` or `gdpr.`, ASCII
@@ -202,12 +221,14 @@ impl AuditEventMessage {
     ///
     /// # Errors
     ///
-    /// The [`Self::check_action`] refusal, or a serialization failure.
+    /// The [`Self::check_action`] refusal, a body over 65536 bytes, or a
+    /// serialization failure.
     pub fn sign(&mut self, signing_key: &[u8]) -> Result<(), AxiamError> {
         self.check_action()?;
         self.hmac_signature = None;
         let bytes = serde_json::to_vec(&*self)
             .map_err(|e| AxiamError::network(format!("audit event serialization failed: {e}")))?;
+        check_body_size("audit.publish", bytes.len() + SIGNATURE_MEMBER_BYTES)?;
         self.hmac_signature = Some(crate::amqp::hmac::sign_payload(signing_key, &bytes)?);
         Ok(())
     }
@@ -232,6 +253,15 @@ mod tests {
             issued_at: Utc::now(),
             hmac_signature: None,
         }
+    }
+
+    #[test]
+    fn a_body_over_the_server_limit_is_not_signed() {
+        let mut event = message("documents.read");
+        event.metadata = Some(serde_json::json!({ "note": "x".repeat(65_536) }));
+        let err = event.sign(&[7; 32]).unwrap_err();
+        assert!(err.validation().is_some(), "{err}");
+        assert!(event.hmac_signature.is_none());
     }
 
     #[test]

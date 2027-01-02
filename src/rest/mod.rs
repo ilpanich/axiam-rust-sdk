@@ -11,6 +11,7 @@ pub mod webauthn;
 
 pub use account::{
     MfaEnrollment, PasswordResetConfirmation, PasswordResetContext, PasswordResetRequest,
+    SecondFactorProof,
 };
 pub use auth::{DeviceToken, LoginResult};
 pub use federation_links::{

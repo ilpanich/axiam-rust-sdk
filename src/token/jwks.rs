@@ -114,10 +114,13 @@ pub struct RptPermission {
 /// `urn:uuid:` and the form without hyphens are refused.
 fn hyphenated_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
     let text = String::deserialize(d)?;
-    uuid::Uuid::try_parse(&text)
+    parse_hyphenated_uuid(&text).ok_or_else(|| serde::de::Error::custom("not a UUID"))
+}
+
+pub(crate) fn parse_hyphenated_uuid(text: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::try_parse(text)
         .ok()
         .filter(|_| text.len() == 36)
-        .ok_or_else(|| serde::de::Error::custom("not a UUID"))
 }
 
 /// The latest time claim read: the last second of the year 9999.

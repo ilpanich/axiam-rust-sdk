@@ -135,6 +135,10 @@ struct OidcStartResponseWire {
 struct OidcPublicCallbackRequestWire<'a> {
     state: &'a str,
     code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_config_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,6 +331,18 @@ pub struct SsoStartResult {
     /// Remaining TTL of the server-side state row, in seconds (600 = 10
     /// min).
     pub expires_in_secs: u64,
+}
+
+/// What else the browser came back with (CONTRACT.md §12.1 rule 12e, contract
+/// 1.77), for an application with its own callback page. Both are passed
+/// through unchanged and omitted when `None`.
+#[derive(Debug, Clone, Default)]
+pub struct CallbackReturn {
+    /// The id of the provider whose callback address the browser came back to:
+    /// the last segment of that address.
+    pub callback_config_id: Option<String>,
+    /// The `iss` parameter of the return, as it came (RFC 9207).
+    pub iss: Option<String>,
 }
 
 /// Arguments to `sso_complete`
@@ -1229,9 +1245,26 @@ impl AxiamClient {
         &self,
         params: SsoCompleteParams,
     ) -> Result<SsoCompleteResult, AxiamError> {
+        self.sso_complete_with_return(params, CallbackReturn::default())
+            .await
+    }
+
+    /// [`Self::sso_complete`] with the provider the browser came back from and
+    /// the `iss` it carried (§12.1 rule 12e). A return at another provider's
+    /// address, or with another issuer, is refused `401`.
+    ///
+    /// # Errors
+    /// As [`Self::sso_complete`].
+    pub async fn sso_complete_with_return(
+        &self,
+        params: SsoCompleteParams,
+        came_back: CallbackReturn,
+    ) -> Result<SsoCompleteResult, AxiamError> {
         let body = OidcPublicCallbackRequestWire {
             state: &params.state,
             code: &params.code,
+            callback_config_id: came_back.callback_config_id.as_deref(),
+            iss: came_back.iss.as_deref(),
         };
 
         let sign_in = self.sign_in()?;

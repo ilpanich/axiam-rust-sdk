@@ -56,6 +56,10 @@ mod sensitive;
 // compiled (transport modules below are feature-gated but all reuse this).
 mod url_guard;
 
+/// The most checks one request holds (CONTRACT.md §11.2 rule 15).
+#[cfg(any(feature = "rest", feature = "grpc"))]
+pub(crate) const MAX_BATCH_CHECKS: usize = 100;
+
 /// A batch answer has one decision per check, in order. Another count cannot be
 /// matched to the checks, so it is an error.
 #[cfg(any(feature = "rest", feature = "grpc"))]
