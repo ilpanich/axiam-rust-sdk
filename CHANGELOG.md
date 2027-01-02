@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Ids of the session (§27.4 rule 3, TA-49, R-29).** `opaque_enrollment_for_self` sends the tenant id
+  of a session only under the credentials of that session: when another task signs in or out in
+  between, it fails with `AxiamError::Auth` and sends nothing. The refresh made for a `logout` names the
+  ids of the session it ends. Management calls take their ids from the handle or the configuration.
 - **Manifest grant drift (§27.6.1 item 5).** `plan` compared a role's grants by permission id only,
   so a manifest stating a `deny` or narrower scopes for a held grant was reported as converged and
   nothing was sent. Effect and scopes are now compared; a difference is an `Update`, applied as

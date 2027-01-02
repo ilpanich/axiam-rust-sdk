@@ -384,7 +384,7 @@ impl AxiamClient {
     /// `NetworkError` when the tenant has OPAQUE disabled or the SDK cannot
     /// perform the KSF the server named.
     pub async fn opaque_enrollment(&self, password: &str) -> Result<OpaqueEnrollment, AxiamError> {
-        self.enroll(password, self.workspace_body()).await
+        self.enroll(password, self.workspace_body(), None).await
     }
 
     /// Build a registration record for the **caller's own** new password,
@@ -413,7 +413,7 @@ impl AxiamClient {
         &self,
         password: &str,
     ) -> Result<OpaqueEnrollment, AxiamError> {
-        let Some(principal_tenant) = self.resolved_principal_tenant_id() else {
+        let Some((principal_tenant, epoch)) = self.resolved_principal_tenant_id() else {
             return Err(AxiamError::network(
                 "OPAQUE: no principal tenant is known yet -- sign in before \
                  building a registration record for your own password",
@@ -425,18 +425,23 @@ impl AxiamClient {
         // is the exact confusion this method exists to avoid.
         workspace.tenant_id = Some(principal_tenant);
         workspace.tenant_slug = None;
-        self.enroll(password, workspace).await
+        self.enroll(password, workspace, Some(epoch)).await
     }
 
     /// The shared body of the two enrollment methods; they differ only in the
-    /// workspace the record is sealed against.
+    /// workspace the record is sealed against. With `of`, the workspace names a
+    /// tenant of the session numbered so, and the request goes out under that
+    /// session only (§27.4 rule 3).
     async fn enroll(
         &self,
         password: &str,
         workspace: WorkspaceBody,
+        of: Option<u64>,
     ) -> Result<OpaqueEnrollment, AxiamError> {
         let (state, request) = ClientRegistrationState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
+        #[cfg(test)]
+        super::auth::after_ids::run();
 
         let request = self
             .http()
@@ -448,13 +453,14 @@ impl AxiamClient {
                 workspace,
                 registration_request: request,
             });
-        let response = self
-            .send_current(request)
-            .await
-            .map_err(|e| AxiamError::Network {
-                message: format!("OPAQUE register/start request failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let sent = match of {
+            Some(epoch) => AxiamClient::send_in(self.request_cookies(epoch).await?, request).await,
+            None => self.send_current(request).await,
+        };
+        let response = sent.map_err(|e| AxiamError::Network {
+            message: format!("OPAQUE register/start request failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
 
         let status = response.status().as_u16();
         if status == 404 {

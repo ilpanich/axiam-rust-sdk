@@ -735,7 +735,9 @@ impl AxiamClient {
             refusal: None,
         })?;
         let observed_value = observed.expose().clone();
-        let ids = self.refresh_ids().await?;
+        // Checked at the send: these ids go out under session `epoch` only.
+        let tenant_id = self.token_manager().tenant_id().await;
+        let ids = self.refresh_ids(tenant_id)?;
 
         let call = self.token_manager().enter(epoch);
         let mut changes = self.token_manager().changes();
@@ -773,11 +775,13 @@ impl AxiamClient {
         }
     }
 
-    /// The ids a refresh names.
-    async fn refresh_ids(&self) -> Result<RefreshRequestBody, AxiamError> {
-        let tenant_id = self
-            .resolved_tenant_id()
-            .await
+    /// The ids a refresh names; `of_session` is the tenant of the session.
+    fn refresh_ids(&self, of_session: Option<Uuid>) -> Result<RefreshRequestBody, AxiamError> {
+        let tenant_id = of_session
+            .or(match &self.inner.tenant {
+                TenantIdentifier::Id(id) => Some(*id),
+                TenantIdentifier::Slug(_) => None,
+            })
             .ok_or_else(|| AxiamError::Auth {
                 message: "tenant_id could not be resolved; login() must succeed before refresh()"
                     .into(),
@@ -898,10 +902,13 @@ impl AxiamClient {
     pub async fn logout(&self) -> Result<(), AxiamError> {
         // §18.1 rule 4: use-after-close is an error, not a reconnect.
         self.ensure_open()?;
-        let ids = self.refresh_ids().await.ok();
+        #[cfg(test)]
+        after_ids::run();
         let ending = {
             let manager = self.token_manager();
             let mut state = manager.lock();
+            // In one step with taking the session: the ids are that session's.
+            let ids = self.refresh_ids(state.tenant_id).ok();
             let bearer = self.holds_bearer_credential();
             let seen = state.gate.settled();
             let wires = state.gate.wires();
@@ -1079,7 +1086,7 @@ impl AxiamClient {
         sign_in.turn.replace(Some(turn));
         let mut answer = self.ask_who(&sign_in.jar).await;
         if matches!(answer, Err(AxiamError::Auth { .. }))
-            && let Ok(ids) = self.refresh_ids().await
+            && let Ok(ids) = self.refresh_ids(self.token_manager().tenant_id().await)
             && sign_in.jar.csrf_token(self.base_url()).is_some()
         {
             answer = match self
@@ -1448,6 +1455,29 @@ mod wire_redaction_tests {
     }
 }
 
+/// Runs something on this thread once: where the own enrolment has read its
+/// tenant and not sent yet, and where a sign-out takes the session.
+#[cfg(test)]
+pub(super) mod after_ids {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn arm(step: impl FnOnce() + 'static) {
+        STEP.with(|held| *held.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(in crate::rest) fn run() {
+        if let Some(step) = STEP.with(|held| held.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+
 /// Holds a refresh of this thread just before its request is checked and sent.
 #[cfg(test)]
 mod before_send {
@@ -1481,8 +1511,14 @@ mod never_sent_tests {
 
     /// A signed-in client, its session placed directly: logout verifies nothing.
     fn signed_in(client: &AxiamClient) {
+        adopt(client, Uuid::nil(), true);
+    }
+
+    /// As [`signed_in`], for the account of `tenant`; without `cookie`, its
+    /// access cookie has expired and only the refresh cookie is left.
+    fn adopt(client: &AxiamClient, tenant: Uuid, cookie: bool) {
         let claims = serde_json::json!({
-            "sub": Uuid::nil(), "tenant_id": Uuid::nil(), "iss": "t",
+            "sub": tenant, "tenant_id": tenant, "iss": "t",
             "exp": 9_999_999_999i64, "jti": Uuid::new_v4(),
         });
         let access = format!(
@@ -1493,9 +1529,12 @@ mod never_sent_tests {
         let sign_in = client.sign_in().expect("open");
         let mut headers = reqwest::header::HeaderMap::new();
         for cookie in [
+            format!("axiam_refresh={tenant}; Path={REFRESH_PATH}"),
             format!("axiam_access={access}; Path=/"),
-            format!("axiam_refresh=r; Path={REFRESH_PATH}"),
-        ] {
+        ]
+        .into_iter()
+        .take(if cookie { 2 } else { 1 })
+        {
             headers.append(reqwest::header::SET_COOKIE, cookie.parse().expect("header"));
         }
         sign_in.jar.store(&headers, &client.url(LOGIN_PATH));
@@ -1505,9 +1544,9 @@ mod never_sent_tests {
                 NewSession {
                     access: Sensitive::new(access),
                     exp: Some(9_999_999_999),
-                    tenant_id: Some(Uuid::nil()),
-                    org_id: Some(Uuid::nil()),
-                    principal_tenant_id: None,
+                    tenant_id: Some(tenant),
+                    org_id: Some(tenant),
+                    principal_tenant_id: Some(tenant),
                     principal_scope: None,
                     bearer: false,
                 },
@@ -1550,5 +1589,121 @@ mod never_sent_tests {
 
         logout.await.expect("join").expect("logout");
         assert!(refresh.await.expect("join").is_err());
+    }
+
+    const A: Uuid = Uuid::from_u128(0xa);
+    const B: Uuid = Uuid::from_u128(0xb);
+
+    fn slug_client(server: &MockServer) -> AxiamClient {
+        AxiamClient::builder()
+            .base_url(server.uri())
+            .expect("url")
+            .tenant_slug("acme")
+            .org_slug("acme")
+            .build()
+            .expect("client")
+    }
+
+    /// What the server received on `at`: the cookies, and the tenant in the body.
+    async fn received(server: &MockServer, at: &str) -> Vec<(String, String)> {
+        let all = server.received_requests().await.expect("recorded");
+        all.iter()
+            .filter(|r| r.url.path() == at)
+            .map(|r| {
+                let cookie = r.headers.get("cookie").and_then(|c| c.to_str().ok());
+                let body: serde_json::Value = r.body_json().expect("json");
+                let tenant = body["tenant_id"].as_str().unwrap_or_default().to_owned();
+                (cookie.unwrap_or_default().to_owned(), tenant)
+            })
+            .collect()
+    }
+
+    /// CONTRACT.md §27.4 rule 3, for the one request outside a sign-in and a
+    /// refresh whose body names a tenant of the session: it goes out only under
+    /// the credentials of that session.
+    #[cfg(feature = "opaque")]
+    #[tokio::test]
+    async fn the_own_enrollment_names_the_tenant_of_its_session_only() {
+        const ENROLL: &str = "/api/v1/auth/opaque/register/start";
+        let server = MockServer::start().await;
+        let client = slug_client(&server);
+        let sign_in_b = client.clone();
+        let logout = client.clone();
+        let logout_then_b = client.clone();
+        let changes: [Box<dyn FnOnce()>; 3] = [
+            Box::new(move || adopt(&sign_in_b, B, true)),
+            Box::new(move || {
+                logout.end_session(&mut logout.token_manager().lock());
+            }),
+            Box::new(move || {
+                logout_then_b.end_session(&mut logout_then_b.token_manager().lock());
+                adopt(&logout_then_b, B, true);
+            }),
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            adopt(&client, A, true);
+            after_ids::arm(change);
+            let refused = client.opaque_enrollment_for_self("pw").await;
+            assert!(
+                matches!(refused, Err(AxiamError::Auth { .. })),
+                "change {number}: {:?}",
+                refused.err()
+            );
+            assert_eq!(received(&server, ENROLL).await, [], "change {number}");
+        }
+
+        // Ended before the call: the tenant of that session is no longer known.
+        adopt(&client, A, true);
+        client.end_session(&mut client.token_manager().lock());
+        let refused = client.opaque_enrollment_for_self("pw").await;
+        assert!(refused.is_err());
+        assert_eq!(received(&server, ENROLL).await, []);
+    }
+
+    /// A refresh of the same session in between is no change.
+    #[cfg(feature = "opaque")]
+    #[tokio::test]
+    async fn the_own_enrollment_is_sent_after_a_refresh_of_its_session() {
+        const ENROLL: &str = "/api/v1/auth/opaque/register/start";
+        let server = MockServer::start().await;
+        let client = slug_client(&server);
+        adopt(&client, A, true);
+        let refreshed = client.clone();
+        after_ids::arm(move || {
+            // what a refresh stores, in the same session
+            let mut state = refreshed.token_manager().lock();
+            state.access = Some(Sensitive::new("rotated".into()));
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "axiam_access=rotated; Path=/".parse().expect("header"),
+            );
+            refreshed
+                .cookies()
+                .store(&headers, &refreshed.url(REFRESH_PATH));
+        });
+        // The server answers 404: this tenant has no OPAQUE.
+        let _ = client.opaque_enrollment_for_self("pw").await;
+        let sent = received(&server, ENROLL).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.contains("axiam_access=rotated"), "{sent:?}");
+        assert_eq!(sent[0].1, A.to_string());
+    }
+
+    /// The refresh made for a sign-out names the ids of the session it ends.
+    #[tokio::test]
+    async fn the_refresh_of_a_sign_out_names_the_session_it_ends() {
+        let server = MockServer::start().await;
+        Mock::given(path(REFRESH_PATH))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let client = slug_client(&server);
+        adopt(&client, A, true);
+        let other = client.clone();
+        after_ids::arm(move || adopt(&other, B, false));
+        assert!(client.logout().await.is_err());
+        let sent = received(&server, REFRESH_PATH).await;
+        assert_eq!(sent, [(format!("axiam_refresh={B}"), B.to_string())]);
     }
 }

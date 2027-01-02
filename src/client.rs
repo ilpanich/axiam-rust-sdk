@@ -1431,6 +1431,9 @@ impl AxiamClient {
         }
         self.take_pending_mfa_challenge();
         self.set_principal_scope(None);
+        if let Ok(mut principal) = self.inner.resolved_principal_tenant_id.write() {
+            *principal = None;
+        }
         self.set_bearer_credential(false);
         self.decision_memo().clear();
         previous
@@ -2101,16 +2104,16 @@ impl AxiamClient {
     }
 
     /// The tenant the signed-in principal's record lives in — CONTRACT.md
-    /// §5.2.2. `None` until a login has reported one.
+    /// §5.2.2 — and the number of the session that named it: a request with this
+    /// id goes out under that session only (§27.4 rule 3). `None` until a login
+    /// has reported one, and after the session ended.
     ///
     /// Only the OPAQUE login path reads it, so it exists only with `opaque`.
     #[cfg(feature = "opaque")]
-    pub(crate) fn resolved_principal_tenant_id(&self) -> Option<Uuid> {
-        self.inner
-            .resolved_principal_tenant_id
-            .read()
-            .ok()
-            .and_then(|g| *g)
+    pub(crate) fn resolved_principal_tenant_id(&self) -> Option<(Uuid, u64)> {
+        let _state = self.inner.token_manager.lock();
+        let id = self.inner.resolved_principal_tenant_id.read().ok()?;
+        id.map(|id| (id, self.inner.token_manager.epoch()))
     }
 
     /// Build a [`GrpcChannelConfig`](crate::grpc::GrpcChannelConfig) that
