@@ -197,7 +197,7 @@ impl AxiamClient {
             .await?
             .1;
 
-        Ok(wire.results)
+        crate::batch_count(body.checks.len(), wire.results)
     }
 
     async fn check_access_request(

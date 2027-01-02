@@ -666,3 +666,188 @@ mod url_policy {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// introspection (§12.1)
+// ---------------------------------------------------------------------------
+
+mod introspection {
+    use super::*;
+    use axiam_sdk::Sensitive;
+    use axiam_sdk::client::AxiamClient;
+    use axiam_sdk::oidc::IntrospectParams;
+
+    #[tokio::test]
+    async fn introspection_vectors() {
+        for case in cases("introspection") {
+            let name = text(case, "name");
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let discovery = json!({
+                "issuer": base, "jwks_uri": format!("{base}/oauth2/jwks"),
+                "authorization_endpoint": format!("{base}/oauth2/authorize"),
+                "token_endpoint": format!("{base}/oauth2/token"),
+                "userinfo_endpoint": format!("{base}/oauth2/userinfo"),
+                "revocation_endpoint": format!("{base}/oauth2/revoke"),
+                "introspection_endpoint": format!("{base}/oauth2/introspect"),
+                "response_types_supported": ["code"], "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["EdDSA"], "scopes_supported": [],
+                "token_endpoint_auth_methods_supported": [], "claims_supported": [],
+                "grant_types_supported": [],
+            });
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(discovery))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/oauth2/introspect"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(case["body"].clone()))
+                .mount(&server)
+                .await;
+            let client = AxiamClient::builder()
+                .base_url(&base)
+                .unwrap()
+                .tenant_id(uuid::Uuid::new_v4())
+                .oidc_client_id("portal")
+                .oidc_client_secret(uuid::Uuid::new_v4().to_string())
+                .build()
+                .unwrap();
+            let result = client
+                .introspect(IntrospectParams {
+                    token: Sensitive::new("t".into()),
+                    token_type_hint: None,
+                    tenant_id: None,
+                    configuration: None,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // The three members as the result holds them; `None` is left out.
+            let mut seen = serde_json::Map::new();
+            if let Some(cnf) = &result.cnf {
+                seen.insert("cnf".into(), serde_json::to_value(cnf).unwrap());
+            }
+            if let Some(aud) = &result.aud {
+                seen.insert("aud".into(), json!(aud));
+            }
+            if let Some(permissions) = &result.permissions {
+                seen.insert(
+                    "permissions".into(),
+                    serde_json::to_value(permissions).unwrap(),
+                );
+            }
+            assert_eq!(&Value::Object(seen), &case["present"], "{name}");
+            for absent in case["absent"].as_array().unwrap() {
+                assert!(case["present"].get(absent.as_str().unwrap()).is_none());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// possession (§10.3 rule 5), over the gRPC `verify_possession`
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "grpc")]
+mod possession {
+    use super::*;
+    use axiam_sdk::Sensitive;
+    use axiam_sdk::grpc::r#gen::token_service_server::{TokenService, TokenServiceServer};
+    use axiam_sdk::grpc::r#gen::{
+        CnfClaim, IntrospectTokenRequest, IntrospectTokenResponse, ValidateTokenRequest,
+        ValidateTokenResponse,
+    };
+    use axiam_sdk::grpc::{GrpcChannelConfig, TokenGrpcClient, build_channel};
+    use axiam_sdk::token::{PresentedProofs, TokenManager};
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::{Request, Response, Status};
+
+    struct Stub(Value);
+
+    impl Stub {
+        fn cnf(&self) -> Option<CnfClaim> {
+            let cnf = self.0.get("cnf")?;
+            let member = |name: &str| cnf[name].as_str().unwrap_or_default().to_owned();
+            Some(CnfClaim {
+                x5t_s256: member("x5t#S256"),
+                jkt: member("jkt"),
+            })
+        }
+    }
+
+    #[tonic::async_trait]
+    impl TokenService for Stub {
+        async fn validate_token(
+            &self,
+            _: Request<ValidateTokenRequest>,
+        ) -> Result<Response<ValidateTokenResponse>, Status> {
+            if self.0.is_null() {
+                return Err(Status::unavailable("no verdict"));
+            }
+            Ok(Response::new(ValidateTokenResponse {
+                valid: self.0["valid"].as_bool().unwrap(),
+                cnf: self.cnf(),
+                ..Default::default()
+            }))
+        }
+
+        async fn introspect_token(
+            &self,
+            _: Request<IntrospectTokenRequest>,
+        ) -> Result<Response<IntrospectTokenResponse>, Status> {
+            if self.0.is_null() {
+                return Err(Status::unavailable("no verdict"));
+            }
+            Ok(Response::new(IntrospectTokenResponse {
+                active: self.0["valid"].as_bool().unwrap(),
+                cnf: self.cnf(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn possession_vectors() {
+        for case in cases("possession") {
+            let name = text(case, "name");
+            let accept = match text(case, "expect") {
+                "accept" => true,
+                "refuse" => false,
+                other => panic!("{name}: unknown expect {other}"),
+            };
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = format!("http://{}", incoming.local_addr().unwrap());
+            let stub = Stub(case["verdict"].clone());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(TokenServiceServer::new(stub))
+                    .serve_with_incoming(incoming),
+            );
+            let manager = std::sync::Arc::new(TokenManager::new());
+            let caller = Sensitive::new("caller".to_string());
+            manager.set_tokens(caller, None, None, None).await;
+            let client = TokenGrpcClient::new(
+                build_channel(&address, &GrpcChannelConfig::default()).unwrap(),
+                manager,
+                uuid::Uuid::new_v4(),
+                std::sync::Arc::new(|_| Box::pin(async { unreachable!("no refresh") })),
+            );
+            let proofs = PresentedProofs {
+                certificate_thumbprint: case["proofs"]["x5t#S256"].as_str(),
+                dpop_thumbprint: case["proofs"]["jkt"].as_str(),
+            };
+            let token = Sensitive::new("t".into());
+            let validated = match client.validate_token(&token).await {
+                Ok(v) => v.verify_possession(proofs).is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(validated, accept, "{name}: validate_token");
+            let introspected = match client.introspect_token(&token).await {
+                Ok(v) => v.verify_possession(proofs).is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(introspected, accept, "{name}: introspect_token");
+        }
+    }
+}

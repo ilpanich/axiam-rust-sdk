@@ -293,15 +293,17 @@ impl AuthzGrpcClient {
             requests: wire_requests,
         };
 
+        let asked = wire_request.requests.len();
         let sent = sent(&self.token_manager);
-        match self.try_batch_check(wire_request.clone()).await {
-            Ok(results) => Ok(results.into_iter().map(Into::into).collect()),
-            Err(status) if status.code() == Code::Unauthenticated => self
-                .refresh_and_retry(sent, status, || self.try_batch_check(wire_request.clone()))
-                .await
-                .map(|results| results.into_iter().map(Into::into).collect()),
+        let results = match self.try_batch_check(wire_request.clone()).await {
+            Ok(results) => Ok(results),
+            Err(status) if status.code() == Code::Unauthenticated => {
+                self.refresh_and_retry(sent, status, || self.try_batch_check(wire_request.clone()))
+                    .await
+            }
             Err(status) => Err(status_to_axiam_error(status)),
-        }
+        }?;
+        crate::batch_count(asked, results.into_iter().map(Into::into).collect())
     }
 
     async fn try_check_access(

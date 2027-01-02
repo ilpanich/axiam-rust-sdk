@@ -1097,3 +1097,46 @@ async fn t16_the_key_and_the_request_appear_in_no_rendering() {
         assert_no_fragment(&rendering, &request);
     }
 }
+
+/// TA-54: a lifetime and an interval from the server that no clock can add up
+/// are an expiry, not a panic.
+#[tokio::test]
+async fn a_huge_interval_and_lifetime_do_not_overflow_the_clock() {
+    let server = MockServer::start().await;
+    let (client, _) = make_client(&server);
+    let err = client
+        .ciba_await(
+            &initiated(&random(), u64::MAX, u64::MAX, Instant::now()),
+            CibaAwaitParams {
+                configuration: Some(configuration(&server)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("expired");
+    assert!(err.is_expired_token(), "{err}");
+}
+
+/// TA-54: the text of a 5xx answer stays out of the error, which §19 telemetry
+/// records.
+#[tokio::test]
+async fn a_server_error_body_is_not_quoted_by_ciba_poll() {
+    let server = MockServer::start().await;
+    let (client, _) = make_client(&server);
+    let marker = random();
+    token_script(
+        &server,
+        None,
+        vec![ResponseTemplate::new(500).set_body_string(marker.clone())],
+    )
+    .await;
+    let err = client
+        .ciba_poll(CibaPollParams {
+            auth_req_id: Sensitive::new(random()),
+            tenant_id: None,
+            configuration: Some(configuration(&server)),
+        })
+        .await
+        .expect_err("500");
+    assert!(!format!("{err} {err:?}").contains(&marker));
+}

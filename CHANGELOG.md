@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `127.0.0.0/8` or `[::1]` is refused: `JwksVerifier::new`, `RevocationFeed::new`,
   `SsfReceiver::new`, the gRPC target and every discovered endpoint included. A gRPC target that
   is no URL is an error and is no longer handed to the transport.
+- **Introspection (§12.1).** `IntrospectionResult` now has `cnf`, `aud` and `permissions`. A
+  resource server that introspects must apply the binding rule to `cnf` (`CnfClaim::verify`) and
+  compare `aud` with its own. Code that builds the struct itself needs the three fields.
+- **Server numbers and answers.** A huge `interval` or `expires_in` no longer panics the device or
+  CIBA loop, the body of a 5xx from `ciba_poll` is no longer quoted in the error, and a
+  `batch_check` answer with another count than the request is an error (REST and gRPC).
 - `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run

@@ -626,3 +626,23 @@ async fn a_closed_client_stops_polling() {
         .count();
     assert_eq!(polls, 0, "a poll left a closed client");
 }
+
+/// TA-54: a lifetime and an interval from the server that no clock can add up
+/// are an expiry, not a panic.
+#[tokio::test]
+async fn a_huge_interval_and_lifetime_do_not_overflow_the_clock() {
+    let server = MockServer::start().await;
+    mount_discovery(&server).await;
+    mount_device_authorization(
+        &server,
+        device_authorization_body(json!({ "expires_in": u64::MAX, "interval": u64::MAX })),
+    )
+    .await;
+
+    let client = build_client(&server.uri(), false);
+    let err = client
+        .device_login(DeviceLoginParams::default(), |_| {})
+        .await
+        .expect_err("expired");
+    assert_eq!(err.oauth_error_code(), Some("expired_token"), "{err}");
+}

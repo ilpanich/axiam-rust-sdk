@@ -55,6 +55,19 @@ mod sensitive;
 // X-2: shared TLS-scheme guard for transport URLs (REST/gRPC/AMQP). Always
 // compiled (transport modules below are feature-gated but all reuse this).
 mod url_guard;
+
+/// A batch answer has one decision per check, in order. Another count cannot be
+/// matched to the checks, so it is an error.
+#[cfg(any(feature = "rest", feature = "grpc"))]
+pub(crate) fn batch_count<T>(asked: usize, results: Vec<T>) -> Result<Vec<T>, AxiamError> {
+    if results.len() == asked {
+        return Ok(results);
+    }
+    Err(AxiamError::network(format!(
+        "batch_check answered {} decisions for {asked} checks",
+        results.len()
+    )))
+}
 // §34.15 (d): names the curve of a §6.1 client key the TLS stack cannot sign with.
 #[cfg(all(any(feature = "rest", feature = "grpc"), not(target_arch = "wasm32")))]
 mod tls_key;

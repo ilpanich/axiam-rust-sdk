@@ -210,7 +210,7 @@ impl PollSchedule {
 
     /// Apply one `slow_down` (§14.2 rule 1): **cumulative, never reset.**
     pub fn slow_down(&mut self) {
-        self.interval_secs += SLOW_DOWN_INCREMENT_SECS;
+        self.interval_secs = self.interval_secs.saturating_add(SLOW_DOWN_INCREMENT_SECS);
     }
 
     /// Consume one interval's worth of the budget of waited seconds.
@@ -697,7 +697,10 @@ impl AxiamClient {
         // The deadline is a point on the clock, anchored when the grant was
         // issued: request round trips, the callback above and slow answers
         // count against it, not only the waits (§14.2 rule 4, C164-05).
-        let deadline = now() + std::time::Duration::from_secs(authorization.expires_in);
+        // Clamped, as the wait below is: the server's numbers must not
+        // overflow the clock.
+        let clamped = |secs: u64| std::time::Duration::from_secs(secs).min(crate::MAX_TOLERANCE);
+        let deadline = now() + clamped(authorization.expires_in);
         let mut schedule = PollSchedule::new(authorization.interval, authorization.expires_in);
         // A §16 retry inside a poll is served on this loop's clock and never
         // waits past the deadline (the P10 pattern `ciba_await` follows).
@@ -718,7 +721,7 @@ impl AxiamClient {
             // not care which side noticed first.
             let wait_secs = schedule.interval_secs().max(retry_after_secs);
             retry_after_secs = 0;
-            let wait = std::time::Duration::from_secs(wait_secs);
+            let wait = clamped(wait_secs);
             if now() + wait >= deadline {
                 return Err(device_expired());
             }

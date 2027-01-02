@@ -6,6 +6,7 @@
 //! **query** parameter on `/oauth2/*` (note 2) — never in the form body —
 //! alongside the unconditional §5 `X-Tenant-ID` header.
 
+use crate::token::{CnfClaim, RptPermission};
 use crate::wire::NoUrl as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -88,6 +89,12 @@ struct IntrospectionResponseWire {
     exp: Option<i64>,
     #[serde(default)]
     iat: Option<i64>,
+    #[serde(default)]
+    cnf: Option<CnfClaim>,
+    #[serde(default)]
+    aud: Option<String>,
+    #[serde(default)]
+    permissions: Option<Vec<RptPermission>>,
 }
 
 /// The RFC 6749 error body shape (`OAuth2ErrorResponse`) returned by
@@ -273,6 +280,15 @@ pub struct IntrospectionResult {
     pub exp: Option<i64>,
     /// Issued-at time, epoch seconds.
     pub iat: Option<i64>,
+    /// The token's sender constraint. **A token with a `cnf` is not a bearer
+    /// token** (§10.1 rule 9): call [`CnfClaim::verify`] with the proofs of your
+    /// own connection before accepting it. `Some` with no member is refused by
+    /// that call; `None` is an unbound token.
+    pub cnf: Option<CnfClaim>,
+    /// Who the token is for. Compare it with your own audience.
+    pub aud: Option<String>,
+    /// The entries of a permission token (§20); an empty list is not `None`.
+    pub permissions: Option<Vec<RptPermission>>,
 }
 
 /// Arguments to `sso_start` (`POST /api/v1/auth/federation/oidc/start`).
@@ -1078,6 +1094,9 @@ impl AxiamClient {
             token_type: wire.token_type,
             exp: wire.exp,
             iat: wire.iat,
+            cnf: wire.cnf,
+            aud: wire.aud,
+            permissions: wire.permissions,
         })
     }
 
