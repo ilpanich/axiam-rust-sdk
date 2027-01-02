@@ -1529,8 +1529,10 @@ impl AxiamClient {
         Ok(())
     }
 
-    /// Refuse an answer that opens no session yet (a challenge, or the pending
-    /// MFA setup) when it arrives after `logout`, `close` or a newer sign-in.
+    /// Whether the sign-in may still complete: refused after `logout`, `close` or
+    /// the adoption of a newer one. Asked before each further request (§9 rule 9)
+    /// and when an answer opens no session yet (a challenge, the pending MFA
+    /// setup).
     pub(crate) fn ensure_wanted(&self, sign_in: &SignIn) -> Result<(), AxiamError> {
         let state = self.inner.token_manager.lock();
         self.still_current(&state, sign_in)
@@ -1541,7 +1543,7 @@ impl AxiamClient {
         if state.superseded(sign_in.start) {
             return Err(AxiamError::auth(
                 "a sign-in started after this one has already signed this client in; this \
-                 challenge was not kept",
+                 one was given up",
             ));
         }
         Ok(())

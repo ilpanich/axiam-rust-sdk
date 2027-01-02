@@ -25,7 +25,7 @@ use uuid::Uuid;
 use axiam_opaque::{AxiamKsf, ClientLoginState, ClientRegistrationState};
 
 use super::auth::{LoginResult, LoginUserInfoWire, absorb_session_cookies};
-use crate::client::{AxiamClient, OrgIdentifier, TenantIdentifier};
+use crate::client::{AxiamClient, OrgIdentifier, SignIn, TenantIdentifier};
 use crate::error::AxiamError;
 use crate::sensitive::Sensitive;
 
@@ -252,6 +252,8 @@ impl AxiamClient {
         username_or_email: &str,
         password: &str,
     ) -> Result<LoginResult, AxiamError> {
+        // §9 rule 9: a sign-in takes its place before its first request.
+        let sign_in = self.sign_in()?;
         let (state, ke1) = ClientLoginState::start(password)
             .map_err(|e| AxiamError::network(format!("OPAQUE: {e}")))?;
 
@@ -297,16 +299,15 @@ impl AxiamClient {
         // The whole of the client's authentication check. A failure here covers
         // both halves of the mutual authentication, and nothing further may be
         // sent: no `KE3` leaves this process on any path below (§23.4 rule 7).
-        let finished = match state.finish(password, &started.ke2, &ksf) {
-            Ok(finished) => finished,
-            Err(_) => {
-                return self
-                    .ke2_failure(username_or_email, password, started.mode)
-                    .await;
-            }
+        let finished = state.finish(password, &started.ke2, &ksf);
+        // §9 rule 9: an overtaken sign-in sends neither `KE3` nor the password.
+        self.ensure_wanted(&sign_in)?;
+        let Ok(finished) = finished else {
+            return self
+                .ke2_failure(sign_in, username_or_email, password, started.mode)
+                .await;
         };
 
-        let sign_in = self.sign_in()?;
         let request = self
             .http()
             .post(self.url(LOGIN_FINISH_PATH))
@@ -508,8 +509,9 @@ impl AxiamClient {
     ///   is next set, so a failed exchange is the ordinary case rather than an
     ///   error. Treating it as final would lock out every user of the tenant,
     ///   which is precisely the state `optional` exists to avoid. Retry over
-    ///   [`AxiamClient::login`] and return whatever that says — its success on
-    ///   success, its error on failure.
+    ///   the password login and return whatever that says — its success on
+    ///   success, its error on failure. It is still the sign-in `sign_in`, with
+    ///   its place in the order of sign-ins.
     /// * `required`, an unrecognised value, or **no `mode` at all** (a server
     ///   older than the field) — the exchange is over and the failure is an
     ///   `AuthError`. No retry: `required` answers `403 opaque_required` for
@@ -517,12 +519,13 @@ impl AxiamClient {
     ///   for nothing.
     async fn ke2_failure(
         &self,
+        sign_in: SignIn,
         username_or_email: &str,
         password: &str,
         mode: Option<String>,
     ) -> Result<LoginResult, AxiamError> {
         if mode.as_deref() == Some("optional") {
-            return self.login(username_or_email, password).await;
+            return self.login_as(sign_in, username_or_email, password).await;
         }
         // Fail closed: `required`, anything unrecognised, and absence alike.
         Err(AxiamError::auth("invalid credentials"))

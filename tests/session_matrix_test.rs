@@ -1520,45 +1520,64 @@ async fn row_13_sso_handoff() {
 }
 
 #[cfg(feature = "opaque")]
-#[tokio::test]
-async fn row_13_opaque_login() {
-    use axiam_opaque::testing;
-    let mut server = Server::start().await;
-    let client = slug_client(&server.url);
-    let session = Session::new("a");
-    let ksf = json!({"ksf": "argon2id", "memory_kib": 8192, "iterations": 1, "parallelism": 1});
-    let with_ksf = |mut body: serde_json::Value| {
-        body.as_object_mut()
-            .unwrap()
-            .extend(ksf.as_object().unwrap().clone());
-        Reply::new(200).body(body)
-    };
-    let field = |body: &str, name: &str| {
-        serde_json::from_str::<serde_json::Value>(body).unwrap()[name]
+const OPAQUE_START: &str = "/api/v1/auth/opaque/login/start";
+
+/// The server's half of OPAQUE for an account whose password is `pw`.
+#[cfg(feature = "opaque")]
+struct OpaqueAccount {
+    setup: String,
+    record: String,
+}
+
+#[cfg(feature = "opaque")]
+impl OpaqueAccount {
+    async fn enrol(server: &mut Server, client: &AxiamClient) -> Self {
+        let enrolling = client.clone();
+        let task = tokio::spawn(async move { enrolling.opaque_enrollment("pw").await });
+        let request = server.next("/api/v1/auth/opaque/register/start").await;
+        let (setup, response) = axiam_opaque::testing::server_registration_start(&Self::field(
+            &request,
+            "registration_request",
+        ));
+        request.reply(Reply::new(200).body(json!({"opaque_session": "r",
+            "registration_response": response, "suite": "ristretto255_sha512",
+            "ksf": "argon2id", "memory_kib": 8192, "iterations": 1, "parallelism": 1})));
+        let record = task
+            .await
+            .expect("join")
+            .expect("enrol")
+            .registration_record;
+        Self { setup, record }
+    }
+
+    fn login_start(&self, request: &Request, mode: &str) -> Reply {
+        let ke1 = Self::field(request, "ke1");
+        let ke2 = axiam_opaque::testing::server_login_start(&self.setup, &self.record, &ke1);
+        Reply::new(200).body(json!({"opaque_session": "l", "ke2": ke2, "mode": mode,
+            "suite": "ristretto255_sha512",
+            "ksf": "argon2id", "memory_kib": 8192, "iterations": 1, "parallelism": 1}))
+    }
+
+    fn field(request: &Request, name: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(&request.body).unwrap()[name]
             .as_str()
             .unwrap()
             .to_string()
-    };
+    }
+}
 
-    let enrolling = client.clone();
-    let task = tokio::spawn(async move { enrolling.opaque_enrollment("pw").await });
-    let request = server.next("/api/v1/auth/opaque/register/start").await;
-    let (setup, response) =
-        testing::server_registration_start(&field(&request.body, "registration_request"));
-    request.reply(with_ksf(json!({"opaque_session": "r",
-        "registration_response": response, "suite": "ristretto255_sha512"})));
-    let record = task
-        .await
-        .expect("join")
-        .expect("enrol")
-        .registration_record;
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn row_13_opaque_login() {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+    let session = Session::new("a");
+    let account = OpaqueAccount::enrol(&mut server, &client).await;
 
     let task = signing_in!(client, c, c.login_opaque("alice", "pw"));
     let request = server.next("/api/v1/auth/opaque/login/start").await;
-    let ke2 = testing::server_login_start(&setup, &record, &field(&request.body, "ke1"));
-    request.reply(with_ksf(
-        json!({"opaque_session": "l", "ke2": ke2, "suite": "ristretto255_sha512"}),
-    ));
+    let answer = account.login_start(&request, "required");
+    request.reply(answer);
     server
         .next("/api/v1/auth/opaque/login/finish")
         .await
@@ -1884,6 +1903,288 @@ async fn a_logout_drops_the_binding_cookie() {
 }
 
 // ---------------------------------------------------------------------------
+// 24 and 25 (contract 1.77): refresh, sign-in and logout that overlap
+// ---------------------------------------------------------------------------
+
+const KINDS: [&str; 10] = [
+    "password",
+    "mfa",
+    "mfa setup",
+    "passkey",
+    "discoverable passkey",
+    "forced passkey",
+    "sso oidc",
+    "sso oauth2",
+    "sso handoff",
+    "opaque",
+];
+
+/// Start a sign-in of this kind. `mfa` answers the challenge of a login before.
+fn start_kind(client: &AxiamClient, kind: &str) -> SignIn {
+    let (state, code) = ("s".to_string(), "c".to_string());
+    match kind {
+        "password" => sign_in(client),
+        "mfa" => signing_in!(client, c, c.verify_mfa("123456")),
+        "mfa setup" => signing_in!(client, c, c.mfa_setup_confirm(&secret("s"), "123456")),
+        "passkey" => signing_in!(
+            client,
+            c,
+            c.webauthn_authenticate_finish(&secret("s"), json!({}))
+        ),
+        "discoverable passkey" => signing_in!(
+            client,
+            c,
+            c.webauthn_discoverable_finish(&secret("s"), json!({}))
+        ),
+        "forced passkey" => signing_in!(
+            client,
+            c,
+            c.webauthn_setup_register_finish(&secret("t"), &secret("s"), "key", json!({}))
+        ),
+        "sso oidc" => signing_in!(client, c, c.sso_complete(SsoCompleteParams { state, code })),
+        "sso oauth2" => signing_in!(
+            client,
+            c,
+            c.sso_complete_oauth2(SsoCompleteOauth2Params { state, code })
+        ),
+        "sso handoff" => signing_in!(
+            client,
+            c,
+            c.sso_complete_handoff(SsoCompleteHandoffParams { code })
+        ),
+        #[cfg(feature = "opaque")]
+        "opaque" => signing_in!(client, c, c.login_opaque("alice", "pw")),
+        other => unreachable!("{other}"),
+    }
+}
+
+/// Sign `client` in as `session` by this kind.
+async fn sign_in_by(server: &mut Server, client: &AxiamClient, kind: &str, session: &Session) {
+    if kind == "mfa" {
+        let task = sign_in(client);
+        server.next(LOGIN).await.reply(
+            Reply::new(202).body(json!({"mfa_required": true, "challenge_token": "c",
+                "available_methods": ["totp"]})),
+        );
+        task.await.expect("join").expect("challenge");
+    }
+    #[cfg(feature = "opaque")]
+    let account = match kind {
+        "opaque" => Some(OpaqueAccount::enrol(server, client).await),
+        _ => None,
+    };
+    let task = start_kind(client, kind);
+    #[cfg(feature = "opaque")]
+    if let Some(account) = account {
+        let request = server.next(OPAQUE_START).await;
+        let answer = account.login_start(&request, "required");
+        request.reply(answer);
+    }
+    let (path, body) = match kind {
+        "password" => (LOGIN, session.login_body()),
+        "mfa" => ("/api/v1/auth/mfa/verify", session.login_body()),
+        "mfa setup" => ("/api/v1/auth/mfa/setup/confirm", session.login_body()),
+        "passkey" => ("/api/v1/auth/webauthn/authenticate/finish", passkey_body()),
+        "discoverable passkey" => (
+            "/api/v1/auth/webauthn/authenticate/discoverable/finish",
+            passkey_body(),
+        ),
+        "forced passkey" => (
+            "/api/v1/auth/webauthn/setup/register/finish",
+            session.login_body(),
+        ),
+        "sso oidc" => ("/api/v1/auth/federation/oidc/callback", sso_body()),
+        "sso oauth2" => ("/api/v1/auth/federation/oauth2/callback", sso_body()),
+        "sso handoff" => ("/api/v1/auth/federation/handoff", sso_body()),
+        "opaque" => ("/api/v1/auth/opaque/login/finish", session.login_body()),
+        other => unreachable!("{other}"),
+    };
+    server
+        .next(path)
+        .await
+        .reply(Reply::new(200).cookies(session.cookies()).body(body));
+    task.await.expect("join").expect(kind);
+}
+
+fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS
+        .into_iter()
+        .filter(|kind| cfg!(feature = "opaque") || *kind != "opaque")
+}
+
+/// `authenticate_device` is no B here: a logout of its token sends nothing
+/// (row 23).
+#[tokio::test]
+async fn row_24_a_logout_names_the_session_that_is_current() {
+    for kind in kinds() {
+        for answered_first in [true, false] {
+            let mut server = Server::start().await;
+            let client = slug_client(&server.url);
+            let (a, rotated, b) = (Session::new("a"), Session::new("a2"), Session::new("b"));
+            login(&mut server, &client, &a).await;
+            let refreshing = refresh(&client);
+            let refresh_of_a = server.next(REFRESH).await;
+            sign_in_by(&mut server, &client, kind, &b).await;
+
+            let leaving = logout(&client);
+            let (request, held) = if answered_first {
+                settle().await;
+                refresh_of_a.reply(rotated.refreshed());
+                (server.next(LOGOUT).await, None)
+            } else {
+                (server.next(LOGOUT).await, Some(refresh_of_a))
+            };
+            assert!(request.cookie.contains(&b.access), "{kind}");
+            assert!(!request.cookie.contains("a2-"), "{kind}");
+            assert_eq!(request.csrf, "b-csrf", "{kind}");
+            assert!(request.body.contains(&b.jti.to_string()), "{kind}");
+            request.reply(Reply::new(204));
+            leaving.await.expect("join").expect(kind);
+            if let Some(refresh_of_a) = held {
+                refresh_of_a.reply(rotated.refreshed());
+            }
+
+            assert_auth(refreshing.await.expect("join"), kind);
+            assert_eq!(server.count(LOGOUT), 1, "{kind}");
+            assert_eq!(server.count(REFRESH), 1, "{kind}");
+            assert_signed_out(&mut server, &client).await;
+        }
+    }
+}
+
+/// What overtakes a sign-in between two of its requests.
+#[cfg(feature = "opaque")]
+#[derive(Clone, Copy, Debug)]
+enum Overtaking {
+    Logout,
+    Close,
+    SignIn,
+}
+
+#[cfg(feature = "opaque")]
+impl Overtaking {
+    const ALL: [Self; 3] = [Self::Logout, Self::Close, Self::SignIn];
+
+    async fn run(self, server: &mut Server, client: &AxiamClient, b: &Session) {
+        match self {
+            Self::Logout => {
+                let leaving = logout(client);
+                server.next(LOGOUT).await.reply(Reply::new(204));
+                leaving.await.expect("join").expect("logout");
+            }
+            Self::Close => client.close().await,
+            Self::SignIn => login(server, client, b).await,
+        }
+    }
+
+    async fn assert_kept(self, server: &mut Server, client: &AxiamClient, b: &Session) {
+        match self {
+            Self::Logout => assert_signed_out(server, client).await,
+            Self::Close => assert!(client.can("read", Uuid::new_v4(), None).await.is_err()),
+            Self::SignIn => assert_acts_as(server, client, b).await,
+        }
+    }
+}
+
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn row_25_an_overtaken_opaque_login_sends_nothing_more() {
+    // The fallback sends the password, after an exchange that failed.
+    for fallback in [false, true] {
+        for change in Overtaking::ALL {
+            let what = format!("{change:?}, fallback: {fallback}");
+            let mut server = Server::start().await;
+            let client = slug_client(&server.url);
+            let b = Session::new("b");
+            login(&mut server, &client, &Session::new("a")).await;
+            let account = OpaqueAccount::enrol(&mut server, &client).await;
+            let password = if fallback { "no record" } else { "pw" };
+            let task = signing_in!(client, c, c.login_opaque("alice", password));
+            let start = server.next(OPAQUE_START).await;
+            change.run(&mut server, &client, &b).await;
+            let passwords = server.count(LOGIN);
+            let answer = account.login_start(&start, "optional");
+            start.reply(answer);
+
+            let result = tokio::select! {
+                result = task => result.expect("join"),
+                request = server.any() => panic!("{what}: {} was sent", request.path),
+            };
+            assert_auth(result, &what);
+            assert_eq!(server.count(LOGIN), passwords, "{what}");
+            change.assert_kept(&mut server, &client, &b).await;
+        }
+    }
+}
+
+/// The password fallback keeps the place of the `login_opaque` it belongs to:
+/// a sign-in started after it wins, also when that one is adopted first.
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn row_25_the_password_fallback_keeps_its_place() {
+    let mut server = Server::start().await;
+    let client = slug_client(&server.url);
+    let b = Session::new("b");
+    let account = OpaqueAccount::enrol(&mut server, &client).await;
+    let earlier = signing_in!(client, c, c.login_opaque("alice", "no record"));
+    let start = server.next(OPAQUE_START).await;
+    let later = sign_in(&client);
+    let later_held = server.next(LOGIN).await;
+    let answer = account.login_start(&start, "optional");
+    start.reply(answer);
+    let fallback = server.next(LOGIN).await;
+    later_held.reply(b.login());
+    later.await.expect("join").expect("the later sign-in");
+    fallback.reply(Session::new("a").login());
+
+    assert_auth(earlier.await.expect("join"), "the earlier sign-in");
+    assert_acts_as(&mut server, &client, &b).await;
+}
+
+/// The one further request of the other sign-ins is for the keys that verify
+/// the new token. The halves of a WebAuthn or SSO sign-in are calls of the
+/// application: each finish starts when it is called (§9 rule 10).
+#[tokio::test]
+async fn row_25_an_overtaken_sign_in_fetches_no_keys() {
+    for close in [false, true] {
+        let mut server = Server::start().await;
+        let client = slug_client(&server.url);
+        let task = start_kind(&client, "sso oidc");
+        let held = server.next("/api/v1/auth/federation/oidc/callback").await;
+        if close {
+            client.close().await;
+        } else {
+            // Nobody is signed in yet, so it has nothing to send.
+            assert_auth(client.logout().await, "logout");
+        }
+        held.reply(
+            Reply::new(200)
+                .cookies(Session::new("a").cookies())
+                .body(sso_body()),
+        );
+        assert_auth(task.await.expect("join"), "sso_complete");
+        assert_eq!(server.count(JWKS), 0, "close: {close}");
+    }
+}
+
+#[tokio::test]
+async fn row_25_a_closed_client_sends_no_sign_in() {
+    for kind in kinds() {
+        let mut server = Server::start().await;
+        let client = slug_client(&server.url);
+        client.close().await;
+        let result = tokio::select! {
+            result = start_kind(&client, kind) => result.expect("join"),
+            request = server.any() => panic!("{kind}: {} was sent", request.path),
+        };
+        assert!(
+            matches!(result, Err(AxiamError::Network { .. })),
+            "{kind}: {result:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // §9 rule 10: a sign-in carries nothing of the session before it
 // ---------------------------------------------------------------------------
 
@@ -2003,44 +2304,16 @@ async fn a_sign_in_sends_nothing_of_the_previous_session() {
 #[cfg(feature = "opaque")]
 #[tokio::test]
 async fn opaque_login_is_bare_and_surfaces_the_mfa_setup_branch() {
-    use axiam_opaque::testing;
     let mut server = Server::start().await;
     let client = signed_in_with_binding(&mut server).await;
-    let ksf = json!({"ksf": "argon2id", "memory_kib": 8192, "iterations": 1, "parallelism": 1});
-    let with_ksf = |mut body: serde_json::Value| {
-        body.as_object_mut()
-            .unwrap()
-            .extend(ksf.as_object().unwrap().clone());
-        Reply::new(200).body(body)
-    };
-    let field = |body: &str, name: &str| {
-        serde_json::from_str::<serde_json::Value>(body).unwrap()[name]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-
-    let enrolling = client.clone();
-    let task = tokio::spawn(async move { enrolling.opaque_enrollment("pw").await });
-    let request = server.next("/api/v1/auth/opaque/register/start").await;
-    let (setup, response) =
-        testing::server_registration_start(&field(&request.body, "registration_request"));
-    request.reply(with_ksf(json!({"opaque_session": "r",
-        "registration_response": response, "suite": "ristretto255_sha512"})));
-    let record = task
-        .await
-        .expect("join")
-        .expect("enrol")
-        .registration_record;
+    let account = OpaqueAccount::enrol(&mut server, &client).await;
 
     let asking = client.clone();
     let task = tokio::spawn(async move { asking.login_opaque("alice", "pw").await });
     let request = server.next("/api/v1/auth/opaque/login/start").await;
     assert_bare(&request);
-    let ke2 = testing::server_login_start(&setup, &record, &field(&request.body, "ke1"));
-    request.reply(with_ksf(
-        json!({"opaque_session": "l", "ke2": ke2, "suite": "ristretto255_sha512"}),
-    ));
+    let answer = account.login_start(&request, "required");
+    request.reply(answer);
     let request = server.next("/api/v1/auth/opaque/login/finish").await;
     assert_bare(&request);
     request

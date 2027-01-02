@@ -347,7 +347,8 @@ A request, retry, auto-paged listing, manifest operation or device or CIBA polli
 the session it started under. After a sign-in, `logout()` or `close()` it sends nothing more and
 returns `AxiamError::Auth` (a closed client may answer with its own error), and the answer of an
 earlier session is neither stored nor memoised. A sign-in that `logout()` or `close()` overtook
-returns an error and signs nobody in. Sign-ins are ordered by when they were started: one that
+returns an error and signs nobody in; `login_opaque` then sends neither its second request nor the
+password of its fallback. Sign-ins are ordered by when they were started: one that
 completes after a later-started one has signed the client in returns `AxiamError::Auth` and is not
 adopted, while a later one that fails does not stop an earlier one; an MFA challenge that arrives
 for an older sign-in is not kept either. A REST call answered `401`, `check_access` and the account

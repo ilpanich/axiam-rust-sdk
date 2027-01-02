@@ -458,6 +458,8 @@ pub(crate) async fn absorb_session_cookies(
     sign_in: SignIn,
     user: Option<&LoginUserInfoWire>,
 ) -> Result<(), AxiamError> {
+    // §9 rule 9: an overtaken sign-in does not fetch the keys any more.
+    client.ensure_wanted(&sign_in)?;
     let access = sign_in
         .jar
         .access_token(client.base_url())
@@ -503,6 +505,7 @@ pub(crate) async fn absorb_session_cookies(
     sign_in: SignIn,
     user: Option<&LoginUserInfoWire>,
 ) -> Result<(), AxiamError> {
+    client.ensure_wanted(&sign_in)?;
     let asked;
     let user = match user {
         Some(user) => user,
@@ -572,9 +575,18 @@ impl AxiamClient {
         // credential change must drop them — otherwise a re-authentication as
         // a different principal inherits the previous one's decisions.
         self.decision_memo().clear();
-        let body = self.build_login_body(email, password);
         let sign_in = self.sign_in()?;
+        self.login_as(sign_in, email, password).await
+    }
 
+    /// The password request of a sign-in that has its place already.
+    pub(super) async fn login_as(
+        &self,
+        sign_in: SignIn,
+        email: &str,
+        password: &str,
+    ) -> Result<LoginResult, AxiamError> {
+        let body = self.build_login_body(email, password);
         let request = self
             .http()
             .post(self.url(LOGIN_PATH))
@@ -1221,6 +1233,7 @@ impl AxiamClient {
         // decode the claims for `exp` and the tenant, then replace whatever
         // credential this client held. The sign-in's own jar holds no session
         // cookie, so an earlier cookie session is gone with its refresh token.
+        self.ensure_wanted(&sign_in)?;
         let claims = self
             .jwks_verifier()
             .verify_session_token(access.expose())

@@ -22,6 +22,7 @@ pub const REFRESH: &str = "/api/v1/auth/refresh";
 pub const LOGOUT: &str = "/api/v1/auth/logout";
 pub const CHECK: &str = "/api/v1/authz/check";
 pub const GROUPS: &str = "/api/v1/groups";
+pub const JWKS: &str = "/oauth2/jwks";
 
 /// One user's session, as the server issues it.
 #[derive(Clone)]
@@ -195,6 +196,11 @@ impl Server {
         request
     }
 
+    /// The next request, whatever it is.
+    pub async fn any(&mut self) -> Request {
+        self.requests.recv().await.expect("server is running")
+    }
+
     /// How many requests reached `path`.
     pub fn count(&self, path: &str) -> usize {
         self.seen
@@ -256,12 +262,12 @@ async fn serve(
             .unwrap_or_default()
     };
 
-    let reply = if path == "/oauth2/jwks" {
+    seen.lock().unwrap().push(path.clone());
+    let reply = if path == JWKS {
         Reply::new(200).body(json!({"keys": [{"kty": "OKP", "crv": "Ed25519",
             "kid": "test-kid-1", "alg": "EdDSA", "x": PUBLIC_X}]}))
     } else {
         let (answer, wait) = oneshot::channel();
-        seen.lock().unwrap().push(path.clone());
         let request = Request {
             path,
             cookie: header("cookie"),

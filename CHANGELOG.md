@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Guards** take a resource id only as 8-4-4-4-12: braces, `urn:uuid:` and the form without
   hyphens are refused. `AuthzGuardError::misconfigured` logs its message and no longer sends it in
   the `500` body.
+- **Overlapping sign-in and logout (§9 rule 9).** `login_opaque` took its place in the order of
+  sign-ins only after `login/start`: a `logout` in between did not stop it, and it replaced a newer
+  sign-in. It now takes it first, sends neither `login/finish` nor the password of the `optional`
+  fallback once overtaken, and sends nothing on a closed client. An overtaken sign-in of any kind
+  no longer fetches the JWKS.
 - New optional inputs and members: `CallbackReturn` for the `*_with_return` completions (§12.1 rule
   12e), and `UserInfo::email_verified` on the gRPC `get_user_info` (§1.1 rule 5; code that builds
   `UserInfo` itself needs the field). Do not recognise a person by an `email` that is not verified.
