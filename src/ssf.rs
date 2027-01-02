@@ -18,6 +18,7 @@
 //! honoured (§32.9).
 
 use crate::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::token::jwks::{ACCEPTED_ALGS, key_algorithm};
 use crate::wire::NoUrl as _;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -582,9 +583,12 @@ impl SsfReceiver {
             return Err(refuse(InvalidType, "typ is not secevent+jwt"));
         }
         // 3.
-        if header.get("alg").and_then(Value::as_str) != Some("EdDSA") {
-            return Err(refuse(InvalidKey, "alg is not EdDSA"));
-        }
+        let alg = header
+            .get("alg")
+            .and_then(Value::as_str)
+            .and_then(|a| a.parse::<Algorithm>().ok())
+            .filter(|a| ACCEPTED_ALGS.contains(a))
+            .ok_or_else(|| refuse(InvalidKey, "alg is not EdDSA or ES384"))?;
         // 4.
         let Some(kid) = header.get("kid").and_then(Value::as_str) else {
             return Err(refuse(InvalidKey, "no kid"));
@@ -594,9 +598,12 @@ impl SsfReceiver {
             return Err(refuse(InvalidKey, "no key for kid in the JWKS"));
         };
         // 5.
+        if alg != key_algorithm(&jwk) {
+            return Err(refuse(InvalidKey, "alg is not that of the key"));
+        }
         let key = DecodingKey::from_jwk(&jwk)
             .map_err(|_| refuse(InvalidKey, "the JWKS key is not usable"))?;
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::new(alg);
         validation.required_spec_claims.clear();
         validation.validate_exp = false;
         validation.validate_nbf = false;

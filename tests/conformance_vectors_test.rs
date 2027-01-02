@@ -453,3 +453,164 @@ mod revocation_feed {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// jws (§12.4 rules 1 and 2, §10.1 rule 1, §12.7.3 rule 1, §32.7 step 3)
+// ---------------------------------------------------------------------------
+
+mod jws {
+    use super::*;
+    use axiam_sdk::client::AxiamClient;
+    use axiam_sdk::oidc::{OidcConfiguration, OidcExchangeParams};
+    use axiam_sdk::ssf::{SsfKeySource, SsfReceiver, SsfReceiverConfig};
+    use axiam_sdk::token::JwksVerifier;
+    use axiam_sdk::{AxiamError, IdTokenFailureReason, Sensitive};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    async fn mount(server: &MockServer, verb: &str, at: &str, body: Value) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// The signature and the claims of a vector are for `now`; the verifiers read the real
+    /// clock. An expiry is reached only after the signature passed, so it counts as accepted.
+    fn only_expired(err: &AxiamError) -> bool {
+        err.id_token_failure_reason() == Some(IdTokenFailureReason::TokenExpired)
+            || err.to_string().ends_with("token expired")
+    }
+
+    #[tokio::test]
+    async fn jws_vectors() {
+        let shared = group("jws");
+        let (issuer, now) = (text(shared, "issuer"), shared["now"].as_u64().unwrap());
+        for case in cases("jws") {
+            let (name, token) = (text(case, "name"), text(case, "token"));
+            let accept = match text(case, "expect") {
+                "accept" => true,
+                "refuse" => false,
+                other => panic!("{name}: unknown expect {other}"),
+            };
+            let kind = text(case, "kind");
+            let server = MockServer::start().await;
+            let base = url::Url::parse(&server.uri()).unwrap();
+            mount(&server, "GET", "/oauth2/jwks", case["jwks"].clone()).await;
+            let configuration = json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{base}oauth2/authorize"),
+                "token_endpoint": format!("{base}oauth2/token"),
+                "userinfo_endpoint": format!("{base}oauth2/userinfo"),
+                "jwks_uri": format!("{base}oauth2/jwks"),
+                "revocation_endpoint": format!("{base}oauth2/revoke"),
+                "introspection_endpoint": format!("{base}oauth2/introspect"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["EdDSA"],
+                "scopes_supported": ["openid"],
+                "token_endpoint_auth_methods_supported": ["client_secret_post"],
+                "claims_supported": ["sub"],
+                "grant_types_supported": ["authorization_code"],
+            });
+            let client = AxiamClient::builder()
+                .base_url(server.uri())
+                .unwrap()
+                .tenant_id(text(shared, "tenant_id").parse().unwrap())
+                .oidc_client_id(text(&shared["audience"], "id_token"))
+                .build()
+                .unwrap();
+
+            let outcome: Result<(), AxiamError> = match kind {
+                "access_token" => {
+                    let verifier = JwksVerifier::new(reqwest::Client::new(), &base)
+                        .unwrap()
+                        .expect_tenant_id(text(shared, "tenant_id").parse().unwrap())
+                        .expect_issuer(issuer)
+                        .expect_audience(text(&shared["audience"], kind));
+                    // The signature-only primitive is no guard and keeps its documented
+                    // single-key fallback for a token without a `kid` (§10.1 rule 12).
+                    if name != "eddsa_no_kid" {
+                        let unchecked = verifier.verify_signature_only_unchecked(token).await;
+                        assert_eq!(unchecked.is_ok(), accept, "{name}: {unchecked:?}");
+                    }
+                    verifier.verify(token).await.map(drop)
+                }
+                "id_token" => {
+                    let discovery = "/.well-known/openid-configuration";
+                    mount(&server, "GET", discovery, configuration).await;
+                    let answer = json!({"access_token": "a", "token_type": "Bearer",
+                                        "expires_in": 900, "id_token": token});
+                    mount(&server, "POST", "/oauth2/token", answer).await;
+                    client
+                        .oidc_exchange(OidcExchangeParams {
+                            code: "code".into(),
+                            code_verifier: Sensitive::new("verifier".into()),
+                            redirect_uri: "https://app.example.test/callback".into(),
+                            nonce: text(shared, "nonce").into(),
+                            tenant_id: None,
+                            configuration: None,
+                        })
+                        .await
+                        .map(drop)
+                }
+                "logout_token" => {
+                    let configuration: OidcConfiguration =
+                        serde_json::from_value(configuration).unwrap();
+                    client
+                        .verify_logout_token(token, &configuration)
+                        .await
+                        .map(drop)
+                }
+                "set" => {
+                    let config = SsfReceiverConfig::new(
+                        issuer,
+                        text(&shared["audience"], kind),
+                        SsfKeySource::JwksUri(format!("{base}oauth2/jwks")),
+                    );
+                    SsfReceiver::new(&client, config)
+                        .unwrap()
+                        .with_clock(move || UNIX_EPOCH + Duration::from_secs(now))
+                        .verify_set(token)
+                        .await
+                        .map(drop)
+                }
+                other => panic!("{name}: unknown kind {other}"),
+            };
+            match outcome {
+                Ok(()) => assert!(accept, "{name}: accepted"),
+                Err(err) => assert_eq!(only_expired(&err), accept, "{name}: {err}"),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dpop_algorithms (§21.7.2 checks 2, 3 and 8)
+// ---------------------------------------------------------------------------
+
+mod dpop_algorithms {
+    use super::*;
+    use axiam_sdk::token::{DpopRequest, InMemoryJtiStore, verify_dpop_proof};
+
+    #[test]
+    fn dpop_algorithms_vectors() {
+        let shared = group("dpop_algorithms");
+        for case in cases("dpop_algorithms") {
+            let name = text(case, "name");
+            let mut request = DpopRequest::new(
+                text(shared, "method"),
+                text(shared, "url"),
+                text(shared, "access_token"),
+            );
+            request.now_unix = shared["now"].as_u64();
+            let store = InMemoryJtiStore::new();
+            let outcome = verify_dpop_proof(text(case, "proof"), &request, &store);
+            match text(case, "expect") {
+                "accept" => assert_eq!(outcome.unwrap(), text(case, "jkt"), "{name}"),
+                "refuse" => assert!(outcome.is_err(), "{name}"),
+                other => panic!("{name}: unknown expect {other}"),
+            }
+        }
+    }
+}

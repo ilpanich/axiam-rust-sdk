@@ -426,7 +426,7 @@ with a stale allow.
 ### §10.1 minimum local-verification set
 
 `JwksVerifier::verify` is the documented guard entry point and applies **every** §10.1
-rule on every inbound token: EdDSA `alg` pinned before the JWKS is consulted, a REQUIRED
+rule on every inbound token: `alg` filtered to `EdDSA` or `ES384` before the JWKS is consulted and then decided by the key, a REQUIRED
 numeric `exp`, `nbf` honoured when present, `tenant_id` asserted against the configured
 tenant, `iss`/`aud` checked when configured, all under a named 60-second
 `CLOCK_SKEW_LEEWAY_SECS`. The §10 `AxiamUser` extractor and the §11 `require_auth` /
@@ -542,7 +542,7 @@ dependencies for the transports/integrations it actually uses:
 
 | Feature | Default | Enables |
 |---------|---------|---------|
-| `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS/EdDSA verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
+| `rest` | on | `AxiamClient` REST transport: `login`/`verify_mfa`/`refresh`/`logout`, the §6.1 mTLS device login `authenticate_device`, the §5.2 acting tenant (`with_acting_tenant` / `acting_tenant` / `clear_acting_tenant`), `check_access`/`can`/`batch_check`, cookie-jar session management, local JWKS (EdDSA/ES384) verification, the CONTRACT.md §12 OIDC/SSO relying-party helpers (`oidc_discover`, `oidc_begin`, `oidc_exchange`, `oidc_refresh`, `login_client_credentials`, `introspect`, `revoke`, `sso_start`, `sso_complete`, `sso_providers`, `sso_start_oauth2`, `sso_complete_oauth2`, `sso_complete_handoff`), the §12.7 logout helpers (`logout_url`, `verify_logout_token`), the §14 device grant (`device_authorize`, `device_poll`, `device_login`) and the §15 `token_exchange` |
 | `grpc` | on | `AuthzGrpcClient` gRPC transport: `check_access`/`batch_check`; `UserInfoGrpcClient` gRPC `get_user_info` (OIDC identity read, CONTRACT §1.1); `TokenGrpcClient` gRPC `validate_token`/`introspect_token` (CONTRACT §1.1.1, reading `cnf` per §10.3) — all over a shared lazily-connected `tonic::Channel`, with the shared single-flight refresh guard driven on `UNAUTHENTICATED` |
 | `amqp` | on | `consume(amqp_url, queue, signing_key, target, skew, handler)` closure-handler AMQP consumer with mandatory pre-handler HMAC-SHA256 verification (CONTRACT.md §8), `AuthzRequester` — signed AMQP authorization requests with verified, bound answers (CONTRACT.md §8), and `reactor_serve(config, handler)` — the CONTRACT.md §22 reactor runtime (hook events, signed in **both** directions) |
 | `observability` | off | Enables `tracing` instrumentation crate-wide beyond what is always emitted regardless of this flag: the AMQP security events, the error of a role rebind nobody waits for (§27.6.1) and the Actix guard's refusals |
@@ -761,7 +761,7 @@ reference implementation of [`axiam_sdk::oidc::OidcStateStore`] — and pass `no
 
 The five §12.5 secret fields — `access_token`, `refresh_token`, `id_token`, `client_secret`,
 `code_verifier` — are all [`Sensitive<String>`](#security-notes); `state` and `nonce` are **not**
-secrets and are plain `String`s. ID-token validation is `EdDSA`-only (rejecting `alg: none` and
+secrets and are plain `String`s. ID-token validation accepts `EdDSA` and `ES384`, as the key decides, (rejecting `alg: none` and
 every other algorithm outright) and all-or-nothing: on any failure the whole token set —
 including the access and refresh tokens from the same response — is discarded and an `AuthError`
 carrying one of `invalid_alg`/`unknown_kid`/`invalid_signature`/`invalid_issuer`/
