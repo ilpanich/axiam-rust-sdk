@@ -933,7 +933,7 @@ mod tests {
         let id = Uuid::nil();
         let build = |length: usize| {
             let action = "a".repeat(length);
-            build_authz_request(&[7; 32], id, id, id, &action, id, None, id)
+            build_authz_request(Uuid::new_v4().as_bytes(), id, id, id, &action, id, None, id)
         };
         assert!(build(65_536).unwrap_err().validation().is_some());
         let room = 65_536 - build(0).unwrap().len();

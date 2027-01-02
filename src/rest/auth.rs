@@ -1643,7 +1643,9 @@ mod never_sent_tests {
         for (number, change) in changes.into_iter().enumerate() {
             adopt(&client, A, true);
             after_ids::arm(change);
-            let refused = client.opaque_enrollment_for_self("pw").await;
+            let refused = client
+                .opaque_enrollment_for_self(&Uuid::new_v4().to_string())
+                .await;
             assert!(
                 matches!(refused, Err(AxiamError::Auth { .. })),
                 "change {number}: {:?}",
@@ -1655,7 +1657,9 @@ mod never_sent_tests {
         // Ended before the call: the tenant of that session is no longer known.
         adopt(&client, A, true);
         client.end_session(&mut client.token_manager().lock());
-        let refused = client.opaque_enrollment_for_self("pw").await;
+        let refused = client
+            .opaque_enrollment_for_self(&Uuid::new_v4().to_string())
+            .await;
         assert!(refused.is_err());
         assert_eq!(received(&server, ENROLL).await, []);
     }
@@ -1683,7 +1687,9 @@ mod never_sent_tests {
                 .store(&headers, &refreshed.url(REFRESH_PATH));
         });
         // The server answers 404: this tenant has no OPAQUE.
-        let _ = client.opaque_enrollment_for_self("pw").await;
+        let _ = client
+            .opaque_enrollment_for_self(&Uuid::new_v4().to_string())
+            .await;
         let sent = received(&server, ENROLL).await;
         assert_eq!(sent.len(), 1);
         assert!(sent[0].0.contains("axiam_access=rotated"), "{sent:?}");

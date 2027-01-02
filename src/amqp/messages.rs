@@ -259,7 +259,7 @@ mod tests {
     fn a_body_over_the_server_limit_is_not_signed() {
         let mut event = message("documents.read");
         event.metadata = Some(serde_json::json!({ "note": "x".repeat(65_536) }));
-        let err = event.sign(&[7; 32]).unwrap_err();
+        let err = event.sign(uuid::Uuid::new_v4().as_bytes()).unwrap_err();
         assert!(err.validation().is_some(), "{err}");
         assert!(event.hmac_signature.is_none());
     }

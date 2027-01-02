@@ -1522,7 +1522,12 @@ async fn row_13_sso_handoff() {
 #[cfg(feature = "opaque")]
 const OPAQUE_START: &str = "/api/v1/auth/opaque/login/start";
 
-/// The server's half of OPAQUE for an account whose password is `pw`.
+/// The password of an [`OpaqueAccount`].
+#[cfg(feature = "opaque")]
+static PASSWORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| Uuid::new_v4().to_string());
+
+/// The server's half of OPAQUE for an account whose password is [`PASSWORD`].
 #[cfg(feature = "opaque")]
 struct OpaqueAccount {
     setup: String,
@@ -1533,7 +1538,7 @@ struct OpaqueAccount {
 impl OpaqueAccount {
     async fn enrol(server: &mut Server, client: &AxiamClient) -> Self {
         let enrolling = client.clone();
-        let task = tokio::spawn(async move { enrolling.opaque_enrollment("pw").await });
+        let task = tokio::spawn(async move { enrolling.opaque_enrollment(&PASSWORD).await });
         let request = server.next("/api/v1/auth/opaque/register/start").await;
         let (setup, response) = axiam_opaque::testing::server_registration_start(&Self::field(
             &request,
@@ -1574,7 +1579,7 @@ async fn row_13_opaque_login() {
     let session = Session::new("a");
     let account = OpaqueAccount::enrol(&mut server, &client).await;
 
-    let task = signing_in!(client, c, c.login_opaque("alice", "pw"));
+    let task = signing_in!(client, c, c.login_opaque("alice", &PASSWORD));
     let request = server.next("/api/v1/auth/opaque/login/start").await;
     let answer = account.login_start(&request, "required");
     request.reply(answer);
@@ -1953,7 +1958,7 @@ fn start_kind(client: &AxiamClient, kind: &str) -> SignIn {
             c.sso_complete_handoff(SsoCompleteHandoffParams { code })
         ),
         #[cfg(feature = "opaque")]
-        "opaque" => signing_in!(client, c, c.login_opaque("alice", "pw")),
+        "opaque" => signing_in!(client, c, c.login_opaque("alice", &PASSWORD)),
         other => unreachable!("{other}"),
     }
 }
@@ -2098,8 +2103,9 @@ async fn row_25_an_overtaken_opaque_login_sends_nothing_more() {
             let b = Session::new("b");
             login(&mut server, &client, &Session::new("a")).await;
             let account = OpaqueAccount::enrol(&mut server, &client).await;
-            let password = if fallback { "no record" } else { "pw" };
-            let task = signing_in!(client, c, c.login_opaque("alice", password));
+            let other = Uuid::new_v4().to_string();
+            let password = if fallback { &other } else { &*PASSWORD }.clone();
+            let task = signing_in!(client, c, c.login_opaque("alice", &password));
             let start = server.next(OPAQUE_START).await;
             change.run(&mut server, &client, &b).await;
             let passwords = server.count(LOGIN);
@@ -2126,7 +2132,11 @@ async fn row_25_the_password_fallback_keeps_its_place() {
     let client = slug_client(&server.url);
     let b = Session::new("b");
     let account = OpaqueAccount::enrol(&mut server, &client).await;
-    let earlier = signing_in!(client, c, c.login_opaque("alice", "no record"));
+    let earlier = signing_in!(
+        client,
+        c,
+        c.login_opaque("alice", &Uuid::new_v4().to_string())
+    );
     let start = server.next(OPAQUE_START).await;
     let later = sign_in(&client);
     let later_held = server.next(LOGIN).await;
@@ -2309,7 +2319,7 @@ async fn opaque_login_is_bare_and_surfaces_the_mfa_setup_branch() {
     let account = OpaqueAccount::enrol(&mut server, &client).await;
 
     let asking = client.clone();
-    let task = tokio::spawn(async move { asking.login_opaque("alice", "pw").await });
+    let task = tokio::spawn(async move { asking.login_opaque("alice", &PASSWORD).await });
     let request = server.next("/api/v1/auth/opaque/login/start").await;
     assert_bare(&request);
     let answer = account.login_start(&request, "required");
