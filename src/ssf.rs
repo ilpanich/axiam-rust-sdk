@@ -426,6 +426,11 @@ impl SsfReceiver {
                 "issuer and audience are required (CONTRACT.md §32.7)",
             ));
         }
+        // §6: a configured address is checked at construction.
+        match &config.keys {
+            SsfKeySource::JwksUri(url) => crate::url_guard::secure_url("jwks_uri", url)?,
+            SsfKeySource::DiscoveryUrl(url) => crate::url_guard::secure_url("discovery_url", url)?,
+        };
         Ok(Self {
             client: client.clone(),
             issuer: config.issuer,
@@ -460,7 +465,7 @@ impl SsfReceiver {
                     SsfKeySource::JwksUri(u) => u.clone(),
                     SsfKeySource::DiscoveryUrl(d) => self.discover_jwks_uri_limited(d).await?,
                 };
-                let url = parse_secure("jwks_uri", &jwks_uri)?;
+                let url = crate::url_guard::secure_url("jwks_uri", &jwks_uri)?;
                 // §34.2 P6: the key cache expires within ten minutes, and a
                 // failed fetch counts toward the once-a-minute limit.
                 Ok::<_, AxiamError>(JwksVerifier::for_jwks_url(
@@ -476,7 +481,7 @@ impl SsfReceiver {
     /// most once a minute after a failure (§34.2 P6): a SET inside that minute
     /// makes no fetch and gets a `NetworkError`, no verdict.
     async fn discover_jwks_uri_limited(&self, discovery_url: &str) -> Result<String, AxiamError> {
-        let url = parse_secure("discovery_url", discovery_url)?;
+        let url = crate::url_guard::secure_url("discovery_url", discovery_url)?;
         let flight = Arc::clone(&self.discovery_lock).lock_owned().await;
         if let Some(jwks_uri) = self.discovered.get() {
             return Ok(jwks_uri.clone());
@@ -892,14 +897,6 @@ async fn discover_jwks_uri(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| AxiamError::network("the SSF configuration carries no jwks_uri"))
-}
-
-fn parse_secure(label: &str, raw: &str) -> Result<url::Url, AxiamError> {
-    let url = url::Url::parse(raw)
-        .map_err(|e| AxiamError::network(format!("{label} is not an absolute URL: {e}")))?;
-    crate::url_guard::ensure_secure_scheme(label, url.scheme(), url.host_str(), "https")
-        .map_err(AxiamError::network)?;
-    Ok(url)
 }
 
 #[cfg(test)]

@@ -103,20 +103,9 @@ pub fn build_channel_with_diagnostics(
 ) -> Result<(Channel, KexDiagnostics), AxiamError> {
     // X-2: refuse a plaintext `http://` gRPC endpoint (loopback excepted). The
     // interceptor attaches the bearer/tenant metadata to every RPC, so the
-    // channel must be TLS-protected. Parsing via `url::Url` lets us inspect the
-    // scheme/host before handing the string to tonic.
-    if let Ok(parsed) = url::Url::parse(base_url) {
-        crate::url_guard::ensure_secure_scheme(
-            "gRPC base_url",
-            parsed.scheme(),
-            parsed.host_str(),
-            "https",
-        )
-        .map_err(|message| AxiamError::Network {
-            message,
-            source: None,
-        })?;
-    }
+    // channel must be TLS-protected. An address that does not parse is refused
+    // here too, never handed to tonic to judge.
+    let parsed = crate::url_guard::secure_url("gRPC base_url", base_url)?;
 
     let mut endpoint =
         Endpoint::from_shared(base_url.to_string()).map_err(|e| AxiamError::Network {
@@ -142,7 +131,7 @@ pub fn build_channel_with_diagnostics(
     // endpoint so it does not wrap the connection in TLS of its own, and an
     // `https://` origin so every request still carries the `https` scheme and
     // the server's authority.
-    if base_url.starts_with("https://") {
+    if parsed.scheme() == "https" {
         let tls = grpc_tls_config(config, &diagnostics)?;
         let origin = endpoint.uri().clone();
         let host = origin

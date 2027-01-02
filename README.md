@@ -1163,6 +1163,9 @@ reads the reason from `AxiamExtractorError::error`, or from the log: `tracing` t
 `axiam_sdk::middleware`, at `debug` for a refused token and at `warn` when the keys cannot be
 fetched. A misconfigured guard answers `500` with a fixed text and logs the detail at `error`.
 
+The attributes apply to functions only. This SDK has **no type-level guards**, so nothing is
+inherited from a type or a trait (§11.2 rule 14).
+
 For handlers that don't fit the attribute shape, the same logic is available
 programmatically via `middleware::RequireAccess`:
 
@@ -2911,7 +2914,14 @@ the §24.6a JSON bridge instead.
   return value to a log/`Debug`/serialization sink.
 - **TLS** (§6): strict TLS verification against the system trust store is always on. The only
   escape hatch is `with_custom_ca(pem)` for development environments with self-signed
-  certificates — there is no API surface that disables or skips certificate verification.
+  certificates — there is no API surface that disables or skips certificate verification. It
+  **adds** its certificates to the system roots, on every transport.
+- **`https` only** (§6, contract 1.77, no opt-out): every HTTP and gRPC address — the base URL, the
+  gRPC target, JWKS, revocation feed and SSF addresses, and every endpoint a discovery document
+  names — must be `https`. `http` is accepted for `localhost`, `127.0.0.0/8` and `[::1]` alone.
+  A configured address is refused when the object is built, a discovered one before the first
+  request to it. A `reqwest::Client`, tonic `Channel` or lapin `Channel` that you supply keeps your
+  own settings: you then answer for host name verification, redirects and the TLS 1.3 floor.
 
 ### TLS 1.3 minimum (contract 1.73, CONTRACT.md §6.3)
 

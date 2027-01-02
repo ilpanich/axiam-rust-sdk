@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ES384 (§12.4 rule 1).** Access, ID and logout tokens and SETs signed with a P-384 key now
   verify; the key's type fixes the one algorithm and the header must name it. DPoP proofs may use
   `ES384`, a proof `jti` is at most 256 bytes, and its replay record now outlives the proof by 5 s.
+- **Breaking. `https` only (§6).** A plaintext address other than `http` on `localhost`,
+  `127.0.0.0/8` or `[::1]` is refused: `JwksVerifier::new`, `RevocationFeed::new`,
+  `SsfReceiver::new`, the gRPC target and every discovered endpoint included. A gRPC target that
+  is no URL is an error and is no longer handed to the transport.
 - `FactorProof::totp_code` and `state_token` are `Sensitive`, so that no `Debug` output holds them.
 - `SECURITY.md` states how to report a vulnerability and which releases are supported.
 - CI: the SonarQube job, which holds an OIDC token, no longer lets the Rust analyzer run

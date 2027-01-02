@@ -779,6 +779,7 @@ impl JwksVerifier {
             message: format!("invalid JWKS URL: {e}"),
             source: None,
         })?;
+        crate::url_guard::ensure_https("base_url", &jwks_url)?;
         Ok(Self {
             http_client,
             jwks_url,
@@ -1072,7 +1073,7 @@ impl JwksVerifier {
     /// unlike [`Self::new`]'s `base_url`, which
     /// `AxiamClientBuilder::base_url` already validated. The sole caller,
     /// `AxiamClient::oidc_verifier_for`, runs
-    /// [`crate::url_guard::ensure_secure_scheme`] before constructing — keep
+    /// [`crate::url_guard::secure_url`] before constructing — keep
     /// it that way if a second caller ever appears, or the SDK will fetch its
     /// signing keys over cleartext.
     pub(crate) fn for_jwks_url(http_client: reqwest::Client, jwks_url: url::Url) -> Self {

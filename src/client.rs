@@ -154,20 +154,7 @@ impl AxiamClientBuilder {
     /// sole exception is a loopback host (localhost/127.0.0.1/::1) for local
     /// development.
     pub fn base_url(mut self, url: impl AsRef<str>) -> Result<Self, AxiamError> {
-        let parsed = url::Url::parse(url.as_ref()).map_err(|e| AxiamError::Network {
-            message: format!("invalid base_url: {e}"),
-            source: None,
-        })?;
-        crate::url_guard::ensure_secure_scheme(
-            "base_url",
-            parsed.scheme(),
-            parsed.host_str(),
-            "https",
-        )
-        .map_err(|message| AxiamError::Network {
-            message,
-            source: None,
-        })?;
+        let parsed = crate::url_guard::secure_url("base_url", url.as_ref())?;
         self.base_url = Some(parsed);
         Ok(self)
     }
@@ -2041,30 +2028,9 @@ impl AxiamClient {
         {
             return Ok(existing);
         }
-        let url = url::Url::parse(jwks_uri).map_err(|e| AxiamError::Network {
-            message: format!("invalid jwks_uri in discovery document: {e}"),
-            source: None,
-        })?;
-        // X-2: `jwks_uri` is remote input — it is whatever the OIDC discovery
-        // document advertises, not a URL this process composed. `base_url` is
-        // scheme-checked in `AxiamClientBuilder::base_url`, but nothing had
-        // checked this one, so a discovery document naming `http://…` would
-        // have had the SDK fetch its ID-token signing keys over cleartext.
-        // That is a trust-anchor substitution primitive: an on-path attacker
-        // rewrites the JWKS response, and every ID token it then signs
-        // verifies. Refuse it here, at the only unguarded entry into
-        // `JwksVerifier::for_jwks_url`, with the same loopback carve-out the
-        // other transports get.
-        crate::url_guard::ensure_secure_scheme(
-            "OIDC jwks_uri",
-            url.scheme(),
-            url.host_str(),
-            "https",
-        )
-        .map_err(|message| AxiamError::Network {
-            message,
-            source: None,
-        })?;
+        // X-2: `jwks_uri` is remote input. Fetching signing keys over cleartext
+        // would let an on-path attacker substitute the trust anchor.
+        let url = crate::url_guard::secure_url("jwks_uri", jwks_uri)?;
         let verifier = Arc::new(JwksVerifier::for_jwks_url(
             self.inner.http_bare.clone(),
             url,

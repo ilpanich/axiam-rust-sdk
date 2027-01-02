@@ -614,3 +614,55 @@ mod dpop_algorithms {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// url_policy (§6): every option that takes an address
+// ---------------------------------------------------------------------------
+
+mod url_policy {
+    use super::*;
+    use axiam_sdk::client::AxiamClient;
+    use axiam_sdk::ssf::{SsfKeySource, SsfReceiver, SsfReceiverConfig};
+    use axiam_sdk::token::JwksVerifier;
+    use axiam_sdk::token::revocation::RevocationFeed;
+
+    #[tokio::test]
+    async fn url_policy_vectors() {
+        let client = AxiamClient::builder()
+            .base_url("https://iam.example.test")
+            .unwrap()
+            .tenant_id(uuid::Uuid::new_v4())
+            .build()
+            .unwrap();
+        for case in cases("url_policy") {
+            let address = text(case, "url");
+            let accept = match text(case, "expect") {
+                "accept" => true,
+                "refuse" => false,
+                other => panic!("{address}: unknown expect {other}"),
+            };
+            let check = |option: &str, ok: bool| assert_eq!(ok, accept, "{option}: {address:?}");
+            check("base_url", AxiamClient::builder().base_url(address).is_ok());
+            for keys in [SsfKeySource::JwksUri, SsfKeySource::DiscoveryUrl] {
+                let config = SsfReceiverConfig::new("i", "a", keys(address.into()));
+                check("SSF key source", SsfReceiver::new(&client, config).is_ok());
+            }
+            // These two take a parsed URL, so a text that is none never reaches them.
+            if let Ok(url) = url::Url::parse(address)
+                && (accept || url.scheme() != "https")
+            {
+                let http = reqwest::Client::new();
+                check(
+                    "JwksVerifier",
+                    JwksVerifier::new(http.clone(), &url).is_ok(),
+                );
+                check("RevocationFeed", RevocationFeed::new(http, &url).is_ok());
+            }
+            #[cfg(feature = "grpc")]
+            check(
+                "gRPC target",
+                axiam_sdk::grpc::channel::build_channel(address, &Default::default()).is_ok(),
+            );
+        }
+    }
+}

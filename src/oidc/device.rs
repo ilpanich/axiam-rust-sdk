@@ -359,7 +359,7 @@ impl AxiamClient {
                 retry_after: None, refusal: None,
             }
         })?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url = self.oidc_endpoint_url("device_authorization_endpoint", endpoint, tenant_id)?;
 
         // §14.1 rule 2: the credential this client was configured with, and
         // none when it was configured with none.
@@ -491,7 +491,7 @@ impl AxiamClient {
             )
             .map_err(PollFailure::from)?;
         let url = self
-            .oidc_endpoint_url(endpoint, tenant_id)
+            .oidc_endpoint_url("token_endpoint", endpoint, tenant_id)
             .map_err(PollFailure::from)?;
 
         // §14.1 rules 2 and 3: the poll names its client on every request and

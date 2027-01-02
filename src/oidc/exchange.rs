@@ -616,13 +616,13 @@ impl AxiamClient {
     /// header that accompanies it.
     pub(crate) fn oidc_endpoint_url(
         &self,
+        member: &str,
         endpoint: &str,
         tenant_id: Uuid,
     ) -> Result<url::Url, AxiamError> {
-        let mut url = url::Url::parse(endpoint).map_err(|e| AxiamError::Network {
-            message: format!("invalid endpoint URL in discovery document: {e}"),
-            source: None,
-        })?;
+        // §6: a discovered address is checked before the first request to it.
+        let label = format!("endpoint URL in discovery document ({member})");
+        let mut url = crate::url_guard::secure_url(&label, endpoint)?;
 
         // Rebuild the query only when there is a `tenant_id` to displace.
         // Appending to an untouched query keeps it byte-for-byte as the
@@ -662,7 +662,7 @@ impl AxiamClient {
             |a| a.token_endpoint.as_deref(),
             &configuration.token_endpoint,
         )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url = self.oidc_endpoint_url("token_endpoint", endpoint, tenant_id)?;
         let response = self
             .idp_form_post(url)
             .form(form)
@@ -759,7 +759,11 @@ impl AxiamClient {
         };
 
         let endpoint = self.mtls_preferred(&configuration, select, top_level(&configuration))?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let member = match op {
+            "revoke" => "revocation_endpoint",
+            _ => "introspection_endpoint",
+        };
+        let url = self.oidc_endpoint_url(member, endpoint, tenant_id)?;
         let form = IntrospectOrRevokeForm {
             token: call.token.expose().as_str(),
             client_id: &client_id,

@@ -410,7 +410,7 @@ impl AxiamClient {
             |a| a.token_endpoint.as_deref(),
             &configuration.token_endpoint,
         )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url = self.oidc_endpoint_url("token_endpoint", endpoint, tenant_id)?;
 
         let form = UmaTicketForm {
             grant_type: UMA_TICKET_GRANT_TYPE,

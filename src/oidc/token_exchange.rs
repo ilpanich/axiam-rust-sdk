@@ -253,7 +253,7 @@ impl AxiamClient {
             |a| a.token_endpoint.as_deref(),
             &configuration.token_endpoint,
         )?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url = self.oidc_endpoint_url("token_endpoint", endpoint, tenant_id)?;
 
         let scope = params.scopes.as_ref().map(|s| s.join(" "));
         let actor = params.actor_token.as_ref().map(|t| t.expose().as_str());

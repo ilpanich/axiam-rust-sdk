@@ -529,7 +529,8 @@ impl AxiamClient {
                      (CONTRACT.md §33.1)",
                 )
             })?;
-        let url = self.oidc_endpoint_url(endpoint, tenant_id)?;
+        let url =
+            self.oidc_endpoint_url("backchannel_authentication_endpoint", endpoint, tenant_id)?;
 
         let mut form: Vec<(&'static str, Sensitive<String>)> =
             vec![("client_id", Sensitive::new(auth.client_id.clone()))];
@@ -630,7 +631,7 @@ impl AxiamClient {
             )
             .map_err(PollFailure::terminal)?;
         let url = self
-            .oidc_endpoint_url(endpoint, tenant_id)
+            .oidc_endpoint_url("token_endpoint", endpoint, tenant_id)
             .map_err(PollFailure::terminal)?;
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", CIBA_GRANT_TYPE),

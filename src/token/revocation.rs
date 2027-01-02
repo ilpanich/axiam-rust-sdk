@@ -162,6 +162,7 @@ impl RevocationFeed {
     /// that does not publish the feed is not an error here — it is discovered
     /// on the first poll, and behaves as no feed at all from then on.
     pub fn new(http_client: reqwest::Client, base_url: &url::Url) -> Result<Self, AxiamError> {
+        crate::url_guard::ensure_https("base_url", base_url)?;
         let feed_url = base_url
             .join("/oauth2/revocations")
             .map_err(|e| AxiamError::Network {
